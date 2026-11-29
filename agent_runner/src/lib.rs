@@ -884,6 +884,7 @@ mod tests {
             ("PWD", &*workspace, false),
             ("RUSTUP_TOOLCHAIN", "1.99.0", false),
             ("CLAUDE_CODE_TMPDIR", &*tmp, false),
+            ("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "0", false),
             ("CLAUDE_CODE_SUBAGENT_MODEL", "openrouter,c/d", false),
             ("CLAUDE_CODE_SUBAGENT_MODEL_FORCE", "1", false),
             ("CLAUDE_CODE_SHELL_PREFIX", "/shell -c", false),

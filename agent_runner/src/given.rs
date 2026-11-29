@@ -321,7 +321,13 @@ mod tests {
             // The variables of the agent process: names only.
             assert_eq!(
                 list["agent_env"],
-                serde_json::json!(["PWD", "RUSTUP_TOOLCHAIN", "TMPDIR", "CLAUDE_CODE_TMPDIR"])
+                serde_json::json!([
+                    "PWD",
+                    "RUSTUP_TOOLCHAIN",
+                    "TMPDIR",
+                    "CLAUDE_CODE_TMPDIR",
+                    "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
+                ])
             );
             // What the run can take from the configuration of the user: hashes and names only.
             let user = list["claude_user_config"].as_object().unwrap();

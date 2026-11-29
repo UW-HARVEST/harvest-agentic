@@ -1,6 +1,6 @@
 //! The files that the arm of a stage gives its agents (see [`Arm`]). Every stage gets the shared
 //! files of the study (see `shared`). A HARVEST stage also gets the rules that all agents, all
-//! main agents and all sub-agents read, the known problems of the agent runtime, and `run.md`,
+//! main agents and all sub-agents read, the notices of the agent runtime, and `run.md`,
 //! the facts of the run. A baseline stage also gets the files that its
 //! [`Baseline`](crate::Baseline) lists. A prompt file names another one by its path. The
 //! framework does not put the text of one file into another.
@@ -35,9 +35,9 @@ const HARVEST_FILES: [(&str, &str); 6] = [
     ),
 ];
 
-/// The known problems of the agent runtime of the run. Each backend has its text in
-/// `prompts/runtime_<agent>.md`: the upstream bug and the behavior that avoids it. Add an item
-/// when a backend needs a temporary fix, and remove it when the upstream fix ships.
+/// The notices that are specific to the agent runtime of the run. Each backend has its text in
+/// `prompts/runtime_<agent>.md`: how to use a feature of the runtime, or an upstream bug and the
+/// behavior that avoids it. Remove the item of a bug when the upstream fix ships.
 const RUNTIME_FILE: &str = "runtime.md";
 /// The facts of the run, which [`AgentInvocation::run_file`] generates.
 const RUN_FILE: &str = "run.md";
@@ -59,9 +59,9 @@ pub fn tool_wishlist() -> AdditionalPrompt {
     }
 }
 
-fn runtime_problems(agent: AgentKind) -> &'static str {
+fn runtime_notices(agent: AgentKind) -> &'static str {
     match agent {
-        // Async sub-agent kill, report-file guard, and the Agent tool's advice
+        // Background sub-agents, report-file guard, and the Agent tool's advice
         // against sub-agents.
         AgentKind::Claude => include_str!("../prompts/runtime_claude.md"),
         AgentKind::OpenCode => include_str!("../prompts/runtime_opencode.md"),
@@ -107,7 +107,7 @@ impl AgentInvocation<'_> {
     }
 
     /// Writes what the arm gives every stage. Every arm: into `inputs/prompts/`, the shared
-    /// files of the study. HARVEST: the rules of every stage, the known problems of the agent
+    /// files of the study. HARVEST: the rules of every stage, the notices of the agent
     /// runtime, the additional prompt files of the run and `run.md`, and the skill that
     /// `cargo_features.md` describes. A baseline: the prompt files, the skills and the workspace
     /// files that the [`Baseline`](crate::Baseline) lists.
@@ -132,7 +132,7 @@ impl AgentInvocation<'_> {
                 for (name, text) in HARVEST_FILES {
                     write(&prompts, name, text)?;
                 }
-                write(&prompts, RUNTIME_FILE, runtime_problems(self.agent))?;
+                write(&prompts, RUNTIME_FILE, runtime_notices(self.agent))?;
                 for file in additional_prompts {
                     write(&prompts, &file.path, file.text)?;
                 }

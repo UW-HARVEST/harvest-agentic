@@ -1,4 +1,4 @@
-# Known problems of the agent runtime
+# Agent-specific notices
 
 The agent runtime of this run is OpenCode.
 

@@ -587,7 +587,11 @@ mod tests {
                     // The variables that the framework sets on the agent process.
                     let names: Vec<&str> = received.env.iter().map(|(name, _)| &**name).collect();
                     let of_runtime: &[&str] = match agent {
-                        AgentKind::Claude => &["CLAUDE_CODE_TMPDIR", "CLAUDE_CODE_SHELL_PREFIX"],
+                        AgentKind::Claude => &[
+                            "CLAUDE_CODE_TMPDIR",
+                            "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
+                            "CLAUDE_CODE_SHELL_PREFIX",
+                        ],
                         AgentKind::OpenCode => &["XDG_CONFIG_HOME"],
                     };
                     let every_runtime = ["PWD", "RUSTUP_TOOLCHAIN", "TMPDIR"];

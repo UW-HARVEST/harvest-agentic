@@ -58,7 +58,7 @@ const OPENCODE_LOCAL_PERMISSIONS: &[(&str, &str)] = &[
 ];
 
 /// The agents that may run as sub-agents: OpenCode's built-in sub-agents. The
-/// main agent's `task` permission allows only these. `task.ts` (v1.18.32)
+/// main agent's `task` permission allows only these. The `task` tool
 /// starts any agent named in `subagent_type`, primary agents included, and
 /// one without a configured model would run on the main model.
 const OPENCODE_SUBAGENTS: &[&str] = &["general", "explore"];
@@ -215,7 +215,7 @@ fn write_opencode_agent(
 ///
 /// The sub-agent model becomes the model of [`OPENCODE_SUBAGENTS`]. The `task`
 /// tool runs a sub-agent on its agent's configured model and falls back to the
-/// caller's model only when none is configured (`task.ts`, v1.18.32); the tool
+/// caller's model only when none is configured; the tool
 /// has no model parameter, so the main agent cannot pick another one.
 fn opencode_project_config(case_root: &Path, options: &OpenCodeProjectOptions<'_>) -> String {
     let tempdir_pattern = format!("{}/**", case_root.display());

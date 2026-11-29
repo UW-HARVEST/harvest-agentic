@@ -53,12 +53,18 @@ pub(crate) fn backend_env(invocation: &AgentInvocation<'_>, shell: Option<&Path>
         "CLAUDE_CODE_TMPDIR",
         invocation.case.tmp().display().to_string(),
     ));
+    // In print mode Claude Code stops, without an error, the background tasks
+    // (sub-agents, shells, monitors) that still run 10 minutes after the last
+    // turn of the main agent. `0` waits for them without limit; the time limit
+    // of the stage bounds the wait, so a background shell or monitor that never
+    // ends keeps the process alive until that limit.
+    env.defaults
+        .push(("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "0".to_string()));
     // Claude Code picks a sub-agent model from, in order: the Agent tool's
     // `model` parameter, the agent definition's frontmatter, then
     // CLAUDE_CODE_SUBAGENT_MODEL. With CLAUDE_CODE_SUBAGENT_MODEL_FORCE it
     // drops the first two (and the Workflow tool's per-agent models), so the
-    // run's sub-agent model holds like OpenCode's (verified in the 2.1.294
-    // bundle).
+    // run's sub-agent model holds like OpenCode's.
     if let Some(sub) = invocation.subagent_model {
         env.defaults.extend([
             ("CLAUDE_CODE_SUBAGENT_MODEL", sub.to_string()),
@@ -66,8 +72,8 @@ pub(crate) fn backend_env(invocation: &AgentInvocation<'_>, shell: Option<&Path>
         ]);
     }
     // Claude Code runs each Bash command as `<prefix> '<command>'`, with a
-    // trailing ` -<flag>` of the prefix kept unquoted between them (verified in
-    // the 2.1.294 bundle): `harvest-shell -c <command>`, as with OpenCode.
+    // trailing ` -<flag>` of the prefix kept unquoted between them:
+    // `harvest-shell -c <command>`, as with OpenCode.
     if let Some(shell) = shell {
         env.defaults.push((
             "CLAUDE_CODE_SHELL_PREFIX",
@@ -106,6 +112,9 @@ pub(crate) fn argv(invocation: &AgentInvocation<'_>) -> Result<Vec<String>, Stri
     }
     argv.extend(["--allowed-tools", "Bash(*)", "Write", "Edit"]);
     argv.extend(["--disallowed-tools", "WebFetch", "WebSearch"]);
+    // ScheduleWakeup and the Cron tools: a pending wakeup keeps `claude -p`
+    // alive after the final answer, and the agent can set a new one each time.
+    argv.extend(["ScheduleWakeup", "CronCreate", "CronDelete"]);
     argv.push("--dangerously-skip-permissions");
     let system_prompt = system_prompt(invocation);
     if let Some(text) = &system_prompt {
@@ -395,6 +404,30 @@ mod tests {
                  CONFORM.md.{subagent}"
             )
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn argv_disallows_the_tools_that_schedule_a_later_turn() {
+        let kind = harvest_core::config::AgentKind::Claude;
+        crate::prompt::tests::with_invocation(kind, None, false, |invocation| {
+            let argv = argv(invocation).expect("argv");
+            let at = argv.iter().position(|arg| arg == "--disallowed-tools");
+            let list: Vec<&str> = (argv[at.expect("--disallowed-tools") + 1..].iter())
+                .map(String::as_str)
+                .take_while(|arg| !arg.starts_with("--"))
+                .collect();
+            assert_eq!(
+                list,
+                [
+                    "WebFetch",
+                    "WebSearch",
+                    "ScheduleWakeup",
+                    "CronCreate",
+                    "CronDelete"
+                ]
+            );
+        });
     }
 
     #[test]

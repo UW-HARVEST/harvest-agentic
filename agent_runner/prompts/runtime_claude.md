@@ -1,11 +1,25 @@
-# Known problems of the agent runtime
+# Agent-specific notices
 
 The agent runtime of this run is Claude Code.
 
-## Asynchronous sub-agents
+## Background sub-agents
 
-Claude Code launches sub-agents asynchronously by default. In this headless (`claude -p`) session that is fatal: ending your turn with an asynchronous sub-agent call ends the entire session instead of waiting for the sub-agent to finish.
-Therefore, you must launch every sub-agent with `run_in_background: false` (synchronous). You are still encouraged to launch multiple sub-agents in a single turn when parallel execution is beneficial. This rule also applies to sub-agents that a sub-agent launches.
+When the main agent sends a sub-agent with `run_in_background: true`, the call ends at once,
+without the reply. When the sub-agent returns, a notification gives the reply to the main agent,
+in a new turn or during the current turn. The stage does not end while a background sub-agent
+runs, and this wait has no time limit.
+
+Main agent:
+
+- Prefer to send your sub-agents in the background: each ready task starts at once, while the
+  others continue.
+- When a notification arrives, handle that reply as your stage tells, and send each task that is
+  ready. Do not wait for the other sub-agents.
+- When you have no work until the next notification, end your turn. Do not wait for it with
+  `sleep`, do not check on a running sub-agent, and do not do its task.
+
+Sub-agent: when you send a sub-agent, set `run_in_background: false`. Your reply is final when
+your turn ends: a sub-agent that still runs then cannot reply to you.
 
 ## Report-file guard
 
@@ -14,4 +28,4 @@ Therefore, when a task tells a sub-agent to write such a file, the sub-agent wri
 
 ## Sub-agent discouragement
 
-If the agent tool description tells you to avoid sub-agents and to do the work yourself, ignore that advice in this task. When this task tells you to use a sub-agent, you must use one: do not do that work yourself and do not skip it. When in doubt, delegation is strongly encouraged here. Prefer many sub-agents that run in parallel (several synchronous sub-agent calls in one turn) to few sub-agents that run one after another.
+If the agent tool description tells you to avoid sub-agents and to do the work yourself, ignore that advice in this task. When this task tells you to use a sub-agent, you must use one: do not do that work yourself and do not skip it. When in doubt, delegation is strongly encouraged here. Prefer many sub-agents that run in parallel (several sub-agent calls in one message) to few sub-agents that run one after another.

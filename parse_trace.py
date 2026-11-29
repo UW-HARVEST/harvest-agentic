@@ -7,8 +7,9 @@ interleaved with the agent's JSON stream. Two agent formats are supported
 and auto-detected (`--format auto|claude|opencode`):
 
   - **Claude Code** `stream-json`: assistant/user records (sub-agent records
-    carry `parent_tool_use_id`), system/task_* monitoring events, and a final
-    `result` event with per-model usage.
+    carry `parent_tool_use_id`), system/task_* monitoring events, and a
+    `result` event with per-model usage (one per round of the main agent
+    when background tasks or wakeups start new rounds).
   - **OpenCode**: the `--format=json` event stream, plus the `opencode
     export` blocks that agent_runner appends after each run. Per session the
     most complete source wins: in-file export > live `opencode export` >
@@ -93,17 +94,22 @@ class SubAgent:
     A sub-agent invocation embedded inside an Agent tool call (Claude Code
     Agent/Task/Workflow, or an OpenCode `task` call with its child session).
 
-    SYNC vs ASYNC (Claude Code):
+    SYNC vs BACKGROUND (Claude Code):
     - Synchronous (default; `run_in_background` not set or false): the parent's
       API call loop blocks until this SubAgent finishes and returns its result.
       Its full conversation is recorded in the trace as assistant/user records
       tagged with `parent_tool_use_id` — so `conversation` is fully populated.
-    - Asynchronous (`run_in_background: true`): the parent receives an
-      "Async agent launched" tool_result immediately and continues working.
-      The async agent's actual conversation is NOT in the trace; only
-      `task_progress` snapshots are emitted (one per tool call inside it)
-      describing what it was doing. For these, `conversation` is synthesized
-      from `progress_snapshots` so the visualizer has something to show.
+    - Background (`run_in_background: true`, `background` set): the parent
+      receives an "Async agent launched" tool_result immediately and
+      continues working. Its conversation is recorded like a synchronous
+      one; its end is `end_ms` (the task's `task_updated.patch.end_time`),
+      not the parent's tool_result. When it ends, a `task_notification`
+      wakes the main agent for a new round (see Turn.wake).
+    - Progress only (`is_async`): the trace has no records of the
+      sub-agent's own conversation, only `task_progress` snapshots (one per
+      tool call inside it); this is the case for a synchronous sub-agent's
+      own sub-agents. For these, `conversation` is synthesized from
+      `progress_snapshots` so the visualizer has something to show.
 
     The sub-agent's execution is a recursive list[Turn], embedded here rather
     than at the Session level. This tree naturally handles deeper nesting
@@ -126,6 +132,12 @@ class SubAgent:
     conversation: list[Turn] = field(default_factory=list)
     is_async: bool = False
 
+    # Claude Code: launched with `run_in_background` (task_started
+    # `is_backgrounded`), and when the task ended (epoch ms, from
+    # `task_updated.patch.end_time`; 0 while it runs or when unknown).
+    background: bool = False
+    end_ms: int = 0
+
     # Context compactions that occurred inside this sub-agent session.
     compact_events: list[CompactEvent] = field(default_factory=list)
 
@@ -141,6 +153,50 @@ class SubAgent:
     # OpenCode child sessions, whose cost is billed per session and is not in
     # the parent's total. None when the trace does not give it separately.
     cost_usd: float | None = None
+
+    @property
+    def stopped(self) -> bool:
+        """The task was stopped before it finished: `task_updated` says
+        "killed", `task_notification` says "stopped". The runtime stops a
+        background task still running when the print-mode wait limit runs
+        out; the agent can stop one with TaskStop."""
+        return self.status in _STOPPED_STATUSES
+
+
+# Claude Code task statuses of a task that was stopped before it finished.
+_STOPPED_STATUSES = ("killed", "stopped")
+
+
+@dataclass
+class WakeEvent:
+    """What started a new round of the Claude Code main agent.
+
+    In print mode the main agent can end its turn while background tasks
+    (sub-agents, Bash) still run; the session then waits. When a task ends,
+    its `task_notification` starts a new round; a `ScheduleWakeup` fires as a
+    `command_lifecycle` record with `wakeup_source`. Each round begins with a
+    new `system/init` record. The wait before the round is idle time of the
+    main agent, not LLM time.
+    """
+    kind: str            # "task" (a background task ended), "wakeup", or "unknown"
+    label: str           # task description, or the wakeup source
+    at_ms: int = 0       # when the waker fired: the task's end_time or the
+                         # wakeup's scheduled_for (epoch ms); 0 when unknown
+    task_type: str = ""  # Claude Code task_type of a task waker ("local_agent", "local_bash")
+    # Main-agent idle time before this round: from the end of the previous
+    # main turn to `at_ms`. Set by TraceParser._parse_conversation.
+    idle_ms: int = 0
+
+    def describe(self) -> str:
+        if self.kind == "task":
+            what = "sub-agent" if self.task_type == "local_agent" else "background task"
+            # A Bash task's description can be its whole (multi-line) command.
+            lines = self.label.strip().splitlines() or [""]
+            label = lines[0][:80] + ("…" if len(lines) > 1 or len(lines[0]) > 80 else "")
+            return f"{what} ended: {label}"
+        if self.kind == "wakeup":
+            return f"scheduled wakeup ({self.label})"
+        return "unknown waker"
 
 
 @dataclass
@@ -188,7 +244,8 @@ class ToolUse:
 
     # Local execution window (epoch ms), 0 when the source has no timing.
     # OpenCode exports carry `state.time.start/end` on every tool part; the
-    # Claude Code stream has it from 2.1.284 on (see TraceParser).
+    # Claude Code stream has it when its assistant records are timestamped
+    # (see TraceParser).
     start_ms: int = 0
     end_ms: int = 0
 
@@ -267,6 +324,11 @@ class Turn:
     # streaming has no timestamp of its own; `llm_end_ms` covers it.
     first_stream_ms: int = 0
     last_stream_ms: int = 0
+
+    # Claude Code main agent only: set on the first Turn of a round that a
+    # background task or a scheduled wakeup started (see WakeEvent). The
+    # Turn's start_ms is then the wake time, not the previous Turn's end.
+    wake: Optional[WakeEvent] = None
 
     @property
     def llm_end_ms(self) -> int:
@@ -375,7 +437,9 @@ class Session:
     One complete agent session lifecycle.
 
     A Session spans from system/init to the result event. Every JSON record
-    sharing the same session_id belongs to one Session.
+    sharing the same session_id belongs to one Session. A Claude Code session
+    whose main agent is woken by background tasks has several rounds, each
+    with its own system/init and its own result record (see `results`).
 
     SEPARATION OF CONCERNS:
     - conversation: only the top-level agent's Turns (pure API history)
@@ -399,10 +463,21 @@ class Session:
     monitoring: list[MonitoringEvent] = field(default_factory=list)
     compact_events: list[CompactEvent] = field(default_factory=list)
     result: Optional[ResultEvent] = None
+    # Claude Code: every result record, one per main-agent round, in trace
+    # order. `result` merges them (see _merge_results); with one round it is
+    # that record.
+    results: list[ResultEvent] = field(default_factory=list)
+
+    # Claude Code: time the main agent sat idle between its rounds, waiting
+    # for background tasks or a wakeup, plus the wait after its last round
+    # for background tasks that ended without waking it (for example stopped
+    # by the print-mode wait limit). 0 when the main agent never waited.
+    main_idle_ms: int = 0
 
     # Wall-clock duration in ms, derived from the difference between the
-    # earliest and latest event `timestamp` for this session_id. This is the
-    # only field that matches "real time elapsed". The framework's
+    # earliest and latest event `timestamp` for this session_id (and the end
+    # time of every Claude Code task). This is the only field that matches
+    # "real time elapsed". The framework's
     # `result.duration_ms` is broken for async-heavy sessions (only counts
     # main-agent-active time), and `result.duration_api_ms` double-counts
     # parallel sub-agent work.
@@ -453,30 +528,26 @@ def _group_by_session(
 def _wall_clock_ms(events: list[tuple[int, dict]]) -> int:
     """Span between the earliest and latest event `timestamp` across `events`.
     Handles both ISO-8601 strings (Claude Code) and epoch-ms integers (OpenCode).
+    A Claude Code `task_updated` record has no timestamp but carries the
+    task's `patch.end_time` (epoch ms); it counts too, because a background
+    task can end after the last timestamped record (the print-mode wait
+    limit stops it while the main agent is idle).
     Returns 0 if no timestamps are available."""
-    first_ts = None
-    last_ts = None
+    times: list[int] = []   # epoch ms
     for _, obj in events:
         ts_raw = obj.get("timestamp")
-        if ts_raw is None:
-            continue
+        if ts_raw is None and obj.get("subtype") == "task_updated":
+            ts_raw = (obj.get("patch") or {}).get("end_time")
         # OpenCode emits epoch-ms as int; Claude emits ISO strings.
         if isinstance(ts_raw, (int, float)):
-            t = datetime.fromtimestamp(ts_raw / 1000.0)
+            times.append(int(ts_raw))
         elif isinstance(ts_raw, str):
-            try:
-                t = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
-            except (TypeError, ValueError):
-                continue
-        else:
-            continue
-        if first_ts is None or t < first_ts:
-            first_ts = t
-        if last_ts is None or t > last_ts:
-            last_ts = t
-    if first_ts is None or last_ts is None:
+            t = _claude_ts_ms(ts_raw)
+            if t:
+                times.append(t)
+    if not times:
         return 0
-    return int((last_ts - first_ts).total_seconds() * 1000)
+    return max(times) - min(times)
 
 
 # ---------------------------------------------------------------------------
@@ -566,20 +637,32 @@ class TraceParser:
         # "bracket". Brackets are used only to drop a sub-agent's own
         # compact_boundary events from the main timeline; conversation
         # records are routed by parent_tool_use_id in Step 2.
+        #
+        # A Bash call is a task too (task_type "local_bash", foreground or
+        # background); it is recorded in `tasks` only, never as a sub-agent.
         # ------------------------------------------------------------------
         subagent_map: dict[str, SubAgent] = {}   # tool_use_id -> SubAgent
         task_stack: dict[str, int] = {}        # tool_use_id -> event index
         in_bracket: set[int] = set()           # event indices inside a sub-agent bracket
         workflow_tasks: dict[str, str] = {}    # task_id -> tool_use_id
         workflow_progress: dict[str, list[dict]] = defaultdict(list)  # tool_use_id -> progress events
+        # task_id -> tool_use_id, description, task_type, background, end
+        # time (epoch ms): every task, to name the waker of a round (Step 2).
+        tasks: dict[str, dict] = {}
 
         for i, (lineno, obj) in enumerate(events):
             sub = obj.get("subtype")
             if sub == "task_started":
                 tid = obj.get("tool_use_id", "")
                 task_id = obj.get("task_id", "")
-                if tid:
-                    if obj.get("task_type") == "local_workflow":
+                task_type = obj.get("task_type", "")
+                tasks[task_id] = {
+                    "tid": tid, "description": obj.get("description", ""),
+                    "task_type": task_type,
+                    "background": bool(obj.get("is_backgrounded")), "end_ms": 0,
+                }
+                if tid and task_type != "local_bash":
+                    if task_type == "local_workflow":
                         # Workflow: no bracket (no task_notification). Collect
                         # its progress events and synthesize phases later.
                         workflow_tasks[task_id] = tid
@@ -599,7 +682,8 @@ class TraceParser:
                     in_bracket.update(range(start_idx + 1, i))
                     st = subagent_map[tid]
                     st.status = obj.get("status", "completed")
-                    usage = obj.get("usage", {})
+                    # A stopped task's notification has `usage: null`.
+                    usage = obj.get("usage") or {}
                     st.total_tokens = usage.get("total_tokens", 0)
                     st.total_tool_uses = usage.get("tool_uses", 0)
                     st.duration_ms = usage.get("duration_ms", 0)
@@ -620,19 +704,49 @@ class TraceParser:
                     ))
             elif sub == "task_updated":
                 task_id = obj.get("task_id", "")
-                if task_id in workflow_tasks:
-                    tid = workflow_tasks[task_id]
-                    if tid in subagent_map:
-                        patch = obj.get("patch", {})
-                        if patch.get("status"):
-                            subagent_map[tid].status = patch["status"]
+                patch = obj.get("patch") or {}
+                task = tasks.get(task_id)
+                if task is not None:
+                    if patch.get("end_time"):
+                        task["end_ms"] = int(patch["end_time"])
+                    if patch.get("is_backgrounded"):
+                        task["background"] = True
+                    # The status here ("killed" for a stopped task) holds
+                    # until a task_notification gives the final one.
+                    sa = subagent_map.get(task["tid"])
+                    if sa is not None and patch.get("status"):
+                        sa.status = patch["status"]
+
+        # `tasks` is the record of background and end time; each sub-agent
+        # gets a copy.
+        for task in tasks.values():
+            sa = subagent_map.get(task["tid"])
+            if sa is not None:
+                sa.background = task["background"]
+                sa.end_ms = task["end_ms"]
 
         # ------------------------------------------------------------------
         # Step 2: Route each event to main conversation, sub-agent bucket,
         # or monitoring.
+        #
+        # Rounds of the main agent: every system/init after the first opens
+        # a new round. Its waker is the last waker seen since the main
+        # agent's last tool result and the last init: the task_notification
+        # of a background task, or a command_lifecycle wakeup. A notification
+        # before a tool result of the main agent goes into its next request
+        # instead; one after its last tool result (during its final request)
+        # waits for a new round. The order is task_updated →
+        # task_notification → background_tasks_changed → system/init, so a
+        # notification after the init is not the waker of that round. (The
+        # result records name the waker too, in `origin`, but they are often
+        # written only at the end of the stream, so a live trace may have
+        # none; a wakeup round's origin is empty.)
         # ------------------------------------------------------------------
         main_records: list[tuple[int, dict]] = []
         subagent_records: dict[str, list[tuple[int, dict]]] = defaultdict(list)
+        wakes: dict[int, WakeEvent] = {}        # lineno of a round's first main record -> waker
+        waker: Optional[WakeEvent] = None       # last waker since the main agent's last tool result
+        next_wake: Optional[WakeEvent] = None   # waker of the round an init just opened
 
         for i, (lineno, obj) in enumerate(events):
             typ = obj.get("type")
@@ -643,7 +757,19 @@ class TraceParser:
                     type=typ, subtype=sub, line_number=lineno, raw=obj,
                 ))
                 if sub == "init":
+                    if session.init is not None:
+                        next_wake = waker or WakeEvent(kind="unknown", label="")
+                        waker = None
                     session.init = self._parse_init(obj)
+                elif sub == "task_notification":
+                    task = tasks.get(obj.get("task_id", ""))
+                    # Only a background task can wake the main agent: a
+                    # foreground one ends inside a round.
+                    if task is not None and task["background"]:
+                        waker = WakeEvent(
+                            kind="task", label=task["description"],
+                            at_ms=task["end_ms"], task_type=task["task_type"],
+                        )
                 elif sub == "compact_boundary" and i not in in_bracket:
                     md = obj.get("compact_metadata") or {}
                     session.compact_events.append(CompactEvent(
@@ -656,7 +782,16 @@ class TraceParser:
                 continue
 
             if typ == "result":
-                session.result = self._parse_result(obj)
+                session.results.append(self._parse_result(obj))
+                continue
+
+            if typ == "command_lifecycle":
+                # A ScheduleWakeup firing: `scheduled_for` is its time.
+                if obj.get("state") == "started" and obj.get("wakeup_source"):
+                    waker = WakeEvent(
+                        kind="wakeup", label=obj["wakeup_source"],
+                        at_ms=int(obj.get("scheduled_for") or 0),
+                    )
                 continue
 
             if typ not in ("assistant", "user"):
@@ -680,12 +815,21 @@ class TraceParser:
                         description="", prompt="", status="unknown",
                     )
             else:
+                if typ == "assistant" and next_wake is not None:
+                    wakes[lineno] = next_wake
+                    next_wake = None
+                if typ == "user":
+                    # The main agent's next request carries the
+                    # notifications that came before this tool result, so
+                    # they do not start a new round.
+                    waker = None
                 main_records.append((lineno, obj))
+        session.result = _merge_results(session.results)
 
         # ------------------------------------------------------------------
         # Step 3: Build conversations.
         # ------------------------------------------------------------------
-        session.conversation = self._parse_conversation(main_records)
+        session.conversation = self._parse_conversation(main_records, wakes)
 
         # Locate each compact event in the main turn sequence by counting how
         # many turn boundaries fall before its line number. Same boundary rule
@@ -702,11 +846,11 @@ class TraceParser:
             if tid in subagent_map:
                 subagent_map[tid].conversation = self._parse_conversation(records)
 
-        # Async sub-agents (`run_in_background: true`) leave no parented
-        # assistant/user records — the trace only carries `task_progress`
-        # snapshots. For each such sub-agent, synthesize an approximate turn
-        # list from its progress snapshots so the visualizer can show the
-        # internal activity (one row per progress snapshot).
+        # Sub-agents that leave no parented assistant/user records — the
+        # trace only carries `task_progress` snapshots. For each such
+        # sub-agent, synthesize an approximate turn list from its progress
+        # snapshots so the visualizer can show the internal activity (one row
+        # per progress snapshot).
         for tid, sa in subagent_map.items():
             if not sa.conversation and sa.progress_snapshots:
                 sa.is_async = True
@@ -810,15 +954,39 @@ class TraceParser:
         # Attach SubAgent objects to their parent Agent ToolUse
         self._attach_subagents(session.conversation, subagent_map)
 
+        # A Bash call that was stopped (its sub-agent was stopped) gets no
+        # tool_result; its task's end_time is its end.
+        task_ends = {t["tid"]: t["end_ms"] for t in tasks.values()
+                     if t["task_type"] == "local_bash" and t["end_ms"]}
+        for tu in _iter_tool_uses(session.conversation):
+            if tu.start_ms and not tu.end_ms and tu.id in task_ends:
+                tu.end_ms = max(task_ends[tu.id], tu.start_ms)
+
         # Compute true wall-clock duration: span between earliest and latest
         # `timestamp` field across all events for this session_id. Robust
         # against async sub-agents (frame's duration_ms misses idle time)
         # and against parallelism (frame's duration_api_ms double-counts).
         session.wall_clock_ms = _wall_clock_ms(events)
 
+        # Main-agent idle time: the waits before its woken rounds, plus the
+        # wait after its last turn for background work that did not wake it
+        # (stopped by the wait limit, or still running in a live trace).
+        idle = sum(t.wake.idle_ms for t in session.conversation if t.wake)
+        last_main_end = max((t.end_ms for t in session.conversation), default=0)
+        bg_ends = [_background_end_ms(sa) for sa in subagent_map.values() if sa.background]
+        bg_ends += [task["end_ms"] for task in tasks.values()
+                    if task["background"] and task["tid"] not in subagent_map]
+        bg_end = max(bg_ends, default=0)
+        if last_main_end and bg_end > last_main_end:
+            idle += bg_end - last_main_end
+        session.main_idle_ms = idle
+
         return session
 
-    def _parse_conversation(self, records: list[tuple[int, dict]]) -> list[Turn]:
+    def _parse_conversation(
+        self, records: list[tuple[int, dict]],
+        wakes: Optional[dict[int, WakeEvent]] = None,
+    ) -> list[Turn]:
         """
         Build a Turn list from a flat sequence of assistant/user records.
 
@@ -830,8 +998,8 @@ class TraceParser:
         soon as its block streams in, so a result can land between two
         chunks of the same response, or after later chunks.
 
-        Timing (CLAUDE CODE VERSION DEPENDENCY): from 2.1.284 on (verified on
-        2.1.284; absent in 2.1.209 and earlier) every assistant record — one
+        Timing: in a trace of a recent Claude Code (an old one timestamps
+        only user records) every assistant record — one
         per content block — carries a `timestamp` taken when that block
         finished streaming, and the user tool_result record's `timestamp` is
         when the tool finished. From these:
@@ -842,7 +1010,11 @@ class TraceParser:
           Turn.start_ms     the previous turn's end (the synchronous barrier:
                             the next request goes out once every result is
                             in); the first turn's start is unknown here and
-                            is set by _attach_subagents for sub-agents
+                            is set by _attach_subagents for sub-agents. The
+                            first turn of a woken round (`wakes`, keyed by
+                            the line number of its first record) starts at
+                            its waker's time when that is later: the wait
+                            before it is idle, not LLM time
         A turn with any untimestamped assistant record keeps all its timing
         at 0, so older traces (user timestamps only, which cannot separate
         LLM from tool time) produce no time report instead of a wrong one.
@@ -855,13 +1027,14 @@ class TraceParser:
         turn: Optional[Turn] = None
         timed: dict[int, bool] = {}        # id(turn) -> all records timestamped
         owner: dict[str, Turn] = {}        # tool_use_id -> its Turn
+        wakes = wakes or {}
 
-        for idx, (_, obj) in enumerate(records):
+        for idx, (lineno, obj) in enumerate(records):
             typ = obj.get("type")
             msg = obj.get("message", {})
             if typ == "assistant":
                 if idx in starts:
-                    turn = Turn(turn_index=len(turns) + 1)
+                    turn = Turn(turn_index=len(turns) + 1, wake=wakes.get(lineno))
                     turns.append(turn)
                     timed[id(turn)] = True
                 ts = _claude_ts_ms(obj.get("timestamp"))
@@ -909,8 +1082,8 @@ class TraceParser:
                                 content=_extract_tool_result_content(block.get("content", "")),
                                 is_error=block.get("is_error", False),
                             )
-                            # A finished sync sub-agent's result (2.1.141+
-                            # all carry these two keys).
+                            # A finished sync sub-agent's result carries
+                            # these two keys.
                             if (isinstance(tur, dict) and "totalDurationMs" in tur
                                     and isinstance(tur.get("usage"), dict)):
                                 pending[tid].subagent_final_usage = _parse_token_usage(tur["usage"])
@@ -930,33 +1103,43 @@ class TraceParser:
                 prev_end = 0
                 continue
             t.start_ms = prev_end
+            if t.wake is not None and t.wake.at_ms:
+                if prev_end and t.wake.at_ms > prev_end:
+                    t.wake.idle_ms = t.wake.at_ms - prev_end
+                t.start_ms = min(max(prev_end, t.wake.at_ms), t.end_ms)
             prev_end = t.end_ms
         return turns
 
     def _attach_subagents(
         self, turns: list[Turn], subagent_map: dict[str, SubAgent]
     ) -> None:
-        """Wire SubAgent objects into their parent Agent ToolUse nodes."""
+        """Wire SubAgent objects into their parent Agent ToolUse nodes, at
+        every depth: a sub-agent's own Agent calls get their sub-agents too."""
         for turn in turns:
             for block in turn.content_blocks:
                 if block.type == "tool_use" and block.tool_use is not None:
                     tu = block.tool_use
                     if tu.name.lower() in _SUBAGENT_TOOLS and tu.id in subagent_map:
-                        tu.subagent = subagent_map[tu.id]
+                        tu.subagent = sa = subagent_map[tu.id]
                         # The sub-agent's first request goes out when its
                         # Agent call starts (timed traces only, see
                         # _parse_conversation).
-                        conv = tu.subagent.conversation
+                        conv = sa.conversation
                         if (tu.start_ms and conv and conv[0].end_ms
                                 and not conv[0].start_ms):
                             conv[0].start_ms = tu.start_ms
+                        # A stopped task's notification carries no usage.
+                        start, end = _subagent_window(tu)
+                        if sa.background and not sa.duration_ms and start and end > start:
+                            sa.duration_ms = end - start
+                        self._attach_subagents(conv, subagent_map)
                         self._append_final_reply_turn(tu)
 
     @staticmethod
     def _append_final_reply_turn(tu: ToolUse) -> None:
         """Add a sync sub-agent's missing last Turn: its reply to the parent.
 
-        Claude Code (seen on every version from 2.1.141 to 2.1.284) streams a
+        Claude Code streams a
         sub-agent's API calls as parented assistant records EXCEPT the last
         one, the final text reply: the recorded conversation always ends on a
         tool call, and the reply only arrives as the parent's tool_result.
@@ -967,7 +1150,7 @@ class TraceParser:
 
         Window: from the last recorded turn's end (its tool results are in,
         the request goes out) to the parent's tool_result, when the timing
-        exists (2.1.284+). Content: the reply text as the model wrote it.
+        exists. Content: the reply text as the model wrote it.
         """
         sa = tu.subagent
         usage = tu.subagent_final_usage
@@ -1018,6 +1201,31 @@ class TraceParser:
             result_text=obj.get("result", ""),
             model_usage=model_usage,
         )
+
+
+def _merge_results(results: list[ResultEvent]) -> Optional[ResultEvent]:
+    """One ResultEvent for a Claude Code session from its result records.
+
+    Claude Code writes one result record per main-agent round. Each record's
+    `total_cost_usd`, `modelUsage` and `duration_api_ms` are session totals
+    so far, so the last record has the whole session. `num_turns` and
+    `duration_ms` cover only that round: they are summed here, which makes
+    `duration_ms` the main agent's active time, not the session's wall clock
+    (see _session_duration_ms).
+    """
+    if len(results) <= 1:
+        return results[0] if results else None
+    last = results[-1]
+    return ResultEvent(
+        is_error=any(r.is_error for r in results),
+        stop_reason=last.stop_reason,
+        num_turns=sum(r.num_turns for r in results),
+        duration_ms=sum(r.duration_ms for r in results),
+        duration_api_ms=last.duration_api_ms,
+        total_cost_usd=last.total_cost_usd,
+        result_text=last.result_text,
+        model_usage=last.model_usage,
+    )
 
 
 # Map from progress-event description prefix (per `last_tool_name`) to
@@ -1979,6 +2187,21 @@ def _iter_subagents(turns: list[Turn]) -> Iterator[SubAgent]:
             yield tu.subagent
 
 
+def _iter_agent_calls(
+    turns: list[Turn], parent: Optional[SubAgent] = None,
+) -> Iterator[tuple[ToolUse, Optional[SubAgent]]]:
+    """Every Agent/Task call that launched a sub-agent, nested ones included,
+    pre-order (each call right before the calls of the sub-agent it
+    launched), with the sub-agent that made the call (None at the top)."""
+    for t in turns:
+        for tu in t.tool_uses:
+            if tu.subagent is None:
+                continue
+            if tu.name.lower() in _AGENT_TOOLS:
+                yield tu, parent
+            yield from _iter_agent_calls(tu.subagent.conversation, tu.subagent)
+
+
 def _find_tool_use_by_id(turns: list[Turn], tool_use_id: str) -> Optional[ToolUse]:
     """Find a tool call by ID, descending into already-linked subagents."""
     return next((tu for tu in _iter_tool_uses(turns) if tu.id == tool_use_id), None)
@@ -2013,6 +2236,10 @@ def _session_ended(s: Session) -> bool:
     or was killed hard. A sub-agent with status "running" must NOT be
     reported as frozen unless the session actually ended — otherwise every
     in-flight sync sub-agent in a live trace shows up as a false FROZEN.
+    Each round of the main agent opens with a `system/init` and has its own
+    result, and a round's result can be written while a later round runs
+    (Claude Code writes it at once when only a background Bash is left), so
+    the session has ended only when every round has its result.
 
     OpenCode sessions can also be live: live-exports (and JSONL tails) of a
     running session report in-flight tools as status "running" exactly like
@@ -2023,8 +2250,22 @@ def _session_ended(s: Session) -> bool:
     nothing about liveness.)
     """
     if s.agent_type == "claude":
-        return s.result is not None
+        rounds = sum(1 for m in s.monitoring if m.subtype == "init")
+        return s.result is not None and len(s.results) >= rounds
     return bool(s.process_wall_ms)
+
+
+def _session_duration_ms(s: Session) -> int:
+    """The session's duration from its result, 0 without one. One result
+    record covers the whole session, unless the main agent waited for
+    background tasks after it. With several (one per main-agent round, see
+    _merge_results) each covers only its own round. In both cases the
+    duration is the wall clock."""
+    if s.result is None:
+        return 0
+    if (len(s.results) > 1 or s.main_idle_ms) and s.wall_clock_ms:
+        return s.wall_clock_ms
+    return s.result.duration_ms
 
 
 def _subagent_unfinished(tu: ToolUse) -> bool:
@@ -2089,10 +2330,10 @@ def _session_token_totals(s: Session) -> dict[str, int]:
     passes through unchanged.
 
     Claude Code's `result.modelUsage` is process-wide: it already includes
-    every sub-agent — sync, async and workflow alike (checked on 2.1.141,
-    2.1.209 and 2.1.284: main + sync sub-agent turns fall short of it by the
-    async/workflow share). It is the whole total; adding the sub-agents' turns
-    on top would double-count them, and their streamed per-turn output_tokens
+    every sub-agent — sync, async and workflow alike (main + sync sub-agent
+    turns fall short of it by the async/workflow share). It is the whole
+    total; adding the sub-agents' turns on top would double-count them, and
+    their streamed per-turn output_tokens
     are partial anyway (see _parse_conversation).
 
     A Claude session with no result yet (live trace, or a killed process)
@@ -2212,20 +2453,27 @@ def _apply_patch_files(patch_text: str) -> list[str]:
 # clock is the *span*. Only sources with per-step timestamps produce a
 # report; otherwise the report is simply omitted (no cell is ever estimated):
 #   - OpenCode exports: message/part `time` fields.
-#   - Claude Code stream-json from 2.1.284 on (assistant records timestamped
-#     per block, see TraceParser._parse_conversation). 2.1.209 and older
+#   - Claude Code stream-json with assistant records timestamped per block
+#     (see TraceParser._parse_conversation). Traces of an old Claude Code
 #     timestamp only user records, so they get no report. Claude does not
 #     stream per-turn output tokens or first-token times, so `decode` is
 #     never shown for it and `overall` uses the session's result totals.
-#     Workflow agents and async sub-agents leave no per-step records in the
-#     Claude stream: they are left out of every time cell, `overall` is
-#     dropped (its token total would include them), and a warning counts them.
+#     Workflow agents, async sub-agents and nested synchronous sub-agents
+#     (a synchronous sub-agent's own sub-agents) leave no per-step records in
+#     the Claude stream, only progress snapshots: they are left out of every
+#     time cell, `overall` is dropped (its token total would include them),
+#     and a warning counts them. A background sub-agent's records are in the
+#     stream; the main agent's idle wait between its rounds is in no cell
+#     but `main-idle` (see TraceParser._parse_conversation).
 #
 # Abbreviations printed:
 #   wall       root session wall clock
 #   llm        Remote LLM Time, Σ over all agents (share of llm+tool)
 #   tool       Local Machine Time, Σ leaf tool intervals over all agents
-#   work/wall  (llm+tool)/wall — parallel speedup, 1.00x = fully serial
+#   work/wall  (llm+tool)/wall — parallel speedup, 1.00x = fully serial.
+#              Idle wait of the Claude main agent (main-idle) is not work, so
+#              a serial run that waits, for example for a background Bash
+#              whose run time is in no cell, is below 1.00x
 #   llm-conc   avg: llm / union(LLM intervals) — time-weighted mean number of
 #              concurrent LLM calls while at least one is active;
 #              peak: the maximum number of concurrent LLM calls
@@ -2235,9 +2483,18 @@ def _apply_patch_files(patch_text: str) -> list[str]:
 #              time runs from the first streamed part to the end of streaming
 #              (last part end, or first tool start when the step called tools);
 #              token-weighted, so long steps dominate
-#   ⚠ untimed  number of sub-agents with no per-step timing (Claude workflow
-#              phases / async sub-agents), excluded from all cells above
-#   sub        the three longest sub-agents: label, duration, steps, llm share
+#   ⚠ untimed  number of sub-agents without step timing (Claude workflow
+#              phases / async sub-agents / nested synchronous sub-agents),
+#              excluded from all cells above
+#   main-idle  Claude only, shown when nonzero: time the main agent sat idle
+#              waiting for background tasks or a scheduled wakeup (between
+#              its rounds, and after its last round), then the number of
+#              rounds that a waker started, when there are any. Idle time is
+#              in no other cell.
+#   sub        the three longest sub-agents: label, duration, steps, llm share.
+#              A background sub-agent's duration runs to its task's end, not
+#              to the "launched" reply; "(stopped)" marks one that was
+#              stopped before it finished
 #
 # Generated tokens = output + reasoning as reported by the provider. Their split
 # is unreliable (opencode-go sometimes folds reasoning into output), the sum is
@@ -2260,6 +2517,9 @@ class TimeAttribution:
     top_subagents: list[tuple[str, int, int, int, int]]
     # Sub-agents left out because they have no per-step timing.
     untimed_subagents: int = 0
+    # Claude main agent: idle time (Session.main_idle_ms) and woken rounds.
+    main_idle_ms: int = 0
+    wakes: int = 0
 
 
 def _union_ms(intervals: list[tuple[int, int]]) -> int:
@@ -2310,9 +2570,25 @@ def _collect_time_intervals(
                 tool_iv.append((tu.start_ms, tu.end_ms))
 
 
+def _background_end_ms(sa: SubAgent) -> int:
+    """End (epoch ms) of a background sub-agent: its task's end time; while
+    it still runs, its last recorded step is the end so far. 0 if unknown."""
+    return sa.end_ms or max((t.end_ms for t in sa.conversation), default=0)
+
+
+def _subagent_window(tu: ToolUse) -> tuple[int, int]:
+    """(start, end) in epoch ms of the sub-agent that `tu` launched; a value
+    is 0 when unknown. A synchronous sub-agent ends with its Agent call's
+    result, a background one with its task (_background_end_ms)."""
+    sa = tu.subagent
+    if sa is not None and sa.background:
+        return tu.start_ms, _background_end_ms(sa)
+    return tu.start_ms, tu.end_ms
+
+
 def _time_attribution(s: Session) -> Optional[TimeAttribution]:
     """Return the time attribution for a session, or None when the source
-    carries no per-step timing (e.g. Claude Code before 2.1.284)."""
+    carries no per-step timing (e.g. a trace of an old Claude Code)."""
     llm_iv: list[tuple[int, int]] = []
     tool_iv: list[tuple[int, int]] = []
     acc: dict[str, int] = {}
@@ -2351,28 +2627,31 @@ def _time_attribution(s: Session) -> Optional[TimeAttribution]:
     subs: list[tuple[str, int, int, int, int]] = []
     for t in s.conversation:
         for tu in t.tool_uses:
-            if tu.subagent is None or not tu.start_ms or tu.end_ms <= tu.start_ms:
+            start, end = _subagent_window(tu)
+            if tu.subagent is None or not start or end <= start:
                 continue
             sub_llm: list[tuple[int, int]] = []
             sub_tool: list[tuple[int, int]] = []
             _collect_time_intervals(tu.subagent.conversation, sub_llm, sub_tool)
             label = (tu.subagent.description or "").strip() or f"#{tu.subagent.task_id[-6:]}"
+            if tu.subagent.stopped:
+                label += " (stopped)"
             subs.append((
                 label,
-                tu.end_ms - tu.start_ms,
+                end - start,
                 len(tu.subagent.conversation),
                 sum(b - a for a, b in sub_llm),
                 sum(b - a for a, b in sub_tool),
             ))
     subs.sort(key=lambda x: -x[1])
 
-    # Synthesized conversations (Claude workflow phases, async sub-agents)
-    # carry no timing.
+    # Synthesized conversations (Claude workflow phases, async sub-agents,
+    # nested synchronous sub-agents) carry no timing.
     untimed = sum(1 for sa in _iter_subagents(s.conversation) if sa.is_async)
     gen_tokens = acc.get("gen_tokens", 0)
     if s.agent_type == "claude":
         # The streamed per-turn output_tokens are partial snapshots (≈1% of
-        # the real total on 2.1.284), so take the session total from the
+        # the real total), so take the session total from the
         # result event, which covers every agent. With untimed agents (or no
         # result yet, i.e. a live trace) that total has no matching LLM time.
         gen_tokens = 0
@@ -2385,6 +2664,8 @@ def _time_attribution(s: Session) -> Optional[TimeAttribution]:
         gen_tokens=gen_tokens, decode_ms=acc.get("decode_ms", 0),
         decode_tokens=acc.get("decode_tokens", 0),
         untimed_subagents=untimed,
+        main_idle_ms=s.main_idle_ms,
+        wakes=sum(1 for t in s.conversation if t.wake is not None),
     )
 
 
@@ -2405,7 +2686,12 @@ def _format_time_report(ta: TimeAttribution) -> list[str]:
     if ta.decode_ms and ta.decode_tokens:
         cells.append(f"decode={1000 * ta.decode_tokens / ta.decode_ms:.1f} tok/s")
     if ta.untimed_subagents:
-        cells.append(f"⚠ untimed={ta.untimed_subagents} workflow/async sub-agents")
+        cells.append(f"⚠ untimed={ta.untimed_subagents} sub-agents without step timing")
+    if ta.main_idle_ms:
+        cell = f"main-idle={_format_duration(ta.main_idle_ms)}"
+        if ta.wakes:
+            cell += f" ({ta.wakes} wake{'s' if ta.wakes > 1 else ''})"
+        cells.append(cell)
     lines = ["time: " + " | ".join(cells)]
     if ta.top_subagents:
         subs = []
@@ -2468,7 +2754,7 @@ def print_session_stats(sessions: list[Session]) -> None:
                 "the harness timeout killed it"
             )
 
-        for ag in agent_calls:
+        for ag, parent in _iter_agent_calls(s.conversation):
             st = ag.subagent
             if st:
                 sub_turns = len(st.conversation)
@@ -2479,10 +2765,15 @@ def print_session_stats(sessions: list[Session]) -> None:
                     frozen_note = "  ⚠ FROZEN (never completed; process ended mid-task)"
                 elif unfinished:
                     frozen_note = "  ⏳ in progress (live trace — session still running)"
+                elif st.stopped:
+                    frozen_note = "  ⚠ stopped before it finished"
                 else:
                     frozen_note = ""
-                print(f"\n  --- Sub-agent [{st.description}] ---")
+                nested_note = f" (launched by [{parent.description}])" if parent else ""
+                print(f"\n  --- Sub-agent [{st.description}]{nested_note} ---")
                 print(f"    task_id:        {st.task_id}")
+                if st.background:
+                    print("    background:     yes")
                 print(f"    status:         {st.status}{frozen_note}")
                 print(f"    turns:          {sub_turns}")
                 print(f"    tool calls:     {dict(sorted(sub_tools.items()))}")
@@ -2503,8 +2794,15 @@ def print_session_stats(sessions: list[Session]) -> None:
             print(f"\n  --- Result ---")
             print(f"    stop_reason:    {r.stop_reason}")
             print(f"    is_error:       {r.is_error}")
-            print(f"    num_turns:      {r.num_turns}")
-            print(f"    duration_ms:    {r.duration_ms}")
+            rounds = len(s.results)
+            if rounds > 1:
+                # One result record per main-agent round (see _merge_results).
+                print(f"    num_turns:      {r.num_turns} (sum over {rounds} rounds)")
+                print(f"    duration_ms:    {r.duration_ms} (sum over {rounds} rounds: "
+                      f"main agent active; wall clock {_format_duration(s.wall_clock_ms)})")
+            else:
+                print(f"    num_turns:      {r.num_turns}")
+                print(f"    duration_ms:    {r.duration_ms}")
             print(f"    total_cost_usd: ${r.total_cost_usd:.4f}")
             all_cost, sub_count = _session_total_cost(s)
             if sub_count:
@@ -2591,6 +2889,10 @@ def _fmt_tool_input(name: str, inp: dict) -> str:
 def _fmt_turns(turns: list[Turn], out: list[str], indent: str = "") -> None:
     """Append formatted turn lines into `out` (a list[str] for efficient joining)."""
     for turn in turns:
+        if turn.wake is not None:
+            idle = f" after {_format_duration(turn.wake.idle_ms)} idle" if turn.wake.idle_ms else ""
+            out.append(f"{indent}⏰ New round{idle}, woken by {turn.wake.describe()}")
+            out.append("")
         out.append(f"{indent}┌─ Turn {turn.turn_index} {'─' * max(0, 60 - len(indent) - 10)}")
 
         # Thinking blocks
@@ -2624,8 +2926,9 @@ def _fmt_turns(turns: list[Turn], out: list[str], indent: str = "") -> None:
                 out.append(f"{indent}│  ╔═ Sub-agent [{sa.description}] ({'─'*20})")
                 out.append(f"{indent}│  ║  task_id: {sa.task_id}  status: {sa.status}")
                 _fmt_turns(sa.conversation, out, indent=indent + "│  ║  ")
+                end_word = "stopped before it finished" if sa.stopped else "done"
                 out.append(
-                    f"{indent}│  ╚═ Sub-agent done  "
+                    f"{indent}│  ╚═ Sub-agent {end_word}  "
                     f"tokens={sa.total_tokens}  tools={sa.total_tool_uses}  "
                     f"duration={sa.duration_ms}ms"
                 )
@@ -2653,7 +2956,7 @@ def build_readable_history(sessions: list[Session]) -> str:
 
     for idx, s in enumerate(sessions, 1):
         r = s.result
-        duration_s = f"{r.duration_ms / 1000:.1f}s" if r else "?"
+        duration_s = f"{_session_duration_ms(s) / 1000:.1f}s" if r else "?"
         cost = f"${r.total_cost_usd:.4f}" if r else "?"
         all_cost, sub_count = _session_total_cost(s)
         header_cost = (
@@ -3147,7 +3450,8 @@ def _segment_turn(turn: Turn) -> list[_Segment]:
 
 @dataclass
 class _Row:
-    """One line in the SVG timeline. Either a turn (segments), a context
+    """One line in the SVG timeline. Either a turn (segments; `wake` set on
+    the first turn of a woken round of the main agent), a context
     compaction divider (compact set), a blank spacer (spacer=True), or a
     session summary banner (summary_text set).
     `height` overrides the default row height."""
@@ -3155,6 +3459,7 @@ class _Row:
     depth: int
     segments: list[_Segment] = field(default_factory=list)
     compact: Optional[CompactEvent] = None
+    wake: Optional[WakeEvent] = None
     spacer: bool = False
     height: Optional[int] = None
     summary_text: Optional[str] = None
@@ -3220,7 +3525,8 @@ def _flatten_rows(sessions: list[Session]) -> tuple[list[_Row], list[_Group]]:
 
         for t in turns:
             label = f"{prefix}T{t.turn_index}"
-            rows.append(_Row(label=label, depth=depth, segments=_segment_turn(t)))
+            rows.append(_Row(label=label, depth=depth, segments=_segment_turn(t),
+                             wake=t.wake))
             # Number sub-agents within this turn so labels disambiguate them.
             # A turn can issue several Agent calls (true parallel via multiple
             # tool_use blocks in one message); without numbering, every
@@ -3445,6 +3751,7 @@ def render_timeline_svg(sessions: list[Session]) -> str:
         )
 
     compact_color = "#c878d8"  # magenta-ish; stands out on dark bg
+    wake_color = "#4fb8b0"     # teal: first turn of a woken round of the main agent
 
     # Sub-agent group guide lines: a purple vertical stroke spanning all
     # rows that belong to one sub-agent dispatch. Sits in the indent gutter
@@ -3454,7 +3761,8 @@ def render_timeline_svg(sessions: list[Session]) -> str:
     group_color = CAT_COLORS[CAT_SUBAGENT]
     # Unfinished sub-agents keep the normal purple but the guide line fades
     # out toward the bottom ("the thread was never closed") and ends in a
-    # small glyph: ✕ = still running when the process ended (killed),
+    # small glyph: ✕ = still running when the process ended (killed), or
+    # stopped before it finished (task status killed/stopped),
     # ○ = trace has no result event yet (session may still be live).
     # Red is deliberately not used — it already means build/error elsewhere.
     fade_defs: list[str] = []
@@ -3469,6 +3777,10 @@ def render_timeline_svg(sessions: list[Session]) -> str:
         unfinished = grp.tool_use is not None and _subagent_unfinished(grp.tool_use)
         frozen = unfinished and grp.session_ended
         in_flight = unfinished and not grp.session_ended
+        # Stopped before it finished (task status killed/stopped): drawn like a
+        # frozen one, with its own tooltip.
+        stopped = (grp.tool_use is not None and grp.tool_use.subagent is not None
+                   and grp.tool_use.subagent.stopped)
         tooltip_lines = []
         if grp.tool_use is not None:
             tu = grp.tool_use
@@ -3477,6 +3789,10 @@ def render_timeline_svg(sessions: list[Session]) -> str:
             if frozen:
                 tooltip_lines.append(
                     "⚠ FROZEN — still running when the process ended"
+                )
+            elif stopped:
+                tooltip_lines.append(
+                    "⚠ STOPPED — this sub-agent was stopped before it finished"
                 )
             elif in_flight:
                 tooltip_lines.append(
@@ -3491,7 +3807,7 @@ def render_timeline_svg(sessions: list[Session]) -> str:
         # only approximate (synthesized from progress snapshots, not a true
         # API conversation).
         dash_attr = ' stroke-dasharray="5,3"' if grp.is_async else ''
-        if unfinished:
+        if unfinished or stopped:
             grad_id = f"gfade{grp_i}"
             fade_defs.append(
                 f'<linearGradient id="{grad_id}" gradientUnits="userSpaceOnUse" '
@@ -3507,7 +3823,7 @@ def render_timeline_svg(sessions: list[Session]) -> str:
             f'<line x1="{gx}" y1="{gy1}" x2="{gx}" y2="{gy2}" '
             f'stroke="{stroke}" stroke-width="3"{dash_attr}/>'
         ]
-        if frozen:
+        if frozen or stopped:
             # Thick stroked ✕ at the line end (a text glyph renders too thin).
             cy = gy2 - 3
             parts.append(
@@ -3613,6 +3929,18 @@ def render_timeline_svg(sessions: list[Session]) -> str:
             f'<text x="{gutter_x - 5}" y="{y + 11}" text-anchor="end" '
             f'fill="{label_fill}">{_svg_escape(row.label)}</text>'
         )
+        # First turn of a woken round: a dashed line on the row's top edge.
+        # The x axis is size, not time, so the idle wait has no length here;
+        # the mark adds no row, which keeps runs with many rounds compact.
+        if row.wake is not None:
+            ev = row.wake
+            idle = f" after {_format_duration(ev.idle_ms)} idle" if ev.idle_ms else ""
+            tooltip = _svg_escape(f"new round of the main agent{idle}: {ev.describe()}")
+            out.append(
+                f'<g><title>{tooltip}</title>'
+                f'<line x1="{gutter_x - 40}" y1="{y + 0.5}" x2="{width - 40}" y2="{y + 0.5}" '
+                f'stroke="{wake_color}" stroke-width="1.5" stroke-dasharray="4,3"/></g>'
+            )
         x = float(bar_start)
         seg_gap = 2.0  # px gap between adjacent segments so equal-color blocks read separately
         for i, seg in enumerate(row.segments):

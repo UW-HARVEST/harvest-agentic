@@ -90,6 +90,7 @@ cargo run --bin=benchmark --release -- --agentic=t,v,c --agent claude --model so
 ## Supported agents and models
 
 The corresponding agent CLI must be installed and authenticated on your PATH.
+Tested with OpenCode 1.18.32 and Claude Code 2.1.322.
 
 **OpenCode** (`--agent opencode`, alias `oc`; the default):
 
