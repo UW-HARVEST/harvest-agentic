@@ -1,9 +1,16 @@
-"""rustc check of a generated Rust file."""
+"""rustc runs. rustc runs in the directory of the Rust file, so that rustup uses the toolchain that the
+crate pins (rust-toolchain.toml), not the default toolchain of the machine."""
 import os
 import re
 import shutil
 import subprocess
 import tempfile
+
+
+def rustc(args, near):
+    """Run rustc with args in the directory of the file near. The paths in args must be absolute."""
+    return subprocess.run(['rustc'] + args, capture_output=True, text=True,
+                          cwd=os.path.dirname(os.path.abspath(near)))
 
 
 def check_rust(path):
@@ -16,9 +23,8 @@ def check_rust(path):
         print('  CHECK   skipped: rustc not found')
         return True
     with tempfile.TemporaryDirectory() as td:
-        p = subprocess.run(['rustc', '--edition', '2021', '--crate-type', 'lib', '--emit=metadata',
-                            '-o', os.path.join(td, 'x.rmeta'), os.path.abspath(path)],
-                           capture_output=True, text=True, cwd=td)
+        p = rustc(['--edition', '2021', '--crate-type', 'lib', '--emit=metadata', '-o', os.path.join(td, 'x.rmeta'),
+                   os.path.abspath(path)], path)
     if p.returncode == 0:
         print('  CHECK   rustc: the file compiles on its own')
         return True

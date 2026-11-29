@@ -9,6 +9,7 @@ Subcommands:
   probe      Print the compiled values of macros and enum constants, or write them as Rust constants.
 
 Run `tab2rust.py <subcommand> -h` for the options. Docs: ../SKILL.md and ../references/.
+An argument @FILE is replaced by the lines of FILE (one argument on each line), for long --symbol lists.
 """
 import argparse
 import os
@@ -17,14 +18,17 @@ import sys
 sys.dont_write_bytecode = True  # no __pycache__ in the skill directory (it is embedded and copied to agents)
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from tab2rust_lib import build, consts, detect, dump, probe, translate  # noqa: E402
+from tab2rust_lib import build, consts, detect, die, dump, probe, translate  # noqa: E402
 from tab2rust_lib.emit import STRING_TYPES  # noqa: E402
+from tab2rust_lib.gdbrun import GdbFailed  # noqa: E402
 
 
 def parser():
-    ap = argparse.ArgumentParser(prog='tab2rust.py', description=__doc__,
+    ap = argparse.ArgumentParser(prog='tab2rust.py', description=__doc__, fromfile_prefix_chars='@',
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
+    binary = dict(action='append', required=True,
+                  help='debug binary from "build" (repeat for each library and program of the build)')
 
     p = sub.add_parser('build', help='debug build of a CMake project (-g -O0)')
     p.add_argument('src', help='directory with CMakeLists.txt')
@@ -36,10 +40,11 @@ def parser():
 
     p = sub.add_parser('detect', help='report of large arrays and repetitive regions')
     p.add_argument('src', help='C source directory')
-    p.add_argument('--binary', required=True, help='debug binary from "build"')
+    p.add_argument('--binary', **binary)
     p.add_argument('--min', type=int, default=30,
-                   help='minimum text items of an array, with the items of its body files (default 30).'
-                        ' An array that the text scan did not find uses its binary values')
+                   help='minimum text items of an array or struct, with the items of its body files (default 30).'
+                        ' A variable that the text scan did not find uses its binary values')
+    p.add_argument('--show', type=int, default=200, help='lines to print for each class (default 200, --json has all)')
     p.add_argument('--rep-threshold', type=float, default=0.70, help='minimum redundancy (default 0.70)')
     p.add_argument('--rep-min-lines', type=int, default=15, help='minimum lines of a repetitive region (default 15)')
     p.add_argument('--rep-show', type=int, default=25, help='repetitive regions to print (default 25, --json has all)')
@@ -50,17 +55,20 @@ def parser():
 
     p = sub.add_parser('translate', help='write Rust for arrays')
     p.add_argument('--src', required=True, help='C source directory (the same as for detect)')
-    p.add_argument('--binary', required=True, help='debug binary from "build"')
+    p.add_argument('--binary', **binary)
     p.add_argument('--symbol', action='append', required=True, help='KEY from the detect report (repeat for more)')
     p.add_argument('--out', required=True, help='output .rs file')
+    p.add_argument('--with-targets', action='store_true',
+                   help='also translate the variables that the pointers point into (also indirectly)')
     p.add_argument('--name', action='append', help='KEY=RUST_NAME (repeat for more)')
     p.add_argument('--spec', help='JSON file with more choices (see references/tool-usage.md)')
     p.add_argument('--no-check', action='store_true', help='do not compile the output with rustc')
     p.set_defaults(run=translate.run)
 
     p = sub.add_parser('dump', help='print compiled values of arrays')
-    p.add_argument('--binary', required=True)
+    p.add_argument('--binary', **binary)
     p.add_argument('--symbol', action='append', required=True)
+    p.add_argument('--src', help='C source directory: finds the string literals with a NUL inside')
     p.add_argument('--flat', action='store_true', help='one value per line')
     p.add_argument('--out')
     p.set_defaults(run=dump.run)
@@ -86,7 +94,10 @@ def parser():
 
 def main():
     a = parser().parse_args()
-    a.run(a)
+    try:
+        a.run(a)
+    except GdbFailed as e:
+        die(str(e))
 
 
 if __name__ == '__main__':

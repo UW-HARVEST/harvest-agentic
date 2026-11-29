@@ -1,21 +1,29 @@
 """Runs inside gdb (gdb -batch -x gdb_extract.py BINARY). Do not import it from normal Python.
 
 Reads the debug information of BINARY without running it. Environment:
-  T2R_ARGS  JSON: {"mode": "inventory"} or {"mode": "dump", "targets": [{key, name, file, func}]}
+  T2R_ARGS  path of a JSON file: {"mode": "inventory"}, or {"mode": "dump", "targets": [{key, name,
+            file, func, id, literals, ...}]}
   T2R_OUT   path of the JSON result
 
 The inventory result is {"records": [...], "live": {file: [lines]}, "sources": [files]}. "live" has
 the lines of each file that have code or a variable in the binary. "sources" is the file list of
-"info sources". Each variable record has: name, func (None at file scope), storage (global, file,
-function, or stack), file, line, addr, section, ctype, size, is_array, leaves, leaves_chararr1,
-nonzero, nonzero_chararr1, unsupported (a list), pointers (the type has a pointer), units (the .c
-files of its compilation units).
-A stack record has no address and no values. In dump mode a record also has desc, and value and
-targets if the tool can read the values.
-Values are decoded from the raw bytes in the file, so the result is exact.
+"info sources". Each variable record has: id, name, func (None at file scope), storage (global,
+file, function, or stack), file, line, addr, section, ctype, size, kind, aggregate, leaves,
+leaves_chararr1, nonzero, nonzero_chararr1, unsupported (a list), pointers (the type has a
+pointer), strings (the type has a char pointer), units (the .c files of its compilation units), digest, addrs (all addresses: a header
+table with the same bytes in several units is one record).
+id is unique in the binary, and equal for the same variable with the same bytes in other binaries.
+A stack record has no address and no values.
+
+The dump result has one item for each target: the record with desc, value and targets (the
+records that its pointers point into, by id), or {key, error, choices}. "literals" of a target are
+the string literals of its initializer: they give the length of a string with a NUL inside.
+Values are decoded from the raw bytes in the file, so the result is exact. The address of a
+pointer gives its target, never a name.
 """
 import bisect
 import functools
+import hashlib
 import json
 import os
 import re
@@ -25,26 +33,30 @@ import gdb
 
 sys.dont_write_bytecode = True  # no __pycache__ in the skill directory (it is embedded and copied to agents)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from tab2rust_lib import elfinfo, keys  # noqa: E402
+from tab2rust_lib import elfinfo, keys, values  # noqa: E402
 
+with open(os.environ['T2R_ARGS']) as _f:
+    ARGS = json.load(_f)
 INFERIOR = gdb.selected_inferior()
 ELF = elfinfo.read(gdb.current_progspace().filename)
 NO_SECTION = {'nobits': False, 'writable': False}
+SECTIONS = sorted((s['addr'], s['addr'] + s['size'], name) for name, s in ELF['sections'].items() if s['addr'])
+SYMBOLS = ELF['symbols']
 LOADED = sorted(ELF['loader'])
-_sym_cache = {}
-_unit_cache = {}
+WORD = 8  # a loader word: a pointer of x86-64
 
 
-def info_symbol(addr):
-    """(symbol, offset, section) for an address, or None."""
-    if addr not in _sym_cache:
-        try:
-            s = gdb.execute('info symbol 0x%x' % addr, to_string=True).strip()
-        except gdb.error:
-            s = ''
-        m = re.match(r'^(\S+)(?: \+ (\d+))? in section (\S+)', s)
-        _sym_cache[addr] = (m.group(1), int(m.group(2) or 0), m.group(3)) if m else None
-    return _sym_cache[addr]
+def starts(spans):
+    return [s[0] for s in spans]
+
+
+SECTION_STARTS, SYMBOL_STARTS = starts(SECTIONS), starts(SYMBOLS)
+REC_SPANS, REC_STARTS, REC_ENDS = [], [], {}  # the records by address: main() sets them for a dump
+
+
+def section_of(addr):
+    hit = elfinfo.containing(SECTION_STARTS, SECTIONS, addr)
+    return hit[0] if hit else None
 
 
 def type_names(t):
@@ -59,26 +71,30 @@ def type_names(t):
 
 
 def describe(t, shallow=False):
-    """JSON description of a C type. shallow: do not expand struct fields (pointer targets).
+    """JSON description of a C type. shallow: do not expand struct and union members.
+    A C type can contain itself only through a pointer. A pointer target is always shallow, and every
+    part of a shallow type is shallow, so the description of a recursive type ends.
     No cache: str(t) is not a unique key (each anonymous struct prints as "struct {...}", and two
     files can use one name for different types), and gdb.Type is not hashable."""
+    sub = lambda u: describe(u, shallow)  # noqa: E731
     s = t.strip_typedefs().unqualified()
     c = s.code
     d = {'names': type_names(t), 'size': s.sizeof}
     if c == gdb.TYPE_CODE_ARRAY:
         lo, hi = s.range()
-        d.update(kind='array', len=hi - lo + 1, of=describe(s.target(), shallow))
+        d.update(kind='array', len=hi - lo + 1, of=sub(s.target()))
     elif c == gdb.TYPE_CODE_STRUCT:
         fields = [] if shallow else s.fields()
         bits = [f.name for f in fields if f.bitsize]
         if bits:  # n: the items of an initializer row, so that the text count can be compared
             d.update(kind='unsupported', why="bit-field '%s'" % bits[0],
-                     n=sum(1 if f.bitsize else leaves(describe(f.type)) for f in fields))
+                     n=sum(1 if f.bitsize else leaves(sub(f.type)) for f in fields))
         else:
             d.update(kind='struct', fields=None if shallow else
-                     [{'name': f.name, 'offset': f.bitpos // 8, 'type': describe(f.type)} for f in fields])
+                     [{'name': f.name, 'offset': f.bitpos // 8, 'type': sub(f.type)} for f in fields])
     elif c == gdb.TYPE_CODE_UNION:  # an initializer sets the first member
-        d.update(kind='unsupported', why='union', n=leaves(describe(s.fields()[0].type)) if s.fields() else 1)
+        first = s.fields()[0].type if s.fields() and not shallow else None
+        d.update(kind='unsupported', why='union', n=leaves(sub(first)) if first is not None else 1)
     elif c == gdb.TYPE_CODE_ENUM:
         d.update(kind='enum', signed=any(f.enumval < 0 for f in s.fields()),
                  members={f.name: f.enumval for f in s.fields()})
@@ -93,7 +109,7 @@ def describe(t, shallow=False):
         if tc.code == gdb.TYPE_CODE_FUNC:
             d.update(kind='fnptr')
         elif tc.code in (gdb.TYPE_CODE_INT, gdb.TYPE_CODE_CHAR) and tc.sizeof == 1:
-            d.update(kind='str', to=describe(s.target()))  # a string, or a pointer into a named array
+            d.update(kind='str', to=describe(s.target(), True))  # a string, or a pointer into a named array
         elif tc.code == gdb.TYPE_CODE_VOID:
             d.update(kind='unsupported', why='void pointer')
         else:
@@ -116,11 +132,11 @@ def unsupported(d):
     return list(dict.fromkeys(w for sub in subtypes(d) for w in unsupported(sub)))
 
 
-def has_pointer(d):
-    """True if the type has a pointer: the element, or a field at any depth."""
-    if d['kind'] in ('str', 'ptr', 'fnptr') or d.get('why') == 'void pointer':
+def has_pointer(d, kinds=('str', 'ptr', 'fnptr')):
+    """True if the type has a pointer of these kinds: the element, or a field at any depth."""
+    if d['kind'] in kinds or ('ptr' in kinds and d.get('why') == 'void pointer'):
         return True
-    return any(has_pointer(sub) for sub in subtypes(d))
+    return any(has_pointer(sub, kinds) for sub in subtypes(d))
 
 
 def leaves(d, chararr_as_one=False):
@@ -151,47 +167,75 @@ def nonzero(d, buf, off, chararr_as_one=False):
     return leaves(d) if any(buf[off:off + d['size']]) else 0
 
 
-def read_cstr(addr, limit=1 << 20):
-    out = bytearray()
-    step = 256
-    while len(out) < limit:
+def read_string(addr, literals):
+    """The bytes of the string literal at addr. The bytes before the first NUL are always part of it.
+    literals (None or a list of bytes): the literals of the initializer of the variable. If one of them
+    has a NUL inside, the length comes from the literals that start with these bytes and that the
+    file has at addr. If no literal or two literals fit, the value gets 'unsure'."""
+    head, step = bytearray(), 256
+    while True:
         try:
-            chunk = bytes(INFERIOR.read_memory(addr + len(out), step))
+            chunk = bytes(INFERIOR.read_memory(addr + len(head), step))
         except gdb.error:
             if step == 1:
-                break
+                raise
             step = 1
             continue
         z = chunk.find(b'\0')
         if z >= 0:
-            return bytes(out + chunk[:z])
-        out += chunk
-    return bytes(out)
+            head = bytes(head + chunk[:z])
+            break
+        head += chunk
+    if not literals or not any(b'\0' in x for x in literals):
+        return {'s': head.hex()}
+    fits = set()
+    for lit in literals:
+        if lit.split(b'\0', 1)[0] == head:
+            try:
+                if bytes(INFERIOR.read_memory(addr, len(lit) + 1)) == lit + b'\0':
+                    fits.add(lit)
+            except gdb.error:
+                pass
+    if len(fits) == 1:
+        return {'s': fits.pop().hex()}
+    why = 'literals of %s bytes fit' % ', '.join(sorted(str(len(x)) for x in fits)) if fits else 'no literal fits'
+    return {'s': head.hex(), 'unsure': why}
 
 
 def read_bytes(r):
     """The bytes of a variable. A section without file contents (.bss, .tbss) is all zero. A word that
-    the loader fills is 0 in the file: it gets a mark that is not 0. decode() takes its value from
-    ELF['loader']."""
+    the loader fills does not always have its value in the file: it gets a fixed mark that is not 0.
+    decode() takes its value from ELF['loader']."""
     try:
         buf = bytearray(INFERIOR.read_memory(r['addr'], r['size']))
     except gdb.error:
         if ELF['sections'].get(r['section'], NO_SECTION)['nobits']:
             return bytes(r['size'])
         raise
-    for a in LOADED[bisect.bisect_left(LOADED, r['addr']):bisect.bisect_left(LOADED, r['addr'] + r['size'])]:
-        buf[a - r['addr']] = 1
+    lo, hi = r['addr'], r['addr'] + r['size']
+    for a in LOADED[bisect.bisect_left(LOADED, lo):bisect.bisect_left(LOADED, hi)]:
+        buf[a - lo:min(a - lo + WORD, hi - lo)] = b'\1' + bytes(WORD - 1)
     return bytes(buf)
 
 
-def decode(d, buf, off, base):
-    """The value of type d at byte off of buf. base is the address of buf[0]."""
+def target_at(addr):
+    """The pointer value of an address: in a record ({id, off}), in a symbol of the ELF file without
+    a record ({sym, off}), or None."""
+    hit = elfinfo.containing(REC_STARTS, REC_SPANS, addr)
+    if hit:
+        return {'id': hit[0]['id'], 'off': hit[1]}
+    hit = elfinfo.containing(SYMBOL_STARTS, SYMBOLS, addr)
+    return {'sym': hit[0], 'off': hit[1]} if hit else None
+
+
+def decode(d, buf, off, base, literals):
+    """The value of type d at byte off of buf. base is the address of buf[0]. literals: see read_string."""
     k = d['kind']
     if k == 'array':
         es = d['of']['size']
-        return [decode(d['of'], buf, off + i * es, base) for i in range(d['len'])]
+        return [decode(d['of'], buf, off + i * es, base, literals) for i in range(d['len'])]
     if k == 'struct':
-        return [decode(f['type'], buf, off + f['offset'], base) for f in d['fields']]
+        return [decode(f['type'], buf, off + f['offset'], base, literals) for f in d['fields']]
     raw = buf[off:off + d['size']]
     reloc = ELF['loader'].get(base + off)  # the loader writes an address here: it is never a number
     if reloc is None:
@@ -201,15 +245,22 @@ def decode(d, buf, off, base):
             return bool(raw[0])
         if k == 'float':
             return {'bits': int.from_bytes(raw, 'little')}
-    elif reloc[0]:
+    elif reloc[0]:  # a symbol that this file does not define
         return {'sym': reloc[0], 'off': reloc[1]}
     addr = reloc[1] if reloc else int.from_bytes(raw, 'little')  # a pointer, or an address in a number
     if addr == 0:
         return None
-    r = info_symbol(addr)
-    if r:  # into a named variable or function
-        return {'sym': r[0], 'off': r[1]}
-    return {'s': read_cstr(addr).hex()} if k == 'str' else {'addr': addr}  # a string literal has no symbol
+    # C allows a pointer to the end of an array. The end of record X can also be the start of another
+    # variable or of a string literal: the value then gets 'end_of' X, and the initializer text decides
+    # (findings.Source.resolve_ends).
+    hit, end = target_at(addr), REC_ENDS.get(addr)
+    if hit is None and end is not None and k != 'str':
+        return {'id': end['id'], 'off': end['size']}
+    if hit is None:
+        hit = read_string(addr, literals) if k == 'str' else {'addr': addr}  # a string literal has no symbol
+    if end is not None and hit.get('off', 0) == 0 and 'addr' not in hit:
+        hit['end_of'] = end['id']
+    return hit
 
 
 def listed_names(cmd):
@@ -225,6 +276,9 @@ def symbols_named(name):
             if s.addr_class != gdb.SYMBOL_LOC_UNRESOLVED and s.symtab]
 
 
+_unit_cache = {}
+
+
 def unit_files(sym):
     """The .c files of the compilation unit of sym. gdb has no Python object for a compilation unit,
     but each unit has its own global and static block. The result is the .c files of their symbols:
@@ -236,54 +290,50 @@ def unit_files(sym):
     return _unit_cache[sb]
 
 
-def same_data(a, b):
-    """True if two records are one header table in two units: the same type and bytes, or both on
-    the stack. If the bytes cannot be read, the records stay separate."""
-    if (a['ctype'], a['size']) != (b['ctype'], b['size']):
-        return False
-    if a['addr'] is None or a['addr'] == b['addr']:
-        return True
-    try:
-        return read_bytes(a) == read_bytes(b)
-    except gdb.error:
-        return False
+AGGREGATES = (gdb.TYPE_CODE_ARRAY, gdb.TYPE_CODE_STRUCT, gdb.TYPE_CODE_UNION)
 
 
 def record(sym, func, storage):
     """The record of one variable, or None (no source file, or no address). A stack variable has no
-    address and no values."""
+    address and no values. A type that the tool cannot read makes the record unsupported, so that
+    only this variable is affected."""
     st = sym.symtab
     if st is None:
         return None
-    d = describe(sym.type)
-    r = {'name': sym.name, 'func': func, 'storage': storage, 'file': st.fullname(),
-         'line': sym.line, 'addr': None, 'section': None, 'writable': False, 'nobits': False,
-         'exported': storage == 'global' and sym.linkage_name in ELF['exports'],
-         'ctype': str(sym.type), 'size': sym.type.sizeof,
-         'desc': d, 'is_array': d['kind'] == 'array', 'leaves': leaves(d), 'leaves_chararr1': leaves(d, True),
-         'nonzero': None, 'nonzero_chararr1': None, 'unsupported': unsupported(d), 'pointers': has_pointer(d),
-         'units': unit_files(sym)}
-    if storage == 'stack':
-        return r
-    addr = sym.value().address
-    if addr is None:
-        return None
-    r['addr'] = int(addr)
-    sec = info_symbol(r['addr'])
-    r['section'] = sec[2] if sec else None
-    r['writable'] = ELF['sections'].get(r['section'], NO_SECTION)['writable']
-    r['nobits'] = ELF['sections'].get(r['section'], NO_SECTION)['nobits']
     try:
-        buf = read_bytes(r)
-        r['nonzero'], r['nonzero_chararr1'] = nonzero(d, buf, 0), nonzero(d, buf, 0, True)
-    except gdb.error:
-        pass
+        d = describe(sym.type)
+    except Exception as e:  # noqa: BLE001
+        d = {'kind': 'unsupported', 'why': 'type not readable (%s)' % type(e).__name__, 'names': [], 'size': 0}
+    real = os.path.realpath(st.fullname())
+    r = {'name': sym.name, 'func': func, 'storage': storage, 'file': st.fullname(),
+         'line': sym.line, 'addr': None, 'section': None, 'writable': False, 'nobits': False, 'exported': False,
+         'ctype': str(sym.type), 'size': sym.type.sizeof, 'desc': d, 'kind': d['kind'],
+         'aggregate': sym.type.strip_typedefs().code in AGGREGATES,
+         'leaves': leaves(d), 'leaves_chararr1': leaves(d, True), 'nonzero': None, 'nonzero_chararr1': None,
+         'unsupported': unsupported(d), 'pointers': has_pointer(d), 'strings': has_pointer(d, ('str',)), 'units': unit_files(sym), 'digest': 'stack'}
+    if storage != 'stack':
+        addr = sym.value().address
+        if addr is None:
+            return None
+        r['addr'] = int(addr)
+        r['addrs'] = [r['addr']]
+        r['section'] = section_of(r['addr'])
+        r['writable'] = ELF['sections'].get(r['section'], NO_SECTION)['writable']
+        r['nobits'] = ELF['sections'].get(r['section'], NO_SECTION)['nobits']
+        r['exported'] = storage == 'global' and r['addr'] in ELF['exports']
+        try:
+            buf = read_bytes(r)
+            r['digest'] = hashlib.sha1(buf).hexdigest()[:12]
+            r['nonzero'], r['nonzero_chararr1'] = nonzero(d, buf, 0), nonzero(d, buf, 0, True)
+        except gdb.error:
+            r['digest'] = 'unread%x' % r['addr']
+    r['id'] = '%s:%d:%s:%s#%s' % (real, r['line'], func or '', r['name'], r['digest'])
     return r
 
 
-def is_stack_array(sym):
+def is_stack_aggregate(sym):
     return (sym.is_variable and not sym.is_argument and sym.addr_class != gdb.SYMBOL_LOC_STATIC
-            and sym.type.strip_typedefs().code == gdb.TYPE_CODE_ARRAY)
+            and sym.type.strip_typedefs().code in AGGREGATES)
 
 
 def source_files():
@@ -295,7 +345,7 @@ def source_files():
 
 def inventory():
     """(records, live lines): all variables with static storage (file scope, and every block of
-    every function), and the arrays on the stack. live: {file: set of lines} with code or variables."""
+    every function), and the aggregates on the stack. live: {file: set of lines} with code or variables."""
     recs, seen, live = [], {}, {}
     real = functools.lru_cache(maxsize=None)(os.path.realpath)  # one call per line-table entry: cache it
 
@@ -315,12 +365,12 @@ def inventory():
         if not r:
             return
         mark(r['file'], r['line'])
-        k = (real(r['file']), sym.line, sym.name, func)
-        for old in seen.get(k, []):
-            if same_data(old, r):
-                old['units'] = sorted(set(old['units'] + r['units']))
-                return
-        seen.setdefault(k, []).append(r)
+        old = seen.get(r['id'])
+        if old:
+            old['units'] = sorted(set(old['units'] + r['units']))
+            old['addrs'] = sorted(set(old.get('addrs', []) + r.get('addrs', [])))
+            return
+        seen[r['id']] = r
         recs.append(r)
 
     # The compilation units: gdb has no list of them, but each defined symbol gives its unit. The
@@ -357,51 +407,51 @@ def inventory():
         for s in b:
             if s.is_variable and s.addr_class == gdb.SYMBOL_LOC_STATIC:
                 add(s, func, 'function')
-            elif is_stack_array(s):
+            elif is_stack_aggregate(s):
                 add(s, func, 'stack')
     return recs, live
 
 
-def pointer_targets(value):
-    """The type of every array that a pointer in value points into."""
-    targets, stack = {}, [value]
-    while stack:
-        v = stack.pop()
-        if isinstance(v, list):
-            stack += v
-        elif isinstance(v, dict) and 'sym' in v and v['sym'] not in targets:
-            syms = symbols_named(v['sym'])
-            targets[v['sym']] = describe(syms[0].type) if syms else None
-    return targets
-
-
 def dump(recs, targets):
-    """One result for each target: the record with its values, or {key, error, choices}. A stack
-    record or a record with an unsupported type has no value."""
+    """One result for each target: the record with its values, or {key, error, choices}. A target with
+    an id selects that record. A target without a key gets the shortest key of its record. A stack
+    record or a record with an unsupported type has no value. An error in the values of one record is
+    its read_error."""
+    by_id = {r['id']: r for r in recs}
+    named = keys.by_name(recs)
+    key = lambda r: keys.key_of(r, named[r['name']])[0]  # noqa: E731
     out = []
     for w in targets:
-        sel = keys.select(recs, w)
+        sel = keys.select(named.get(w['name'], []), w)
         if len(sel) != 1:
-            out.append({'key': w['key'], 'error': 'matched %d variables' % len(sel),
-                        'choices': [keys.key_of(r, recs)[0] for r in sel]})
+            out.append({'key': w['key'], 'error': 'matched %d variables' % len(sel), 'choices': [key(r) for r in sel]})
             continue
-        r = dict(sel[0], key=w['key'])
+        r = dict(sel[0], key=w['key'] or key(sel[0]), literals=w.get('literals'))
         if r['storage'] != 'stack' and not r['unsupported']:
-            r['value'] = decode(r['desc'], read_bytes(r), 0, r['addr'])
-            r['targets'] = pointer_targets(r['value'])
+            lits = [bytes.fromhex(x) for x in w.get('literals') or []]
+            try:
+                r['value'] = decode(r['desc'], read_bytes(r), 0, r['addr'], lits)
+            except Exception as e:  # noqa: BLE001
+                r['read_error'] = '%s: %s' % (type(e).__name__, e)
+        r['targets'] = {i: dict({k: by_id[i][k] for k in ('name', 'func', 'file', 'line', 'desc')}, key=key(by_id[i]))
+                        for i in values.pointer_ids(r.get('value')) if i in by_id}
         out.append(r)
     return out
 
 
 def main():
-    args = json.loads(os.environ['T2R_ARGS'])
+    global REC_STARTS, REC_SPANS
     recs, live = inventory()
-    if args['mode'] == 'inventory':
+    if ARGS['mode'] == 'inventory':
         for r in recs:
             del r['desc']
         result = {'records': recs, 'live': {f: sorted(ls) for f, ls in live.items()}, 'sources': source_files()}
     else:
-        result = dump(recs, args['targets'])
+        REC_SPANS = sorted(((a, a + max(r['size'], 1), r) for r in recs for a in r.get('addrs', [])),
+                           key=lambda s: s[:2])
+        REC_STARTS = starts(REC_SPANS)
+        REC_ENDS.update((a + r['size'], r) for r in recs for a in r.get('addrs', []) if r['size'])
+        result = dump(recs, ARGS['targets'])
     with open(os.environ['T2R_OUT'], 'w') as f:
         json.dump(result, f)
 

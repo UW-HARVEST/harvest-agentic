@@ -14,9 +14,11 @@ must change the tool. For normal use, read `tool-usage.md`.
 | `tab2rust_lib/gdbrun.py` | Starts gdb with `gdb_extract.py` and reads its JSON result. |
 | `tab2rust_lib/gdb_extract.py` | Runs inside gdb. Lists the variables, the live lines and the source files, and decodes bytes. |
 | `tab2rust_lib/keys.py` | Keys (`--symbol` values): the shortest unique key, and the records that a key selects. gdb_extract.py also uses it. |
-| `tab2rust_lib/records.py` | The records of a binary for `detect`, `translate`, `dump` and `verify_values.py`: gdb_extract records, and the values of stack arrays from their static copies. |
+| `tab2rust_lib/records.py` | The records of one or more binaries for `detect`, `translate`, `dump` and `verify_values.py`: gdb_extract records, merged by id, and the values of stack arrays from their static copies. |
 | `tab2rust_lib/stackcopy.py` | `build` part: static copies of the stack arrays, their library and the manifest. Read part: find the manifest of a binary, and check a copy. |
-| `tab2rust_lib/elfinfo.py` | ELF facts from the header and one `readelf` run: the file type, the section flags, the relocations, and the data objects of the dynamic symbol table. gdb_extract.py and `build` use it. |
+| `tab2rust_lib/linker.py` | Links objects of a build into a shared library, with stubs for the symbols that the linker cannot leave undefined. `stackcopy.py` and `probe.py` use it. |
+| `tab2rust_lib/values.py` | Walks over decoded values: items, pointers, and pointer target ids. gdb_extract.py also uses it. |
+| `tab2rust_lib/elfinfo.py` | ELF facts from the header and one `readelf` run: the file type, the sections, the symbols, the relocations, and the exported data objects. gdb_extract.py and `build` use it. |
 | `tab2rust_lib/compdb.py` | `compile_commands.json`: the compiled files and their flags. `probe` and `stackcopy.py` use it. |
 | `tab2rust_lib/findings.py` | Joins text candidates and gdb records. `detect` and `translate` both use it. |
 | `tab2rust_lib/classify.py` | PURE or TAINTED, the reasons, and the notes. |
@@ -25,17 +27,17 @@ must change the tool. For normal use, read `tool-usage.md`.
 | `tab2rust_lib/emit.py` | Converts type descriptions and values to Rust text. |
 | `tab2rust_lib/translate.py` | `translate` command: dump, classify, emit, write, `rustc` check. |
 | `tab2rust_lib/consts.py` | `probe --rust`: Rust constants from probe values. Uses the literal functions of `emit.py`. |
-| `tab2rust_lib/rustcheck.py` | Compiles a generated file alone with `rustc`. |
+| `tab2rust_lib/rustcheck.py` | Runs `rustc` in the directory of a Rust file (so the toolchain file of its crate applies), and compiles a generated file alone. |
 | `tab2rust_lib/dump.py`, `probe.py`, `build.py` | The other commands. |
 | `tests/run_tests.py` | Regression test on `tests/fixture/`. `build` compiles it with its `CMakeLists.txt` (`tables.c` and `tables_unit2.c`. `tables_unused.c`, `tables_feature.c` and `tables_guard.h` are not compiled). Run it after each change. |
-| `tests/verify_values.py` | Compares a Rust file with the C binary through `{:?}` output. |
+| `tests/verify_values.py` | Compares a Rust file with the C binary through `{:?}` output. A pointer is compared with the values that it can reach, so a wrong target fails. A string must be a literal of its initializer (`--src`), so a cut or a longer string fails. Each table prints in its own process: a print that fails or does not end (pointers in a cycle) is reported as not checked. End pointers use `resolve_ends` of `translate`. |
 
 ## Data flow
 
 ```
 C source --lexer, preproc--> candidates (file, lines, text items, facts), macros
                                    \
-debug binary --gdb_extract--> records, live lines, source files --findings--> classes --> detect report
+debug binaries --gdb_extract--> records, live lines, source files --findings--> classes --> detect report
                  + static copies (records.py)  |
                translate: dump (values) --findings--> class --> emit --> Rust file --> rustc check
 
@@ -68,25 +70,34 @@ array on the stack:
    each entry. It walks up to the function block and keeps every block. A
    header has one symtab for each compilation unit, so the key is
    (file, compilation unit). A block gives the static variables and the
-   arrays on the stack. A stack record has no address and no values.
+   arrays, structs and unions on the stack. A stack record has no address
+   and no values.
    The compiler's own variables (`DW_AT_artificial`, for example
    `__PRETTY_FUNCTION__`) are not records.
 4. Each record has the type description (`describe`), the address, the
-   section and its ELF flags (`writable`: the W flag and not in the
-   GNU_RELRO segment, `nobits`: no file contents), `exported` (a global
-   record whose name is a data object of the dynamic symbol table), `storage` (`global`,
+   section that has the address and its ELF flags (`writable`: the W flag
+   and not in the GNU_RELRO segment, `nobits`: no file contents),
+   `exported` (the dynamic symbol table has a data object at its address),
+   `aggregate` (an array, struct or union), `storage` (`global`,
    `file`, `function`, or `stack`), the number of scalar values (`leaves`),
    the number of values that are not zero (`nonzero`), and `pointers` (the
-   type has a pointer at any depth).
+   type has a pointer at any depth). A type that `describe` cannot read
+   makes only that record unsupported.
+   `id` is the real path, the line, the function, the name, and a digest of
+   the bytes (the loader words masked). It is unique in a binary, and equal
+   for the same variable in other binaries.
 5. Each record has `units`: the `.c` files of its compilation units
    (`unit_files`). The gdb Python API has no compilation-unit object. But
    each unit has its own global and static block, so the tool takes the
    `.c` files of the symbols in these two blocks. A unit that includes a
    `.c` file gives two files. A unit without its own symbols gives none.
 6. A header table has one copy in each unit that includes it. Copies with
-   the same real path, line, name, and bytes become one record. Their
+   the same id (real path, line, name, and bytes) become one record. Their
    units are merged. Copies with different bytes (or bytes that gdb cannot
    read) stay separate records. `keys.key_of` then adds `@UNIT` to their keys.
+   A merged record keeps all addresses (`addrs`), so a pointer into any copy
+   finds it. `records.inventory` merges the records of several binaries by id in the
+   same way. Each record lists its `binaries`.
 7. `live`: for each file, the lines with code (line tables) or a variable.
    `sources`: the files of `info sources`. `deadcode.py` uses both.
 
@@ -100,6 +111,9 @@ items of one initializer row, so that the text count can be compared).
 `describe` has no cache. Do not add a cache with `str(type)` as the key.
 Each anonymous struct prints as `struct {...}`, so two different structs
 get the same key. Then one array gets the field layout of another array.
+A C type can contain itself only through a pointer. The target of a
+pointer is always shallow (no struct or union members), and every part of
+a shallow type is shallow. Thus the description of a recursive type ends.
 
 **Values.** `decode` reads the bytes of the variable in one block and
 converts them with the description. A section without file contents
@@ -111,13 +125,46 @@ file (for example a pointer to a global variable). A word with a
 `RELATIVE` relocation holds an address in this file. Such a word is always
 an address, never a number:
 
-- A symbol relocation gives `{"sym": NAME, "off": ADDEND}`.
-- Other pointers: `info symbol` on the address. An address inside a named
-  variable or function gives `{"sym": NAME, "off": BYTES}`. A string literal
-  has no symbol: a `str` pointer to it is read up to the NUL (`{"s": HEX}`).
-  Thus a `str` pointer into a named char array is a reference, not a string.
+The address of a pointer gives its target, never a name (debuggers can
+print a symbol name in another form):
+
+- A relocation to a symbol that the file does not define gives
+  `{"sym": NAME, "off": ADDEND}`. A relocation to a defined symbol gives
+  its address (`elfinfo.read`).
+- An address inside a record gives `{"id": ID, "off": BYTES}`. The dump
+  result has `targets`: the key, name, file, line and type of each id.
+- An address inside an ELF symbol without a record gives `{"sym": NAME,
+  "off": BYTES}`.
+- Other `str` pointers point to a string literal (`{"s": HEX}`). The bytes
+  before the first NUL are always part of the literal. The binary does not
+  show where a literal ends: literals lie next to each other. Only the
+  literals of the initializer of the table are evidence
+  (`findings.Source.literals`: its text, its body files, and the macros
+  that it uses). If one of them has a NUL inside, `translate.prepare` reads
+  the table again with them (the `literals` of a target). Then the literal
+  that starts with these bytes and that the file has at the address gives
+  the length. If none or two fit, the value gets `unsure`, and `translate`
+  refuses the table.
+  A `str` pointer into a named char array is a reference, not a string.
+- C allows a pointer to the end of an array. An address at the end of
+  record X is the end of X if nothing starts there. If a variable or a
+  string literal starts there, the value gets `end_of` X, and
+  `findings.Source.resolve_ends` decides with the text of the initializer
+  item of that value (`element_texts`: the items must match the values one
+  to one, with no preprocessor line and no macro that gives several items
+  in the initializer), with the macros that it uses: the end of X if it adds to X
+  (`X + N` or `X[N]`, N the length of X or not a number) and does not name
+  the other one, the other one if it names it and does not add to X. Else
+  the pointer is `ambiguous`, and `translate` refuses the table.
 - A number field with a relocation gets the address form. `emit.py` then
   refuses the table.
+
+`records.dump` with `follow` also returns the records that the pointers
+point into, also indirectly (`translate --with-targets`,
+`verify_values.py`): it asks gdb for the missing ids until none is missing.
+`translate` keeps only the records that the resolved pointers reach.
+An error in the values of one record is its `read_error`. `values.py` has
+the walks over decoded values.
 
 `read_bytes` marks the relocated words as not zero, for `nonzero`. A stack
 record or a record with an unsupported type has no value.
@@ -143,17 +190,23 @@ An array on the stack has no values in the binary. At the end of `build`,
    of the file.
 4. It links all objects into `tab2rust-stack/stack.so` with
    `--allow-multiple-definition` (each copy has all functions of its file).
+   `linker.link_shared` gives a stub to each symbol of another file that
+   the linker cannot leave undefined (for example hidden visibility). An
+   object with another link error is removed, and its arrays get the
+   linker message as the reason.
 5. It writes `tab2rust-stack/stack.json`: the binaries of the build, the
-   library, the compiled files, and the arrays that failed.
+   library, the compiled files, the arrays with a copy, and the arrays
+   that failed.
 
 `records.fill` runs after each gdb read of a binary. `stackcopy.load` looks
 for the manifest in the parent directories of the binary, and uses it only
 if the manifest lists the binary. For each stack record, gdb reads the
 twin in the library. The key has the real path and the line (`keys.matches`).
 `stackcopy.why_not` checks the twin: it is a static, it has the same C type
-and size, and each pointer target is defined in the library (a pointer to
-another file has no target there). A good twin gives `copy=True`, the
-values and the nonzero counts. Else the record gets `copy_error`.
+and size, and each pointer target is a record that the original binary also
+has (`outside`): not a symbol of another file or a stub, and not the copy
+of another stack array. A good twin gives `copy=True`, the values and the
+nonzero counts. Else the record gets `copy_error`.
 
 ## Classification (findings.py, classify.py, deadcode.py)
 
@@ -168,7 +221,10 @@ previous `;`, `{`, or `}`, and skips a struct, union, or enum body. With
 `#line`, the record has the presumed line (`SrcFile.presumed`) and a path
 that ends with the `#line` file name (`lexer.is_line_file`: the compiler
 joins the name to its working directory). If several records match, the
-records with the name of the candidate win. `Source.check_paths` stops if
+records with the name of the candidate win. A file-scope declaration
+without an initializer before the definition gives the record its line.
+Thus a file-scope candidate without a record takes a file-scope record of
+the same file and name from an earlier line that no candidate has. `Source.check_paths` stops if
 no file of the binary is under the source directory.
 
 The function, the storage, and the name of a finding with a record come
@@ -176,11 +232,12 @@ from the record. The text gives them only for a DEAD finding (no record).
 Then `lexer.function_bodies` finds the function: the outermost brace block
 whose head is a function head (it ends with its parameter list).
 
-**Findings.** A finding is an array with 30 (`--min`) or more text items,
-with the items of its body files. The binary values do not count. A
-concatenation counts its lines. A record without a candidate is a finding
-with the note `not in text` if it is an array with 30 or more binary values
-and its section has file contents.
+**Findings.** A finding is an aggregate (array, struct or union) with 30
+(`--min`) or more text items, with the items of its body files. The binary
+values do not count. A concatenation counts its lines. A record without a
+candidate is a finding with the note `not in text` if it is an aggregate
+with 30 or more binary values and its section has file contents. A
+candidate without a record in any binary is DEAD.
 
 **Class.**
 
@@ -209,7 +266,8 @@ parentheses, or a brace, also through other macros). This gives the note
 `macro items`. The second cause is zero fill: the binary has no more
 nonzero values than the text has items. This gives the note `zero fill`.
 
-**Notes** (`classify.text_notes`, `classify.classify`): `#if` (also
+**Notes** (`classify.text_notes`, `classify.classify`): `string length`
+(a `not in text` record with char pointers), `#if` (also
 `#define` and `#undef` inside the initializer), `body in FILE`,
 `macro items`, `zero fill`, `no braces`, `not in text`, `writable` (the
 ELF flags of the section, with `pointers can change` if the record has
@@ -234,10 +292,22 @@ a type description. Both use `ctx`, a path such as `NAME[]` or
   renamed struct keeps its `Option` fields. `unused_structs` gives the keys
   that matched nothing.
 - A struct without a spec path gets a `#[repr(C)]` definition in the output.
-- A pointer becomes `&TARGET[i][j]`. `index_path` finds the indexes from the
-  byte offset and the target type. The target is an array in the same
-  command (`Emitter.batch`), a spec `pointers` entry, or the upper-case C
-  name with a NOTE.
+- A pointer into an array becomes a slice from its element to the end of
+  that array (`TARGET.as_slice().split_at(i).1`, or `as_flattened()` for an
+  array of arrays, after the struct fields and array elements that lead to
+  that array: `element_at`), so that Rust code can read the elements after it
+  without an out-of-bounds offset. A pointer field is a slice if one of its
+  values points into an array (`find_nullable` collects `slices`). Then a
+  pointer to a single object is `core::slice::from_ref(&TARGET)`.
+  `element_at` finds the flat element number from the byte offset and the
+  target type. Slices and string references do not have the C layout, so
+  `Emitter.item` refuses `export_name` for a table with them (`fat`). The target (by id) is a variable of the
+  same command (`Emitter.batch`), a spec `pointers` entry (by key or C
+  name), or its default Rust name. A default name goes to `missing`, and
+  `translate` prints one NOTE for all of them.
+- `translate.unique_names` makes equal default Rust names different: the
+  file name in front, the line at the end, both, or a number, the first
+  form that is not the name of another variable of the command.
 - Integers are printed with the bit width of the Rust type, so a changed
   type (for example `char` as `u8`) keeps the bits. `MIN` values use
   `i32::MIN` and similar, because their positive literal does not fit.
@@ -255,8 +325,11 @@ compile error gives the line, and the name is dropped. The first pass finds
 the kind of each name with `_Generic`. The second pass stores the values in
 one array for each kind. It also stores the sign of each value, and the size
 (`sizeof`) and sign (`(__typeof__(X))-1 < 0`) of each C type. The probe is
-linked as a shared library, so string pointers are relocated. Then
-`gdb_extract.py` reads the arrays.
+linked as a shared library (`linker.link_shared`), so string pointers are
+relocated. Then `gdb_extract.py` reads the arrays. A third pass runs only
+for a string whose `sizeof` is larger than its text before the first NUL
+(a NUL inside): the string initializes a char array, and the declared
+length gives all bytes.
 
 gcc runs with `LC_ALL=C`, so the error text is stable. It also runs with
 `-ftrack-macro-expansion=0`. Without it, gcc gives an error in a macro
@@ -299,6 +372,11 @@ result.
   in a header, or in a binary that `build` did not make, is TAINTED.
 - No unions, bit-fields, function pointers, void pointers, or `long double`.
 - A pointer must point at a whole element of another array.
+- A function-like macro that makes an end pointer (`END_OF(a)`) does not get its arguments: its item is ambiguous.
+- The length of a string with a NUL inside comes only from the literals of
+  the initializer text (and its body files and macros). A table without
+  text (`not in text`), or a literal from a file outside the source
+  directory, gives strings that end at their first NUL.
 - Values are for the host build (x86-64 Linux). Types such as `long` and
   `char` signedness follow the host.
 - Text items are a lexical count. An unusual initializer can give the

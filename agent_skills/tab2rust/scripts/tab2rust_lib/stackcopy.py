@@ -1,4 +1,5 @@
-"""Static copies of the arrays on the stack. build calls make(). records.py reads the result.
+"""Static copies of the arrays (and other aggregates) on the stack. build calls make(). records.py
+reads the result.
 
 An array inside a function without 'static' has no values in the binary. make() takes these
 arrays from the debug information of the binaries, and finds their declarations with the same
@@ -8,6 +9,7 @@ The declarations stay in their functions, so local types, macros and constants s
 '#line' keeps the original file and line numbers in the debug information. An array whose
 initializer is not constant gives a compile error in its lines. make() removes it and compiles
 again. One library links all copies. Its records then give the values (records.py).
+A failure of one array or one copy only removes that array or copy, with the reason.
 """
 import concurrent.futures
 import json
@@ -15,7 +17,7 @@ import os
 import re
 import subprocess
 
-from . import compdb, die, findings, gdbrun
+from . import compdb, findings, gdbrun, linker, values
 
 DIR = 'tab2rust-stack'
 MANIFEST = 'stack.json'
@@ -23,8 +25,13 @@ ERROR_RE = re.compile(r'^(.*?):(\d+):\d+: error: (.*)$', re.M)
 
 
 def stack_arrays(src_root, binaries, units):
-    """{compiled .c file: [text candidates]} of the arrays on the stack of the binaries."""
-    recs = [r for b in binaries for r in gdbrun.inventory(b)['records'] if r['storage'] == 'stack']
+    """{compiled .c file: [text candidates]} of the aggregates on the stack of the binaries."""
+    recs = []
+    for b in binaries:
+        try:
+            recs += [r for r in gdbrun.inventory(b)['records'] if r['storage'] == 'stack']
+        except gdbrun.GdbFailed as e:
+            print(f'skipped for static copies: {e}'.split('\n')[0])
     src = findings.Source(src_root)
     src.attach(recs)
     out = {}
@@ -78,20 +85,22 @@ def make(src_root, build_dir, binaries, jobs):
             for i, (path, cands) in enumerate(sorted(stack_arrays(src_root, binaries, units).items()))]
     with concurrent.futures.ThreadPoolExecutor(jobs) as ex:
         results = list(ex.map(lambda w: compile_copy(*w), work))
-    objs = [w[3] for w, (ok, _) in zip(work, results) if ok]
-    lib = os.path.join(out, 'stack.so') if objs else None
-    if lib:
-        p = subprocess.run(['gcc', '-shared', '-Wl,--allow-multiple-definition', '-o', lib] + objs,
-                           capture_output=True, text=True)
-        if p.returncode:
-            die('cannot link the static copies of the stack arrays:\n' + p.stderr[-2000:])
-    failed = [dict(file=w[0], l0=c['l0'], l1=c['l1'], error=msg) for w, (_, f) in zip(work, results) for c, msg in f]
+    lib, dropped = linker.link_shared([w[3] for w, (ok, _) in zip(work, results) if ok], os.path.join(out, 'stack.so'))
+    failed, copied = [], []
+    for (path, _, cands, obj), (_, errors) in zip(work, results):
+        bad = {id(c): msg for c, msg in errors}
+        for c in cands:
+            why = bad.get(id(c)) or (dropped.get(obj) and 'the copy ' + dropped[obj])
+            span = dict(file=path, l0=c['l0'], l1=c['l1'])
+            if why:
+                failed.append(dict(span, error=why))
+            else:
+                copied.append(span)
     manifest = dict(binaries=sorted({os.path.realpath(b) for b in binaries}), library=lib, units=sorted(units),
-                    failed=failed)
+                    copied=copied, failed=failed)
     with open(os.path.join(out, MANIFEST), 'w') as f:
         json.dump(manifest, f, indent=1)
-    total = sum(len(w[2]) for w in work)
-    return total - len(failed), len(failed)
+    return len(copied), len(failed)
 
 
 def load(binary):
@@ -120,6 +129,18 @@ def why_not(m, r, twin):
                     'no copy found')
     if (twin['ctype'], twin['size']) != (r['ctype'], r['size']):
         return 'the copy has another type'
-    if None in (twin.get('targets') or {}).values():  # a pointer to a variable that the copies do not define
+    if outside(m, twin.get('value'), twin.get('targets') or {}):
         return 'pointers into other files'
     return None
+
+
+def outside(m, value, targets):
+    """True if a pointer in value has no target that the original binary also has: a variable of
+    another file (no debug record, or a stub), or the copy of another array on the stack."""
+    for v in values.pointers(value):
+        if 'id' not in v:
+            return True
+        path, line = os.path.realpath(targets[v['id']]['file']), targets[v['id']]['line']
+        if any(c['file'] == path and c['l0'] <= line <= c['l1'] for c in m.get('copied', [])):
+            return True
+    return False

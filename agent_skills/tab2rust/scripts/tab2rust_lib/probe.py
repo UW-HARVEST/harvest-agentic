@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from . import compdb, consts, die, gdbrun, lexer
+from . import compdb, consts, die, gdbrun, lexer, linker
 
 KIND = '_Generic(({n}), char*: 3, const char*: 3, float: 2, double: 2, long double: 2, default: 1)'
 ARRAYS = {1: ('unsigned long long', 't2r_int', '(unsigned long long)({n})'),
@@ -34,11 +34,25 @@ def span_names(path, l0=None, l1=None):
     return list(dict.fromkeys(names))
 
 
+def gcc(src, flags, cwd):
+    """Compile src to src.o. -ftrack-macro-expansion=0: gcc reports an error in a macro expansion at
+    the probe line, not at the #define in a header, so the error names the line of the name."""
+    return subprocess.run(['gcc', '-g', '-O0', '-fPIC', '-w', '-ftrack-macro-expansion=0', '-c', '-o', src + '.o', src]
+                          + flags, capture_output=True, text=True, cwd=cwd, env=dict(os.environ, LC_ALL='C'))
+
+
+def link(src):
+    """The shared library of src.o. The symbols of the other files of the build get stubs (linker.py)."""
+    so, dropped = linker.link_shared([src + '.o'], src + '.so')
+    if so is None:
+        die('probe link failed: ' + next(iter(dropped.values())))
+    return so
+
+
 def compile_names(td, tu, flags, cwd, arrays):
     """Compile arrays {var: (ctype, [(name, expr)])}. A name whose line fails is dropped from all
     arrays. Returns (so, arrays, {dropped name: first gcc error message})."""
-    src, so = os.path.join(td, 'probe.c'), os.path.join(td, 'probe.so')
-    dropped = {}
+    src, dropped = os.path.join(td, 'probe.c'), {}
     for _ in range(8):
         lines, where = [f'#include "{tu}"'], {}
         for var, (ctype, items) in arrays.items():
@@ -49,13 +63,9 @@ def compile_names(td, tu, flags, cwd, arrays):
             lines.append('  0 };')
         with open(src, 'w') as f:
             f.write('\n'.join(lines) + '\n')
-        # -ftrack-macro-expansion=0: gcc reports an error in a macro expansion at the probe line,
-        # not at the #define in a header, so the error names the line of the name.
-        p = subprocess.run(['gcc', '-g', '-O0', '-shared', '-fPIC', '-w', '-ftrack-macro-expansion=0',
-                            '-o', so, src] + flags,
-                           capture_output=True, text=True, cwd=cwd, env=dict(os.environ, LC_ALL='C'))
+        p = gcc(src, flags, cwd)
         if p.returncode == 0:
-            return so, arrays, dropped
+            return link(src), arrays, dropped
         bad = {}
         for m in re.finditer(r'probe\.c:(\d+):\d+: error: (.*)', p.stderr):
             if int(m.group(1)) in where:
@@ -65,6 +75,21 @@ def compile_names(td, tu, flags, cwd, arrays):
         dropped.update(bad)
         arrays = {v: (t, [it for it in items if it[0] not in bad]) for v, (t, items) in arrays.items()}
     die('probe compile failed after several retries')
+
+
+def literal_bytes(td, tu, flags, cwd, names):
+    """{name: {'s': hex}}: the bytes of string literals by their length. Each literal initializes a
+    char array, so the declared length gives the bytes, also after a NUL inside."""
+    if not names:
+        return {}
+    src = os.path.join(td, 'literals.c')
+    with open(src, 'w') as f:
+        f.write(f'#include "{tu}"\n' + ''.join(f'const char t2r_lit{i}[] = {n};\n' for i, n in enumerate(names)))
+    if gcc(src, flags, cwd).returncode:
+        return {}
+    so = link(src)
+    recs = gdbrun.dump(so, [dict(key=str(i), name=f't2r_lit{i}') for i in range(len(names))])
+    return {n: {'s': bytes(x & 0xff for x in r['value'][:-1]).hex()} for n, r in zip(names, recs)}
 
 
 def function_macros(tu, flags, cwd):
@@ -102,10 +127,20 @@ def probe(tu, flags, cwd, names):
         groups['t2r_neg'] = ('signed char', [(n, f'(({n}) < 0)') for n in ints])
         groups['t2r_tsigned'] = ('signed char', [(n, f'((__typeof__({n}))-1 < 0)') for n in ints])
         groups['t2r_size'] = ('int', [(n, f'(int)sizeof({n})') for n in kinds if kinds[n] in (1, 2)])
+        groups['t2r_ssize'] = ('int', [(n, f'(int)sizeof({n})') for n in kinds if kinds[n] == 3])
         so, groups, more = compile_names(td, tu, flags, cwd, {v: g for v, g in groups.items() if g[1]})
         dropped.update(more)
         recs = {r['name']: r for r in gdbrun.dump(so, [dict(key=v, name=v) for v in groups])}
         vals = {var: dict(zip([n for n, _ in items], recs[var]['value'])) for var, (_, items) in groups.items()}
+        # pass 3: a string literal longer than its text before the first NUL has a NUL inside. A char
+        # array that it initializes has its full length.
+        ssize = vals.get('t2r_ssize', {})
+        inner = [n for n, v in vals.get('t2r_str', {}).items() if v and 's' in v and ssize[n] - 1 > len(v['s']) // 2]
+        full = literal_bytes(td, tu, flags, cwd, inner)
+        unsure = [n for n in inner if n not in full]
+        vals.setdefault('t2r_str', {}).update(full)
+        for n in unsure:
+            del vals['t2r_str'][n]
     neg, tsigned, size = (vals.get(v, {}) for v in ('t2r_neg', 't2r_tsigned', 't2r_size'))
     # the name of a char array is an address, not a string constant. (An address of another kind does
     # not compile in the integer arrays: gcc drops it as not constant.)
@@ -126,6 +161,8 @@ def probe(tu, flags, cwd, names):
         reasons['C type larger than 8 bytes (not supported)'] = unsupported
     if addresses:
         reasons['an address, not a constant value'] = addresses
+    if unsure:
+        reasons['a string with a NUL inside: the length is not known'] = unsure
     return {n: out[n] for n in names if n in out}, reasons
 
 

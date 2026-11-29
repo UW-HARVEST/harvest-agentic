@@ -77,7 +77,10 @@ def str_literal(hexs, strings):
             return '"' + ''.join(esc_char(c) for c in raw.decode('utf-8')) + '"'
         except UnicodeDecodeError:
             raise TranslateError(f'the string {raw[:40]!r} is not UTF-8, so it cannot be a &str.'
-                                 ' Use "strings": "cstr" or "bytes".') from None
+                                 ' Use the string type cstr or bytes (spec "strings", probe --str-type).') from None
+    if strings == 'cstr' and 0 in raw:
+        raise TranslateError(f'the string {raw[:40]!r} has a NUL inside, so it cannot be a &CStr.'
+                             ' Use the string type bytes_nul or bytes (spec "strings", probe --str-type).')
     body = ''.join(esc_byte(x) for x in raw)
     return {'cstr': f'c"{body}"', 'bytes': f'b"{body}"', 'bytes_nul': f'b"{body}\\0"'}[strings]
 
@@ -121,28 +124,72 @@ def shorten(text, width):
     return t if len(t) <= width else t[:width - 3] + '...'
 
 
+def default_name(r):
+    """Default Rust name of a variable: the C name in UPPER_SNAKE_CASE, with the function name in front
+    for a variable inside a function."""
+    return upper_snake((r['func'] + '_' if r['func'] else '') + r['name'])
+
+
 def struct_row_name(d, ctx):
     """Default Rust name of a C struct type: its C name, or '<array>_row' for an anonymous struct
     ('<struct>_<field>_row' for an anonymous struct in a field)."""
     return field_ident(d['names'][0]) if d['names'] else re.sub(r'\W', '_', ctx.split('[')[0]).lower() + '_row'
 
 
-def index_path(td, off, to):
-    """Indexes into the target type td that reach an object of type `to` at byte offset off."""
-    if off == 0 and td['kind'] == to['kind'] and td['size'] == to['size'] and td.get('len') == to.get('len'):
-        return []
-    if td['kind'] == 'array' and td['of']['size']:
-        i, rem = divmod(off, td['of']['size'])
-        if i < td['len']:
-            sub = index_path(td['of'], rem, to)
-            return None if sub is None else [i] + sub
-    return None
+def same_shape(a, b):
+    return a['kind'] == b['kind'] and a['size'] == b['size'] and a.get('len') == b.get('len')
+
+
+def flat_at(td, off, to):
+    """(levels, index, element, parent) of a pointer of type `to` at byte off of an object of type td.
+    levels: the arrays from td down to the element type. index: the element number in td as one flat
+    array. It can be the element count (a pointer to the end). parent: the innermost array. A pointer
+    to the whole object has levels 0. None if off is not at an element of td."""
+    levels, d, parent = 0, td, None
+    while not same_shape(d, to):
+        if d['kind'] != 'array' or not d['of']['size']:
+            return None
+        levels, d, parent = levels + 1, d['of'], d
+    if levels == 0:
+        return (0, 0, d, None) if off == 0 else None
+    i, rem = divmod(off, d['size'])
+    return None if rem or i > td['size'] // d['size'] else (levels, i, d, parent)
+
+
+def element_at(td, off, to):
+    """(steps, levels, index, element, parent): the struct fields and array elements from td to the
+    object that the pointer points into (steps: ('field', name, struct type) or ('index', i, None)),
+    then flat_at() in that object. None if off is not at an element. A text (the two choices) if off is
+    the end of an array field and the start of the next field."""
+    steps, d = [], td
+    while True:
+        at = flat_at(d, off, to)
+        if at:
+            return (steps,) + at
+        if d['kind'] == 'struct' and d['fields']:
+            f = next((f for f in d['fields'] if f['offset'] <= off < f['offset'] + f['type']['size']), None)
+            end = next((e for e in d['fields'] if e['offset'] < off == e['offset'] + e['type']['size']
+                        and flat_at(e['type'], e['type']['size'], to)), None)
+            if end and f:
+                return f'the end of field {end["name"]} or the start of field {f["name"]}'
+            if end:
+                f = end
+            if f is None:
+                return None
+            steps.append(('field', f['name'], d))
+            off, d = off - f['offset'], f['type']
+        elif d['kind'] == 'array' and d['of']['size'] and off < d['size']:
+            i, off = divmod(off, d['of']['size'])
+            steps.append(('index', i, None))
+            d = d['of']
+        else:
+            return None
 
 
 class Emitter:
     """Converts one batch of arrays. Collects the struct definitions that the batch needs."""
 
-    def __init__(self, spec, notes):
+    def __init__(self, spec, notes, targets):
         self.types = spec.get('types', {})
         self.structs = spec.get('structs', {})
         self.enums = spec.get('enums', {})
@@ -152,9 +199,12 @@ class Emitter:
         if self.strings not in STRING_TYPES:
             raise TranslateError(f'bad "strings": {self.strings}. Use cstr, bytes, bytes_nul or str.')
         self.notes = notes
+        self.targets = targets  # record id -> {key, name, func, desc} of each pointer target
         self.defs = {}        # Rust struct name -> definition text (None while it is built)
-        self.batch = {}       # C symbol -> (Rust name, type description) of the arrays in this batch
+        self.batch = {}       # record id -> (Rust name, type description) of the variables in this batch
+        self.missing = {}     # key of a pointer target that is not in the batch -> the Rust path in the file
         self.nullable = set()  # pointer positions (ctx) that hold NULL somewhere
+        self.slices = set()   # pointer positions that point into an array somewhere: they are slices
         self.char_refs = set()  # char pointer positions that point into a named array (not a string literal)
         self.char_strs = set()  # char pointer positions that hold a string literal
         self.row_keys = {}    # ctx of the element struct of an array -> ['KEY[]', 'NAME[]']
@@ -190,8 +240,15 @@ class Emitter:
                 self.find_nullable(f['type'], x, local + '.' + f['name'])
         elif k in ('str', 'ptr') and v is None:
             self.nullable.add(ctx)
-        elif k == 'str':
-            (self.char_strs if 's' in v else self.char_refs).add(ctx)
+        elif k == 'str' and 's' in v:
+            self.char_strs.add(ctx)
+        elif k in ('str', 'ptr'):
+            if k == 'str':
+                self.char_refs.add(ctx)
+            td = None if 'addr' in v else self.target(v, False)[1]
+            at = element_at(td, v['off'], d['to']) if td else None
+            if at and not isinstance(at, str) and at[1]:
+                self.slices.add(ctx)
 
     # ----- types -----
 
@@ -229,8 +286,9 @@ class Emitter:
             raise TranslateError('a char pointer field has string literals and pointers into arrays.'
                                  ' Translate this table by hand.')
         if k in ('str', 'ptr'):
+            pointee = self.pointee_type(d['to'], ctx)
             base = (STRING_TYPES[self.strings] if k == 'str' and ctx not in self.char_refs
-                    else f"&'static {self.pointee_type(d['to'], ctx)}")
+                    else f"&'static [{pointee}]" if ctx in self.slices else f"&'static {pointee}")
             return f'Option<{base}>' if ctx in self.nullable else base
         return self.scalar(d)
 
@@ -242,17 +300,16 @@ class Emitter:
         if t['kind'] == 'array':
             return self.rtype(t, ctx + '*')
         if t['kind'] == 'struct':
-            s = self.struct_spec(t, ctx + '*')
-            if s.get('rust'):
-                return s['rust']
-            if t['names']:
-                return field_ident(t['names'][0])
-            raise TranslateError('pointer to an anonymous struct is not supported')
+            return self.struct_type(t, ctx + '*')  # the shallow type: only the name
         raise TranslateError(f'pointer to {t["kind"]} is not supported')
 
     def struct_type(self, d, ctx):
         """Rust path of the struct. Writes a #[repr(C)] definition unless the spec gives a path."""
         s = self.struct_spec(d, ctx)
+        if d['fields'] is None:  # the shallow type of a pointer target: only its name
+            if not s.get('rust') and not d['names']:
+                raise TranslateError('pointer to an anonymous struct is not supported')
+            return s.get('rust') or field_ident(d['names'][0])
         name = s.get('rust') or struct_row_name(d, ctx)
         local = name.split('::')[-1]
         if local not in self.checked:
@@ -265,7 +322,7 @@ class Emitter:
             try:
                 fields = [f'    pub {field_name(s, f["name"])}: {self.rtype(f["type"], local + "." + f["name"])},'
                           for f in d['fields']]
-            except TranslateError:
+            except Exception:
                 del self.defs[local]  # each array of this struct gets the refusal, not a missing definition
                 raise
             self.defs[local] = ('#[repr(C)]\n#[derive(Clone, Copy, Debug, PartialEq)]\n'
@@ -287,36 +344,66 @@ class Emitter:
             return f'{rt}::MIN'  # the positive literal of MIN does not fit the type
         return hex(v) if radix == 'hex' and v >= 0 else str(v)
 
-    def pointer_ref(self, v, to):
-        if 'sym' not in v:
-            raise TranslateError(f'pointer to 0x{v["addr"]:x} has no symbol (for example a string inside a struct)')
-        sym, off = v['sym'], v['off']
-        if sym in self.batch:
-            path, td = self.batch[sym]
+    def target(self, v, note=True):
+        """(Rust path, type description or None) of the target of pointer value v. A target that is
+        not in the batch: the spec "pointers" path (by key or C name), else its default Rust name. With
+        note, such a default name goes to self.missing."""
+        if 'id' in v:
+            if v['id'] in self.batch:
+                return self.batch[v['id']]
+            t = self.targets.get(v['id'])
+            key, name, desc, default = t['key'], t['name'], t['desc'], default_name(t)
+        elif 'sym' in v:  # an ELF symbol without a debug record
+            key = name = v['sym']
+            desc, default = None, upper_snake(name)
         else:
-            path, td = self.pointers.get(sym), v.get('target')
-            if path is None:
-                path = upper_snake(sym)
-                self.notes.append(f'pointer target "{sym}" is not in this command and not in spec "pointers". '
-                                  f'The file uses "{path}". Make sure that it exists.')
-        idx = index_path(td, off, to) if td else ([] if off == 0 else None)
-        if idx is None:
-            raise TranslateError(f'pointer to {sym}+{off} does not point at a whole element of {sym}')
-        if td and to['kind'] in SCALARS:
-            want, have = self.pointee_type(to, ''), self.element_type(td, idx)
-            if have != want:
-                raise TranslateError(f'pointer to {sym}+{off}: the pointer is to {want}, the element of {sym} is {have}'
-                                     ' (a cast in C). Translate this table by hand.')
-        return f'&{path}' + ''.join(f'[{i}]' for i in idx)
+            raise TranslateError(f'pointer to 0x{v["addr"]:x} has no symbol (for example a string inside a struct)')
+        path = self.pointers.get(key) or self.pointers.get(name)
+        if path is None:
+            path = default
+            if note:
+                self.missing[key] = path
+        return path, desc
 
-    def element_type(self, td, idx):
-        """Rust type of the scalar element td[idx...] as the emitter writes it (a char of a byte string is u8)."""
-        parent, d = None, td
-        for _ in idx:
-            parent, d = d, d['of']
-        if parent is not None and self.is_text(parent):
-            return 'u8'
-        return self.scalar(d) if d['kind'] in SCALARS else None
+    def pointer_ref(self, v, to, ctx):
+        """Rust text of a pointer value. A pointer into an array is a slice from that element to the end
+        of the array (an array of arrays as one flat array), so that the Rust code can read the
+        elements after it, as C can. In a slice position, a pointer to a single object is a slice of
+        one element."""
+        path, td = self.target(v)
+        if v.get('ambiguous'):
+            raise TranslateError(f'a pointer is to {v["ambiguous"]}: the tool cannot tell. Translate this table by hand.')
+        off = v['off']
+        at = element_at(td, off, to) if td else ([], 0, 0, None, None) if off == 0 else None
+        if at is None:
+            raise TranslateError(f'pointer to {path}+{off} does not point at a whole element')
+        if isinstance(at, str):
+            raise TranslateError(f'a pointer to {path} is to {at}: the tool cannot tell. Translate this table by hand.')
+        steps, levels, i, el, parent = at
+        inner = path + ''.join(f'.{field_name(self.struct_spec(sd, ""), x)}' if kind == 'field' else f'[{x}]'
+                               for kind, x, sd in steps)
+        if td and to['kind'] in SCALARS:
+            want = self.pointee_type(to, '')
+            have = 'u8' if parent and self.is_text(parent) else self.scalar(el) if el['kind'] in SCALARS else None
+            if have != want:
+                raise TranslateError(f'pointer to {path}+{off}: the pointer is to {want}, the element of {inner} is {have}'
+                                     ' (a cast in C). Translate this table by hand.')
+        if ctx not in self.slices:
+            return f'&{inner}'
+        if not levels:
+            return f'core::slice::from_ref(&{inner})'
+        flat = inner + ('.as_slice()' if levels == 1 else '.as_flattened()' * (levels - 1))
+        return flat + (f'.split_at({i}).1' if i else '')
+
+    def fat(self, d, ctx):
+        """True if the Rust type of d has a slice or a string reference: two words, not the C layout."""
+        k = d['kind']
+        if k == 'array':
+            return not self.is_text(d) and self.fat(d['of'], ctx + '[]')
+        if k == 'struct' and d['fields'] is not None:
+            local = self.struct_name(d, ctx).split('::')[-1]
+            return any(self.fat(f['type'], local + '.' + f['name']) for f in d['fields'])
+        return (k == 'str' and ctx not in self.char_refs) or (k in ('str', 'ptr') and ctx in self.slices)
 
     def value(self, d, v, ctx, radix, indent, per_line, brief=False):
         """Rust text of value v of type d. brief (for the command output): one line. An array of numbers,
@@ -359,7 +446,10 @@ class Emitter:
         if k in ('str', 'ptr'):
             if v is None:
                 return 'None'
-            lit = str_literal(v['s'], self.strings) if 's' in v else self.pointer_ref(v, d['to'])
+            if v.get('unsure'):
+                raise TranslateError(f'the length of a string is not known ({v["unsure"]}).'
+                                     ' Translate this table by hand.')
+            lit = str_literal(v['s'], self.strings) if 's' in v else self.pointer_ref(v, d['to'], ctx)
             return f'Some({lit})' if ctx in self.nullable else lit
         if k == 'float':
             return float_literal(v['bits'], d['size'])
@@ -396,6 +486,9 @@ class Emitter:
         if opts.get('export_name'):
             if kind != 'static':
                 raise TranslateError('export_name needs kind "static"')
+            if self.fat(rec['desc'], rust_name):
+                raise TranslateError('export_name needs the C layout, but the pointers or strings of this table are Rust'
+                                     ' slices or string references (two words each). Translate it by hand.')
             attrs.append(f'#[unsafe(export_name = "{opts["export_name"]}")]')
         vis = opts.get('vis', 'pub')
         return rt, '\n'.join(attrs) + f'\n{vis + " " if vis else ""}{kind} {rust_name}: {rt} = {body};\n'

@@ -4,14 +4,21 @@
     python3 tests/run_tests.py
 
 Builds the fixture with "tab2rust.py build" (tests/fixture/CMakeLists.txt), then checks: the detect
-classes, reasons, notes and report columns, the static copies of stack arrays, the --min rule (text
-items), detect --only and --exclude, the stop on a path mismatch, the translate output (it compiles and
-verify_values.py finds the same values as the C binary) and its summary, the float literals, struct
-renames (also of anonymous structs), the refusals, the keys of header copies, and probe (JSON, --rust,
-skip messages, --span FILE --match).
+classes, reasons, notes and report columns, the static copies of stack arrays (also when a copy does
+not link), the --min rule (text items), detect --only and --exclude, the stop on a path mismatch, the
+translate output (it compiles and verify_values.py finds the same values as the C binary) and its
+summary, the float literals, struct renames (also of anonymous structs), the refusals, the keys of
+header copies, several binaries, pointer targets by address and as slices (into each copy of a header
+table, to the end of an array, into an array of arrays), --with-targets, strings with a NUL inside
+(the length only from the literals of the initializer), export_name with slices, unique default names,
+a declaration before the definition, arguments of any size and the cut output, the rustc toolchain of
+a pinned crate, and probe (JSON, --rust, skip messages, --span FILE --match, a string with a NUL inside).
+The verify_values.py checks include files with a wrong pointer target, a cut string and a longer string:
+they must fail. A table whose pointers form a cycle is reported as not checked.
 """
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -23,7 +30,15 @@ TOOL = os.path.join(HERE, '..', 'scripts', 'tab2rust.py')
 FIXTURE = os.path.join(HERE, 'fixture')
 sys.path.insert(0, os.path.join(HERE, '..', 'scripts'))  # tab2rust_lib, for the unit checks
 
-# CMakeLists.txt compiles tables.c and tables_unit2.c. tables_unused.c, tables_feature.c, tables_guard.h are not compiled.
+# CMakeLists.txt compiles tables.c, tables_unit2.c, tables_more.c and tables_link.c into the library, and
+# tables_prog.c into a program. tables_unused.c, tables_feature.c, tables_guard.h are not compiled.
+def twin_keys():
+    """FILE:LINE:NAME keys of the two arrays with one name in one function (tables_more.c)."""
+    with open(os.path.join(FIXTURE, 'tables_more.c')) as f:
+        return tuple(f'tables_more.c:{k}:twin' for k, line in enumerate(f, 1) if 'uint8_t twin[30]' in line)
+
+
+TWIN_KEYS = twin_keys()
 COPY_KEYS = ('tables_copy.h:copy_tab@tables.c', 'tables_copy.h:copy_tab@tables_unit2.c')
 PURE = {  # key -> note tags
     'perm_tab': (), 'gear_tab': (), 'rows_tab': (), 'grid_tab': (), 'dbl_tab': (), 'xform_tab': (), 'span_tab': (),
@@ -36,6 +51,7 @@ PURE = {  # key -> note tags
     'incl_tab': ('body',), 'writable_tab': ('writable',), 'macro_init_tab': ('not in text',),
     'kv_a_tab': (), 'kv_b_tab': (), 'kv_c_tab': (), 'kw_tab': (), 'ucast_tab': (), 'scast_tab': (),
     COPY_KEYS[0]: (), COPY_KEYS[1]: (),
+    'big_one': (), 'ok_stack': ('stack copy',), 'hs': (), **{k: () for k in TWIN_KEYS},
 }
 SMALL = ('text_tab', 'short_tab')  # fewer than 30 text items (more binary values): not findings, but PURE
 # the "writable" note says "pointers can change" only for these
@@ -43,27 +59,29 @@ POINTER_WRITABLE = {'name_tab': True, 'ptr_tab': True, 'link_tab': True, 'writab
 TAINTED = {  # key -> reason tags
     'union_tab': ('type',), 'fn_tab': ('type',), 'excess_tab': ('count',), 'stack_fn': ('type',),
     'param_stack': ('stack',), 'extern_stack': ('stack',), 'hdr_stack': ('stack',),
+    'rec_tab': ('type',), 'hid_stack': ('stack',), 'tls_stack': ('stack',),
 }
 # why a stack array has no static copy
 STACK_TEXT = {'param_stack': 'initializer element is not constant', 'extern_stack': 'stack (pointers into other files)',
-              'hdr_stack': 'stack (not in a compiled .c file)'}
+              'hdr_stack': 'stack (not in a compiled .c file)', 'hid_stack': 'stack (pointers into other files)',
+              'tls_stack': 'stack (the copy does not link: '}
 # translate refuses these PURE arrays (the emitter cannot write them): key -> message part
 EMIT_REFUSED = {'mixed_tab': 'string literals and pointers into arrays', 'addr_tab': 'a number holds an address',
-                'scast_tab': 'the pointer is to u8, the element of fx_sbytes is i8 (a cast in C)'}
+                'scast_tab': 'the pointer is to u8, the element of FX_SBYTES is i8 (a cast in C)'}
 # arrays of one struct type share one definition: kv_c_tab (pointers into an array) cannot share it with
 # kv_a_tab (string literals). kv_b_tab (a NULL name) makes the shared field an Option.
 SHARED_MIXED = ('kv_a_tab', 'kv_c_tab')
 # values of the stack copies and of pointers, as Rust {:?} prints them (from the C text)
 STACK_VALUES = {'c::FX_STACK_LIVE_STACK[31]': '32', 'c::FX_LOCAL_COPY_ROWS[0].b': '225', 'c::FX_LOCAL_COPY_ROWS[2].b': '7',
                 'c::FX_LOCAL_COPY_ROWS[15].b': '2', 'c::FX_LOCAL_STR_STACK[30]': 'Some("s30")',
-                'c::FX_LOCAL_STR_STACK[31]': 'None', '*c::GPTR_TAB[3]': '14', '*c::GPTR_TAB[31]': '18',
-                'std::ptr::eq(c::GPTR_TAB[9], &c::FX_GDATA[1])': 'true', '*c::BPTR_TAB[3]': '3',
-                'std::ptr::eq(c::BPTR_TAB[5], &c::FX_BYTES[5])': 'true'}
+                'c::FX_LOCAL_STR_STACK[31]': 'None', 'c::GPTR_TAB[3][0]': '14', 'c::GPTR_TAB[31][0]': '18',
+                'std::ptr::eq(&c::GPTR_TAB[9][0], &c::FX_GDATA[1])': 'true', 'c::GPTR_TAB[9].len()': '7',
+                'c::BPTR_TAB[3][0]': '3', 'std::ptr::eq(&c::BPTR_TAB[5][0], &c::FX_BYTES[5])': 'true'}
 DEAD = {  # name -> (reason tag, note tags)
     'dead_tab': ('branch', ()), 'dead_stack': ('branch', ()), 'unemitted_tab': ('function', ()),
     'long_head_tab': ('function', ()),
     'dead_host': ('branch', ('body',)), 'unused_file_tab': ('file', ()), 'feature_tab': ('file', ()),
-    'guard_tab': ('file', ()),
+    'guard_tab': ('file', ()), 'big_dead': ('branch', ()), 'prog_tab': ('file', ()),
 }
 DEAD_TEXT = {'unused_file_tab': 'file not in the binary (not compiled, or compiles to nothing)',
              'long_head_tab': 'function not emitted: fx_unused_long',
@@ -73,7 +91,8 @@ RUST_NAMES = {'local_tab': 'FX_LOOKUP_LOCAL_TAB', 'nested_tab': 'FX_LOOKUP_NESTE
               'anon_c_tab': 'FX_ANON_ANON_C_TAB', 'anon_d_tab': 'FX_ANON_ANON_D_TAB',
               'fn_struct_tab': 'FX_STACK_FN_STRUCT_TAB', 'live_stack': 'FX_STACK_LIVE_STACK',
               'copy_rows': 'FX_LOCAL_COPY_ROWS', 'str_stack': 'FX_LOCAL_STR_STACK',
-              COPY_KEYS[0]: 'COPY_TAB_1', COPY_KEYS[1]: 'COPY_TAB_2'}
+              COPY_KEYS[0]: 'COPY_TAB_1', COPY_KEYS[1]: 'COPY_TAB_2', 'ok_stack': 'FX_MORE_STACK_OK_STACK',
+              **{k: f'FX_TWINS_TWIN_L{k.split(":")[1]}' for k in TWIN_KEYS}}
 
 
 # probe --rust: name -> (Rust type with the default options, value as Rust {:?} prints it)
@@ -94,9 +113,15 @@ FLOATS = {(60.0, 4): '60.0', (3600.0, 8): '3600.0', (5373485.0, 4): '5373485.0',
 
 
 def run(*args, ok=True):
+    """Run a Python script. If the output names a details file (cut output), stdout gets its lines too."""
     p = subprocess.run([sys.executable, *args], capture_output=True, text=True)
     if ok and p.returncode:
         raise AssertionError(f'{" ".join(args)} failed:\n{p.stdout}\n{p.stderr}')
+    m = re.search(r'^details: (.+)$', p.stdout, re.M)
+    if m:
+        with open(m.group(1)) as f:
+            p.stdout += f.read()
+        os.remove(m.group(1))
     return p
 
 
@@ -107,7 +132,10 @@ def rust_values(td, rs, exprs):
         f.write(f'#[path = "{rs}"]\nmod c;\nfn main() {{\n'
                 + ''.join(f'    println!("{{:?}}", {e});\n' for e in exprs) + '}\n')
     exe = os.path.join(td, 'show')
-    subprocess.run(['rustc', '--edition', '2021', '-o', exe, main], check=True, capture_output=True, cwd=td)
+    from tab2rust_lib.rustcheck import rustc
+    p = rustc(['--edition', '2021', '-o', exe, main], __file__)  # the toolchain of this repository
+    if p.returncode:
+        raise AssertionError('rustc failed:\n' + p.stderr[-2000:])
     return subprocess.run([exe], capture_output=True, text=True, check=True).stdout.split('\n')[:len(exprs)]
 
 
@@ -148,6 +176,12 @@ def check_probe(td, check):
     check(p.returncode != 0 and '--match' in p.stderr, 'probe --span FILE without --match: no error')
     p = run(*base, '--span', tables + ':5-44', '--match', '^FX_CODE_0')
     check('--match selected 10 of 40 names. Not selected: FX_CODE_10' in p.stderr, f'probe --match: {p.stderr}')
+    more = [TOOL, 'probe', '--build', td, '--tu', os.path.join(FIXTURE, 'tables_more.c')]  # uses a hidden symbol
+    vals = json.loads(run(*more, 'FX_NUL_STR', 'FX_SHORT').stdout)
+    check(vals == {'FX_NUL_STR': {'str': 'x\0y'}, 'FX_SHORT': {'str': 'q\0r'}}, f'probe NUL inside: {vals}')
+    run(*more, '--rust', rs, '--str-type', 'bytes_nul', 'FX_NUL_STR')
+    got = rust_values(td, rs, ['c::FX_NUL_STR'])
+    check(got == ['[120, 0, 121, 0]'], f'probe --rust NUL inside: {got}')
     p = run(*base, '--span', 'no_such_dir/x.h:1-9', ok=False)
     check(p.returncode != 0 and 'no file no_such_dir/x.h' in p.stderr, f'probe --span missing file: {p.stderr}')
 
@@ -255,7 +289,7 @@ def check_translate(td, lib, check):
                 'pub struct r#match {\n    pub self_: i32,\n    pub r#priv: i32,', 'r#match { self_: 0, r#priv: -1 }'):
         check(lit in text, f'translate: "{lit}" not in the output')
     pairs = sum((['--pair', f'{k}={RUST_NAMES.get(k, k.upper())}'] for k in keys), [])
-    p = run(os.path.join(HERE, 'verify_values.py'), '--binary', lib, '--rs', out, *pairs, ok=False)
+    p = run(os.path.join(HERE, 'verify_values.py'), '--src', FIXTURE, '--binary', lib, '--rs', out, *pairs, ok=False)
     check(p.returncode == 0, 'verify_values:\n' + p.stdout)
 
     check_shared_struct(td, base, lib, check)
@@ -264,7 +298,7 @@ def check_translate(td, lib, check):
     names = sum((['--symbol', k, '--name', f'{k}={RUST_NAMES[k]}'] for k in COPY_KEYS), [])
     run(*base, *names, '--out', copies)
     pairs = sum((['--pair', f'{k}={RUST_NAMES[k]}'] for k in COPY_KEYS), [])
-    p = run(os.path.join(HERE, 'verify_values.py'), '--binary', lib, '--rs', copies, *pairs, ok=False)
+    p = run(os.path.join(HERE, 'verify_values.py'), '--src', FIXTURE, '--binary', lib, '--rs', copies, *pairs, ok=False)
     check(p.returncode == 0, 'verify_values (header copies):\n' + p.stdout)
     p = run(*base, '--symbol', 'copy_tab', '--out', os.path.join(td, 'x.rs'), ok=False)
     check(p.returncode != 0 and COPY_KEYS[1] in p.stdout, 'translate copy_tab: no choices with @UNIT:\n' + p.stdout)
@@ -277,7 +311,7 @@ def check_translate(td, lib, check):
     with open(rows) as f:
         text = f.read()
     check('pub struct Row {' in text and 'pub r#type: i32,' in text, 'translate: struct Row not defined')
-    p = run(os.path.join(HERE, 'verify_values.py'), '--binary', lib, '--rs', rows, '--pair', 'rows_tab=ROWS_TAB', ok=False)
+    p = run(os.path.join(HERE, 'verify_values.py'), '--src', FIXTURE, '--binary', lib, '--rs', rows, '--pair', 'rows_tab=ROWS_TAB', ok=False)
     check(p.returncode == 0, 'verify_values (struct rename):\n' + p.stdout)
 
     check_anon_spec(td, base, lib, check)
@@ -301,9 +335,9 @@ def check_translate(td, lib, check):
     check(p.returncode != 0 and 'REFUSED dead_tab: matched 0' in p.stdout, 'translate dead_tab: not refused')
     dup = os.path.join(td, 'dup.rs')  # one C name in two files: the file name goes in front of each Rust name
     p = run(*base, '--symbol', 'tables.c:dup_tab', '--symbol', 'tables_unit2.c:dup_tab', '--out', dup)
-    check('file name is added in front: TABLES_DUP_TAB, TABLES_UNIT2_DUP_TAB' in p.stdout,
+    check('file name (and the line) is added: TABLES_DUP_TAB, TABLES_UNIT2_DUP_TAB' in p.stdout,
           'translate: equal default names not prefixed:\n' + p.stdout)
-    p = run(os.path.join(HERE, 'verify_values.py'), '--binary', lib, '--rs', dup, '--pair',
+    p = run(os.path.join(HERE, 'verify_values.py'), '--src', FIXTURE, '--binary', lib, '--rs', dup, '--pair',
             'tables.c:dup_tab=TABLES_DUP_TAB', '--pair', 'tables_unit2.c:dup_tab=TABLES_UNIT2_DUP_TAB', ok=False)
     check(p.returncode == 0, 'verify_values (prefixed names):\n' + p.stdout)
 
@@ -317,7 +351,7 @@ def check_shared_struct(td, base, lib, check):
           and 'string literals and pointers into arrays' in p.stdout,
           'translate kv_a_tab + kv_c_tab: not both refused:\n' + p.stdout)
     run(*base, '--symbol', 'kv_c_tab', '--symbol', 'fx_chars', '--out', rs)
-    p = run(os.path.join(HERE, 'verify_values.py'), '--binary', lib, '--rs', rs, '--pair', 'kv_c_tab=KV_C_TAB', ok=False)
+    p = run(os.path.join(HERE, 'verify_values.py'), '--src', FIXTURE, '--binary', lib, '--rs', rs, '--pair', 'kv_c_tab=KV_C_TAB', ok=False)
     check(p.returncode == 0, 'verify_values (kv_c_tab alone):\n' + p.stdout)
 
 
@@ -335,11 +369,182 @@ def check_anon_spec(td, base, lib, check):
         check('pub struct XformType {' in text and 'pub z_name: [u8; 7],' in text
               and 'XformType { n_name: 6, z_name: *b"second\\x00", r_limit: 4.6427e14, r_xform: 1.0 }' in text,
               f'translate xform_tab with "{key}": no struct XformType:\n{text[:800]}')
-        check('NOTE    spec "structs" key "nope[]": no array of this command has this struct' in p.stdout,
+        check('NOTE    spec "structs" key "nope[]": no variable of this command has this struct' in p.stdout,
               'translate: no NOTE for "nope[]"')
-        p = run(os.path.join(HERE, 'verify_values.py'), '--binary', lib, '--rs', rs, '--pair', 'xform_tab=XFORM_TAB',
+        p = run(os.path.join(HERE, 'verify_values.py'), '--src', FIXTURE, '--binary', lib, '--rs', rs, '--pair', 'xform_tab=XFORM_TAB',
                 ok=False)
         check(p.returncode == 0, f'verify_values (xform_tab, "{key}"):\n' + p.stdout)
+
+
+def verify(lib, rs, pairs, binaries=()):
+    """verify_values.py on pairs {C key: Rust name}. Returns the process."""
+    bins = sum((['--binary', b] for b in [lib, *binaries]), [])
+    return run(os.path.join(HERE, 'verify_values.py'), '--src', FIXTURE, *bins, '--rs', rs,
+               *sum((['--pair', f'{k}={n}'] for k, n in pairs.items()), []), ok=False)
+
+
+def check_binaries(td, lib, prog, check):
+    """Several binaries: a table of the program is PURE (not DEAD), with the binary that has it."""
+    rep = os.path.join(td, 'multi.json')
+    p = run(TOOL, 'detect', FIXTURE, '--binary', lib, '--binary', prog, '--json', rep)
+    with open(rep) as f:
+        x = next((x for x in json.load(f)['findings'] if x['name'] == 'prog_tab'), {})
+    check(x.get('cls') == 'PURE' and any(l.startswith('prog_tab |') and l.endswith('| only in fxprog')
+                                         for l in p.stdout.split('\n')), f'detect with a program: prog_tab {x}')
+    rs = os.path.join(td, 'prog.rs')
+    run(TOOL, 'translate', '--src', FIXTURE, '--binary', lib, '--binary', prog, '--symbol', 'prog_tab', '--out', rs)
+    p = verify(lib, rs, {'prog_tab': 'PROG_TAB'}, [prog])
+    check(p.returncode == 0, 'verify_values (prog_tab):\n' + p.stdout + p.stderr)
+
+
+def check_pointers(td, lib, check):
+    """Pointer targets by address (names that gdb prints wrong, one C name in two files), slices into
+    arrays, --with-targets, and the cut output with a details file."""
+    base = [TOOL, 'translate', '--src', FIXTURE, '--binary', lib]
+    rs = os.path.join(td, 'ptrs.rs')
+    tables = ('sel_tab', 'rule_tab', 'node_tab', 'series_tab', 'series_one', 'bucket_tab')
+    p = subprocess.run([sys.executable, *base, *sum((['--symbol', k] for k in tables), []), '--out', rs],
+                       capture_output=True, text=True)
+    details = re.search(r'^details: (.+)$', p.stdout, re.M)
+    with open(details.group(1) if details else os.devnull) as f:
+        listed = f.read()
+    check('32 pointer targets are not in this command' in p.stdout and p.stdout.count('\n') < 50
+          and 'MISSING' not in p.stdout and 'MISSING bk_24 -> BK_24' in listed,
+          'translate without targets: no short NOTE:\n' + p.stdout)
+    p = run(*base, *sum((['--symbol', k] for k in tables), []), '--with-targets', '--out', rs)
+    check('MISSING' not in p.stdout and 'OK      bk_24 -> BK_24' in p.stdout, 'translate --with-targets:\n' + p.stdout)
+    pairs = {k: k.upper() for k in tables}
+    v = verify(lib, rs, pairs)
+    check(v.returncode == 0, 'verify_values (pointers):\n' + v.stdout + v.stderr)
+    want = {'c::SEL_TAB[0]': '[1, 2, 3, 4]', 'c::SEL_TAB[1]': '[10, 11, 12]', 'c::SEL_TAB[3]': '[5, 6, 7, 8]',
+            'std::ptr::eq(c::NODE_TAB[0].next.unwrap(), &c::NODE_TAB[1..])': 'true',
+            'c::SERIES_ONE.c.unwrap().len()': '10', 'c::SERIES_TAB[1].c.unwrap()': '[5.0, 6.0, 7.0, 8.0, 9.0, 10.0]',
+            'c::SERIES_TAB[2].c.unwrap()': '[2.5]', 'c::BUCKET_TAB[24]': '[124, -124]'}
+    for (e, w), got in zip(want.items(), rust_values(td, rs, list(want))):
+        check(got == w, f'translate pointers: {e} is {got}, expected {w}')
+    with open(rs) as f:
+        text = f.read()
+    bad = os.path.join(td, 'bad.rs')  # a pointer to another table: verify_values must fail
+    with open(bad, 'w') as f:
+        f.write(text.replace('    FX_SEL_ONE.as_slice(),', '    FX_SEL.as_slice(),', 1))
+    v = verify(lib, bad, {'sel_tab': 'SEL_TAB'})
+    check(v.returncode != 0 and 'FAIL sel_tab' in v.stdout, 'verify_values: a wrong pointer target passes:\n' + v.stdout)
+    p = run(*base, '--symbol', 'rule_tab', '--symbol', 'tables_more.c:pts', '--symbol', 'tables_unit2.c:pts', '--out', rs)
+    with open(rs) as f:
+        text = f.read()
+    check('x: TABLES_MORE_PTS.as_slice().split_at(2).1 }' in text, 'translate rule_tab: wrong pts:\n' + text)
+    v = verify(lib, rs, {'rule_tab': 'RULE_TAB', 'tables_more.c:pts': 'TABLES_MORE_PTS',
+                         'tables_unit2.c:pts': 'TABLES_UNIT2_PTS'})
+    check(v.returncode == 0, 'verify_values (pts):\n' + v.stdout + v.stderr)
+
+
+def check_strings(td, lib, check):
+    """String literals with a NUL inside: refused as &CStr, exact as bytes, an ambiguous length refused."""
+    base = [TOOL, 'translate', '--src', FIXTURE, '--binary', lib]
+    rs, spec = os.path.join(td, 'nul.rs'), os.path.join(td, 'nul.json')
+    with open(spec, 'w') as f:
+        json.dump({'strings': 'bytes_nul'}, f)
+    run(*base, '--symbol', 'plain_tab', '--spec', spec, '--out', rs)  # no literal of its initializer has a NUL inside
+    got = rust_values(td, rs, ['c::PLAIN_TAB'])
+    check(got == ['[[97, 98, 0], [99, 100, 0], [0], [0], [101, 0]]'], f'translate plain_tab: {got}')
+    with open(rs) as f:
+        text = f.read()
+    for wrong in (r'b"ab\x00cd\0"', r'b"\x00\0"'):  # bytes of the next literals: verify_values must fail
+        with open(rs, 'w') as f:
+            f.write(text.replace(r'b"ab\0"' if 'ab' in wrong else r'b"\0"', wrong, 1))
+        v = verify(lib, rs, {'plain_tab': 'PLAIN_TAB'})
+        check(v.returncode != 0 and 'FAIL plain_tab' in v.stdout, f'verify_values: {wrong} passes:\n' + v.stdout)
+    p = run(*base, '--symbol', 'nul_tab', '--symbol', 'unsure_tab', '--out', rs, ok=False)
+    check(p.returncode != 0 and 'REFUSED nul_tab: the string' in p.stdout and 'has a NUL inside' in p.stdout
+          and 'REFUSED unsure_tab: the length of a string is not known' in p.stdout, 'translate nul_tab:\n' + p.stdout)
+    for strings in ('bytes_nul', 'bytes'):
+        with open(spec, 'w') as f:
+            json.dump({'strings': strings}, f)
+        run(*base, '--symbol', 'nul_tab', '--spec', spec, '--out', rs)
+        v = verify(lib, rs, {'nul_tab': 'NUL_TAB'})
+        check(v.returncode == 0, f'verify_values (nul_tab, {strings}):\n' + v.stdout + v.stderr)
+    got = rust_values(td, rs, ['c::NUL_TAB'])
+    check(got == ['[[97, 98, 0, 99, 100], [101, 0, 102], [103, 0, 104], [112, 108, 97, 105, 110]]'],
+          f'translate nul_tab bytes: {got}')
+    with open(rs) as f:
+        text = f.read()
+    with open(rs, 'w') as f:  # a cut string: verify_values must fail
+        f.write(text.replace(r'b"ab\x00cd"', 'b"ab"'))
+    v = verify(lib, rs, {'nul_tab': 'NUL_TAB'})
+    check(v.returncode != 0 and 'FAIL nul_tab' in v.stdout, 'verify_values: a cut string passes:\n' + v.stdout)
+
+
+def check_targets(td, lib, check):
+    """Pointers into each copy of a header table, to the end of an array, into an array of arrays, a
+    cycle, a declaration before the definition, export_name with slices, and unique default names."""
+    base = [TOOL, 'translate', '--src', FIXTURE, '--binary', lib]
+    rs = os.path.join(td, 'targets.rs')
+    tables = ('hs_more', 'hs_link', 'range_tab', 'starts_tab', 'lone_tab', 'flat_tab', 'field_tab', 'fx_vertices')
+    p = run(*base, *sum((['--symbol', k] for k in tables), []), '--symbol', 'amb_tab', '--with-targets', '--out', rs,
+            ok=False)
+    check('REFUSED amb_tab: a pointer is to the end of end_a or the start of end_b' in p.stdout,
+          'translate amb_tab: not refused as ambiguous:\n' + p.stdout)
+    p = run(*base, '--symbol', 'cond_end_tab', '--symbol', 'field_end_tab', '--out', rs, ok=False)
+    check('REFUSED cond_end_tab: a pointer is to the end of end_a or the start of end_b' in p.stdout
+          and 'REFUSED field_end_tab: a pointer to FX_HOLD is to the end of field arr or the start of field after'
+          in p.stdout, 'translate cond_end_tab, field_end_tab: not refused as ambiguous:\n' + p.stdout)
+    want = {'c::HS_MORE[0][0]': '2', 'c::HS_LINK[0][0]': '3', 'std::ptr::eq(c::HS_MORE[1], c::HS_LINK[1])': 'true',
+            'c::RANGE_TAB[1]': '[]', 'std::ptr::eq(c::RANGE_TAB[0], &c::END_A)': 'true', 'c::STARTS_TAB[1]': '[5, 6, 7, 8]',
+            'c::LONE_TAB': '[[], [5, 6, 7, 8]]', 'c::FIELD_TAB[0]': '[2, 3, 4, 5, 6, 7, 8, 9]',
+            'std::ptr::eq(c::FIELD_TAB[1], &c::FX_HOLD.arr)': 'true',
+            'c::FLAT_TAB[0].len()': '12', 'c::FLAT_TAB[1]': '[5, 6, 7, 8, 9, 10, 11, 12]',
+            'c::FX_VERTICES[0].e.len()': '2'}
+    for (e, w), got in zip(want.items(), rust_values(td, rs, list(want))):
+        check(got == w, f'translate targets: {e} is {got}, expected {w}')
+    v = verify(lib, rs, {k: k.upper() for k in tables})
+    check('NOT CHECKED fx_vertices -> FX_VERTICES: the Rust print fails or does not end' in v.stdout
+          and f'{len(tables) - 1} of {len(tables)} pairs OK' in v.stdout, 'verify_values (targets):\n' + v.stdout)
+    rep = os.path.join(td, 'min1.json')
+    run(TOOL, 'detect', FIXTURE, '--binary', lib, '--min', '1', '--json', rep)
+    with open(rep) as f:
+        rows = [(x['cls'], x['notes']) for x in json.load(f)['findings'] if x['name'] == 'fx_edges']
+    check(len(rows) == 1 and rows[0][0] == 'PURE' and not rows[0][1], f'detect fx_edges (declared before): {rows}')
+    spec = os.path.join(td, 'export.json')
+    with open(spec, 'w') as f:
+        json.dump({'symbols': {k: {'export_name': k} for k in ('gptr_tab', 'perm_tab')}}, f)
+    p = run(*base, '--symbol', 'gptr_tab', '--symbol', 'perm_tab', '--spec', spec, '--out', rs, ok=False)
+    check('REFUSED gptr_tab: export_name needs the C layout' in p.stdout and 'OK      perm_tab' in p.stdout,
+          'translate export_name with slices:\n' + p.stdout)
+    p = run(*base, '--symbol', 'tables.c:dup_tab', '--symbol', 'tables_unit2.c:dup_tab', '--symbol', 'tables_dup_tab',
+            '--out', rs)
+    check('CHECK   rustc: the file compiles' in p.stdout, 'translate: default names clash:\n' + p.stdout)
+
+
+def check_limits(td, lib, check):
+    """Arguments of any size (an @FILE of long keys) and a cut output: no crash, short output, all
+    lines in the details file."""
+    keys = os.path.join(td, 'keys.txt')
+    with open(keys, 'w') as f:
+        f.write(''.join(f'--symbol\nno_such_file_with_a_long_name_{i:05d}.c:no_such_table_{i:05d}\n' for i in range(3000)))
+    p = subprocess.run([sys.executable, TOOL, 'translate', '--src', FIXTURE, '--binary', lib, '--symbol', 'perm_tab',
+                        '@' + keys, '--out', os.path.join(td, 'many.rs')], capture_output=True, text=True)
+    details = re.search(r'^details: (.+)$', p.stdout, re.M)
+    with open(details.group(1) if details else os.devnull) as f:
+        lines = f.read().count('REFUSED no_such_file')
+    check(p.returncode == 1 and 'Traceback' not in p.stderr and p.stdout.count('\n') < 40 and lines == 3000,
+          f'translate with 3000 keys: exit {p.returncode}, {p.stdout.count(chr(10))} lines, {lines} in details\n'
+          + p.stderr[-2000:])
+
+
+def check_toolchain(td, check):
+    """rustc runs in the directory of the Rust file, so the toolchain file of its crate applies. The
+    test pins an installed toolchain that is not the default one (skipped without such a toolchain)."""
+    from tab2rust_lib.rustcheck import rustc
+    p = subprocess.run(['rustup', 'toolchain', 'list'], capture_output=True, text=True)
+    other = [l.split()[0] for l in p.stdout.split('\n') if l.strip() and 'default' not in l and l[0].isdigit()]
+    if p.returncode or not other:
+        return
+    crate = os.path.join(td, 'pinned')
+    os.makedirs(crate)
+    with open(os.path.join(crate, 'rust-toolchain.toml'), 'w') as f:
+        f.write(f'[toolchain]\nchannel = "{other[0].rsplit("-", 4)[0]}"\n')
+    got = rustc(['--version'], os.path.join(crate, 'tables.rs')).stdout
+    check(got.startswith('rustc ' + other[0].split('-')[0]), f'rustc of {other[0]} in a pinned crate: {got}')
 
 
 def check_compdb(check):
@@ -381,6 +586,12 @@ def main():
         check(err is None, err)
         check_mismatch(td, lib, check)
         check_translate(td, lib, check)
+        check_binaries(td, lib, os.path.join(build, 'fxprog'), check)
+        check_pointers(td, lib, check)
+        check_strings(td, lib, check)
+        check_targets(td, lib, check)
+        check_limits(td, lib, check)
+        check_toolchain(td, check)
         check_floats(check)
         check_compdb(check)
         check_probe(build, check)

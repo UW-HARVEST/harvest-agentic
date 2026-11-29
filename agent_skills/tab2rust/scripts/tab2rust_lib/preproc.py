@@ -68,16 +68,22 @@ def several_items(body):
 
 class Macros:
     """The #define names of the scanned files. multi: the names that can expand to several
-    initializer items, directly or through another macro."""
+    initializer items, directly or through another macro. where: {name: [(file, first line, last line)]}
+    and bodies: {name: [stripped text]} of the definitions."""
 
     def __init__(self, sfs):
-        uses = {}
-        self.multi = set()
+        uses = self.uses = {}
+        self.multi, self.where, self.bodies = set(), {}, {}
         for sf in sfs:
-            for _, kind, text in directives(sf):
+            for line, kind, text in directives(sf):
                 m = DEFINE_RE.match(text) if kind == 'define' else None
                 if m:
                     body = m.group(3)
+                    last = line
+                    while sf.rawlines[last - 1].rstrip().endswith('\\') and last < len(sf.rawlines):
+                        last += 1
+                    self.where.setdefault(m.group(1), []).append((sf, line, last))
+                    self.bodies.setdefault(m.group(1), []).append(body)
                     uses.setdefault(m.group(1), set()).update(IDENT_RE.findall(body))
                     if several_items(body):
                         self.multi.add(m.group(1))
@@ -86,3 +92,13 @@ class Macros:
             more = {n for n, ids in uses.items() if n not in self.multi and ids & self.multi}
             self.multi |= more
             grew = bool(more)
+
+    def reach(self, names):
+        """The macros that names use, directly or through other macros."""
+        out, todo = set(), [n for n in names if n in self.uses]
+        while todo:
+            n = todo.pop()
+            if n not in out:
+                out.add(n)
+                todo += [m for m in self.uses[n] if m in self.uses]
+        return out

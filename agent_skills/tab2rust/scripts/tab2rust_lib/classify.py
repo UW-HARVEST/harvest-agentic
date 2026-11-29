@@ -60,6 +60,8 @@ def classify(c, rec, macros, not_in_text=None):
     reasons += [item('type', u) for u in rec['unsupported']]
     if c is None:
         notes.append(item('not in text', not_in_text))
+        if rec.get('strings'):  # no initializer literals: a NUL inside a string is not found
+            notes.append(item('string length', 'not checked: no initializer text'))
     else:
         notes += text_notes(c)
         more, why = count_check(c, rec, macros)

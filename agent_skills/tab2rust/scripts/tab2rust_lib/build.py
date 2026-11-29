@@ -6,6 +6,7 @@ import subprocess
 from . import die, elfinfo, stackcopy
 
 FLAGS = '-g -O0'
+SHOW = 30  # binaries to print
 
 
 def is_debug_binary(path):
@@ -47,8 +48,11 @@ def run(a):
     print(f'build dir: {out}')
     if not bins:
         die('no ELF binary with debug info found after the build')
-    print('binaries with debug info (use one as --binary, prefer the library):')
-    for b in sorted(set(bins), key=lambda x: ('.so' not in x, x)):
+    bins = sorted(set(bins), key=lambda x: ('.so' not in x, x))
+    print(f'binaries with debug info ({len(bins)}). Give each one that the translation covers to --binary:')
+    for b in bins[:SHOW]:
         print(f'  {b}')
+    if len(bins) > SHOW:
+        print(f'  ... {len(bins) - SHOW} more (all files with debug info under {out})')
     copied, failed = stackcopy.make(src, out, bins, a.jobs)
     print(f'arrays on the stack: {copied} with a static copy (values for detect and translate), {failed} without')

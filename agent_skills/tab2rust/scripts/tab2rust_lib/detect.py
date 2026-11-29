@@ -28,15 +28,15 @@ def repetitive(src, a, wanted):
 def run(a):
     src = findings.Source(a.src)
     inv = records.inventory(a.binary)
-    src.check_paths(inv['sources'] + [r['file'] for r in inv['records']], a.binary)
+    src.check_paths(inv['sources'] + [r['file'] for r in inv['records']], ', '.join(a.binary))
     found = findings.collect(src, inv, a.min, a.exclude, a.only)
     wanted = {rel: sf for rel, sf in src.sfs.items() if lexer.paths_wanted([rel], a.exclude, a.only)}
     size = lambda f: f['binary_items'] if f['text_items'] is None else f['text_items']
-    found.sort(key=lambda f: (CLASSES.index(f['cls']), -size(f)))
-    report = dict(version=VERSION, src=src.root, binary=a.binary, min_items=a.min,
+    found.sort(key=lambda f: (CLASSES.index(f['cls']), -size(f), f['key'] or f['name'], f['file'], f['lines']))
+    report = dict(version=VERSION, src=src.root, binaries=a.binary, min_items=a.min,
                   code_lines=sum(sum(1 for l in sf.lines if l.strip()) for sf in wanted.values()),
                   findings=found, repetitive=repetitive(src, a, wanted), rep_threshold=a.rep_threshold)
     if a.json:
         with open(a.json, 'w') as f:
             json.dump(report, f, indent=1)
-    print_report(report, a.rep_show)
+    print_report(report, a.show, a.rep_show)

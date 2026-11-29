@@ -15,14 +15,16 @@ You may write in `shared/tab2rust/`. The translation sub-agents use the build th
    `-DNAME=VALUE` and try again. If it fails again, skip the rest
    of this part and give the error in your reply.
 2. Detect:
-   `python3 inputs/agent_skills/tab2rust/scripts/tab2rust.py detect inputs/c_src --binary <library from step 1> --json shared/tab2rust/report.json > shared/tab2rust/report.txt`.
+   `python3 inputs/agent_skills/tab2rust/scripts/tab2rust.py detect inputs/c_src --binary <binary> [--binary <binary> ...] --json shared/tab2rust/report.json > shared/tab2rust/report.txt`.
+   Give a `--binary` for each binary of step 1 that the translation covers (the library first).
+   Use the same `--binary` options in each `translate` command of the notes.
 3. For each C file with PURE or TAINTED arrays or repetitive regions, write a note
    `scout/tab2rust/files/<path in inputs/c_src, with "/" replaced by "__">.md`.
    Write the commands of a note with the paths of this run as they are: `inputs/...` for the tool
    and the source, `shared/tab2rust/c-build` for the build, and `src/...` for `--out` and `--rust`.
    The translation sub-agents run them from the root of their checkout.
    - PURE arrays: key, lines, size, notes, and one `translate` command for all of them, with
-     `--out src/<module>_tables.rs`.
+     `--out src/<module>_tables.rs`. If the arrays point to other arrays, add `--with-targets`.
    - TAINTED arrays: key, lines, and reasons.
    - Repetitive regions of `#define` or enum lines: lines, the main pattern and its line count, and
      one `probe` command that works:

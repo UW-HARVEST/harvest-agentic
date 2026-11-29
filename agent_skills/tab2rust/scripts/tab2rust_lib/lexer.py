@@ -60,7 +60,8 @@ class SrcFile:
         self.path, self.rel = path, rel
         self.raw = open(path, encoding='latin-1').read()
         self.rawlines = self.raw.split('\n')
-        self.lines = strip(self.raw).split('\n')
+        self.stripped = strip(self.raw)  # comments and the contents of strings blanked, same positions
+        self.lines = self.stripped.split('\n')
         self.pp = set()  # 0-based indexes of preprocessor lines (with continuations)
         cont = False
         for k, line in enumerate(self.lines):
@@ -89,6 +90,10 @@ class SrcFile:
             return None, line
         return self._names[k], self.line_dirs[k][1] + line - self.line_dirs[k][0] - 1
 
+    def offset(self, line):
+        """Position of the first character of a line (1-based). A line after the last line gives the end."""
+        return self._nl[line - 1] if line <= len(self._nl) else len(self.raw)
+
     def line_of(self, pos):
         """1-based line number of a character position."""
         return bisect.bisect_right(self._nl, pos)
@@ -104,36 +109,29 @@ def is_line_file(path, name):
     return path == tail or path.endswith(os.sep + tail.lstrip(os.sep))
 
 
-def scan_braces(text, start):
-    """text[start] is '{'. Return (end, items). Commas inside () and [] do not split items."""
-    depth = paren = items = 0
-    cur = False
-    j = start
+def scan_items(text, start):
+    """text[start] is '{'. Return (end, items): the text of each item, in order. An item is the text
+    between commas and braces outside () and []. The scan stops at the closing brace or a ';'."""
+    depth = paren = 0
+    items, first, j = [], start + 1, start
     while j < len(text):
         ch = text[j]
         if ch in '([':
             paren += 1
-            cur = True
         elif ch in ')]':
             paren -= 1
-        elif paren == 0 and ch == '{':
-            depth += 1
-            cur = False
-        elif paren == 0 and ch in '},':
-            items += cur
-            cur = False
-            if ch == '}':
-                depth -= 1
-                if depth == 0:
-                    return j, items
+        elif paren == 0 and ch in '{},':
+            if text[first:j].strip():
+                items.append(text[first:j].strip())
+            first = j + 1
+            depth += {'{': 1, '}': -1}.get(ch, 0)
+            if depth == 0:
+                return j, items
         elif paren == 0 and ch == ';':
             return j, items
         elif ch == '"':
-            cur = True
             k = text.find('"', j + 1)
             j = k if k > 0 else j
-        elif not ch.isspace():
-            cur = True
         j += 1
     return j, items
 
@@ -239,7 +237,8 @@ def initializers(sf):
     res, bodies = [], function_bodies(sf)
     t = sf.text
     for m in INIT_RE.finditer(t):
-        e, n = scan_braces(t, m.end() - 1)
+        e, n = scan_items(t, m.end() - 1)
+        n = len(n)
         r = _record(sf, bodies, 'init', m, e, n)
         if not CONTROL_RE.search(r['head']):
             res.append(r)
@@ -267,7 +266,7 @@ def initializers(sf):
 
 def body_items(sf):
     """Text items of a file that is the body of an initializer (an #include inside the braces)."""
-    return scan_braces('{' + sf.text + '\n}', 0)[1]
+    return len(scan_items('{' + sf.text + '\n}', 0)[1])
 
 
 def extent_facts(sf, c):
@@ -284,6 +283,39 @@ def extent_facts(sf, c):
     return dict(pp_lines=pp_lines, pp_kinds=pp_kinds, includes=includes, idents=idents, strings=strings,
                 hex=len(re.findall(r'\b0[xX][0-9a-fA-F]+', body)),
                 dec=len(re.findall(r'(?<![\w.])\d+(?![\w.])', body)))
+
+
+ESCAPES = {'n': 10, 't': 9, 'r': 13, 'a': 7, 'b': 8, 'f': 12, 'v': 11, 'e': 27}
+LITERALS_RE = re.compile(r'(?<![\w\'])((?:u8)?"S*"(?:\s*(?:u8)?"S*")*)')
+
+
+def decode_literal(body):
+    """The bytes of the text between the quotes of a C string literal (latin-1 text: one byte per character)."""
+    out, i, n = bytearray(), 0, len(body)
+    while i < n:
+        c = body[i]
+        if c != '\\' or i + 1 >= n:
+            out += c.encode('latin-1')
+            i += 1
+            continue
+        e = body[i + 1]
+        m = re.match(r'[0-7]{1,3}|x[0-9a-fA-F]+|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}', body[i + 1:])
+        if m and m.group()[0] in 'uU':
+            out += chr(int(m.group()[1:], 16)).encode('utf-8')
+        elif m:
+            out.append(int(m.group()[1:], 16) & 0xff if e == 'x' else int(m.group(), 8) & 0xff)
+        elif e != '\n':  # a backslash at the end of a line continues the literal
+            out.append(ESCAPES.get(e, ord(e) & 0xff))
+        i += 1 + (len(m.group()) if m else 1)
+    return bytes(out)
+
+
+def literal_groups(sf, first, last):
+    """The bytes of each string literal (adjacent literals joined) in lines first..last of the file,
+    also in #define lines. Wide literals (L, u, U) are not byte strings: they are skipped."""
+    return [b''.join(decode_literal(sf.raw[m.start() + q.start() + 1:m.start() + q.end() - 1])
+                     for q in re.finditer(r'"S*"', m.group()))
+            for m in LITERALS_RE.finditer(sf.stripped, sf.offset(first), sf.offset(last + 1))]
 
 
 def paths_wanted(rels, exclude=None, only=None):
