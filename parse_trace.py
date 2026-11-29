@@ -163,6 +163,12 @@ class SubAgent:
         return self.status in _STOPPED_STATUSES
 
 
+def _task_run_key(obj: dict) -> str:
+    """Key of one run of a Claude Code task in its task_* records: the
+    run_id, or the task_id in traces without run_id."""
+    return obj.get("run_id") or obj.get("task_id", "")
+
+
 # Claude Code task statuses of a task that was stopped before it finished.
 _STOPPED_STATUSES = ("killed", "stopped")
 
@@ -183,6 +189,9 @@ class WakeEvent:
     at_ms: int = 0       # when the waker fired: the task's end_time or the
                          # wakeup's scheduled_for (epoch ms); 0 when unknown
     task_type: str = ""  # Claude Code task_type of a task waker ("local_agent", "local_bash")
+    # tool_use_id of the call that started a task waker (the Agent or Bash
+    # call); joins the waker to its sub-agent group or Bash segment.
+    tool_use_id: str = ""
     # Main-agent idle time before this round: from the end of the previous
     # main turn to `at_ms`. Set by TraceParser._parse_conversation.
     idle_ms: int = 0
@@ -646,9 +655,14 @@ class TraceParser:
         in_bracket: set[int] = set()           # event indices inside a sub-agent bracket
         workflow_tasks: dict[str, str] = {}    # task_id -> tool_use_id
         workflow_progress: dict[str, list[dict]] = defaultdict(list)  # tool_use_id -> progress events
-        # task_id -> tool_use_id, description, task_type, background, end
-        # time (epoch ms): every task, to name the waker of a round (Step 2).
+        # run key (see _task_run_key) -> tool_use_id, description,
+        # task_type, background, end time (epoch ms): every task run, to name
+        # the waker of a round (Step 2). A finished background sub-agent that
+        # SendMessage continues starts again under the same task_id, with a
+        # new run_id and the SendMessage call's tool_use_id; its steps stay
+        # under the first Agent call, which `first_tid` keeps.
         tasks: dict[str, dict] = {}
+        first_tid: dict[str, str] = {}  # task_id -> tool_use_id of its first run
 
         for i, (lineno, obj) in enumerate(events):
             sub = obj.get("subtype")
@@ -656,7 +670,8 @@ class TraceParser:
                 tid = obj.get("tool_use_id", "")
                 task_id = obj.get("task_id", "")
                 task_type = obj.get("task_type", "")
-                tasks[task_id] = {
+                first_tid.setdefault(task_id, tid)
+                tasks[_task_run_key(obj)] = {
                     "tid": tid, "description": obj.get("description", ""),
                     "task_type": task_type,
                     "background": bool(obj.get("is_backgrounded")), "end_ms": 0,
@@ -703,9 +718,8 @@ class TraceParser:
                         description=obj.get("description", "") or "",
                     ))
             elif sub == "task_updated":
-                task_id = obj.get("task_id", "")
                 patch = obj.get("patch") or {}
-                task = tasks.get(task_id)
+                task = tasks.get(_task_run_key(obj))
                 if task is not None:
                     if patch.get("end_time"):
                         task["end_ms"] = int(patch["end_time"])
@@ -762,13 +776,14 @@ class TraceParser:
                         waker = None
                     session.init = self._parse_init(obj)
                 elif sub == "task_notification":
-                    task = tasks.get(obj.get("task_id", ""))
+                    task = tasks.get(_task_run_key(obj))
                     # Only a background task can wake the main agent: a
                     # foreground one ends inside a round.
                     if task is not None and task["background"]:
                         waker = WakeEvent(
                             kind="task", label=task["description"],
                             at_ms=task["end_ms"], task_type=task["task_type"],
+                            tool_use_id=first_tid.get(obj.get("task_id", ""), task["tid"]),
                         )
                 elif sub == "compact_boundary" and i not in in_bracket:
                     md = obj.get("compact_metadata") or {}
@@ -3160,12 +3175,12 @@ def generate_file_io_report(sessions: list[Session]) -> dict:
 #
 #   read  — content read INTO context (tool_result of Read/Glob/Grep,
 #           or Bash commands like cat/ls/grep that pull data in)
-#   think — model output (thinking blocks + assistant text)
+#   output — model output (thinking blocks + assistant text)
 #   write — content the agent produced (Write content, Edit new_string,
 #           Bash redirects/sed -i)
-#   build — execution-style operations (cargo/cmake/make/gcc/python/...)
+#   exec  — execution of a program (cargo/cmake/make/gcc/python/./bin/...)
 #           sized by tool_result length (the output that re-entered context)
-#   subagent — a sub-agent dispatch, sized by its returned result; the
+#   sub-agent — a sub-agent dispatch, sized by its returned result; the
 #           sub-agent's own turns follow as indented rows with a guide line
 #   other — anything we couldn't classify
 #
@@ -3177,15 +3192,15 @@ def generate_file_io_report(sessions: list[Session]) -> dict:
 # turns. Hover any segment to see the full command/preview as a tooltip.
 # ---------------------------------------------------------------------------
 
-CAT_READ, CAT_THINK, CAT_WRITE, CAT_BUILD, CAT_SUBAGENT, CAT_OTHER = (
-    "read", "think", "write", "build", "subagent", "other",
+CAT_READ, CAT_OUTPUT, CAT_WRITE, CAT_EXEC, CAT_SUBAGENT, CAT_OTHER = (
+    "read", "output", "write", "exec", "sub-agent", "other",
 )
 
 CAT_COLORS = {
     CAT_READ:     "#85c955",   # green
-    CAT_THINK:    "#5b9bd5",   # blue
+    CAT_OUTPUT:   "#5b9bd5",   # blue
     CAT_WRITE:    "#e8a020",   # amber
-    CAT_BUILD:    "#e05050",   # red
+    CAT_EXEC:     "#e05050",   # red
     CAT_SUBAGENT: "#9b80c8",   # purple-grey
     CAT_OTHER:    "#555555",   # dark grey
 }
@@ -3218,7 +3233,7 @@ _WRITE_CMDS = {
     # English-verb intent
     "create", "delete", "remove", "write", "save", "make_dir", "rename",
 }
-_BUILD_CMDS = {
+_EXEC_CMDS = {
     "cargo", "cmake", "make", "ninja", "gcc", "clang", "g++", "clang++",
     "rustc", "rustfmt", "clippy", "go", "python", "python3", "node",
     "npm", "yarn", "pnpm",
@@ -3313,7 +3328,7 @@ def _classify_bash(cmd: str) -> str:
     first_lc = first.lower()
 
     if first.startswith(("./", "/", "../")):
-        return CAT_BUILD
+        return CAT_EXEC
     # Lowercase comparison so English-verb prose ("Check ...", "List ...")
     # still matches. Real shell commands are already lowercase, so this
     # doesn't change their classification.
@@ -3321,8 +3336,8 @@ def _classify_bash(cmd: str) -> str:
         return CAT_READ
     if first_lc in _WRITE_CMDS:
         return CAT_WRITE
-    if first_lc in _BUILD_CMDS:
-        return CAT_BUILD
+    if first_lc in _EXEC_CMDS:
+        return CAT_EXEC
     return CAT_OTHER
 
 
@@ -3359,7 +3374,7 @@ def _tool_size(tu: ToolUse) -> int:
     return len(tu.result.content) if tu.result else 0
 
 
-def _think_size(turn: Turn) -> int:
+def _output_size(turn: Turn) -> int:
     return sum(
         len(b.thinking or "") if b.type == "thinking" else len(b.text or "")
         for b in turn.content_blocks
@@ -3375,8 +3390,23 @@ class _Segment:
     # Unit of `size`: characters, except for synthesized ToolUses (async
     # sub-agent / workflow steps), whose size is a context-token delta.
     unit: str = "chars"
+    tool_use_id: str = ""  # the ToolUse of a tool segment; empty for output
 
 PREVIEW_SIZE = 400  # chars of tool input/result to show in tooltip
+
+
+# Height of the title row above each sub-agent of a batch, and of the gap
+# above that title.
+_HEADER_ROW_H = 13
+_SIBLING_GAP_H = 6
+
+
+def _subagent_title(tu: ToolUse) -> str:
+    """Short title of a sub-agent dispatch: its description, else the
+    first line of its prompt."""
+    desc, prompt_preview, _ = _task_previews(tu)
+    title = (desc or prompt_preview).strip()
+    return title if len(title) <= 80 else title[:79] + "…"
 
 
 def _task_previews(tu: ToolUse) -> tuple[str, str, str]:
@@ -3395,19 +3425,19 @@ def _task_previews(tu: ToolUse) -> tuple[str, str, str]:
 
 
 def _segment_turn(turn: Turn) -> list[_Segment]:
-    """Break a turn into ordered segments; think first, then tool ops."""
+    """Break a turn into ordered segments; model output first, then tool ops."""
     segs: list[_Segment] = []
 
-    think_size = _think_size(turn)
-    if think_size > 0:
+    output_size = _output_size(turn)
+    if output_size > 0:
         previews: list[str] = []
         for b in turn.content_blocks:
             if b.type == "thinking" and b.thinking:
                 previews.append("💭 " + b.thinking[:200].replace("\n", " "))
             elif b.type == "text" and b.text:
                 previews.append("💬 " + b.text[:200].replace("\n", " "))
-        tip = "\n".join(previews[:4]) if previews else f"think ({think_size})"
-        segs.append(_Segment(CAT_THINK, think_size, tip))
+        tip = "\n".join(previews[:4]) if previews else f"output ({output_size})"
+        segs.append(_Segment(CAT_OUTPUT, output_size, tip))
 
     for tu in turn.tool_uses:
         size = _tool_size(tu)
@@ -3443,7 +3473,7 @@ def _segment_turn(turn: Turn) -> list[_Segment]:
         else:
             tip = f"{tu.name}: {desc_fallback}" if desc_fallback else tu.name
         unit = "tok" if tu.size_override is not None else "chars"
-        segs.append(_Segment(cat, size, tip, unit))
+        segs.append(_Segment(cat, size, tip, unit, tu.id))
 
     return segs
 
@@ -3452,7 +3482,8 @@ def _segment_turn(turn: Turn) -> list[_Segment]:
 class _Row:
     """One line in the SVG timeline. Either a turn (segments; `wake` set on
     the first turn of a woken round of the main agent), a context
-    compaction divider (compact set), a blank spacer (spacer=True), or a
+    compaction divider (compact set), a blank spacer (spacer=True; with
+    `header` set, the title line above one sub-agent of a batch), or a
     session summary banner (summary_text set).
     `height` overrides the default row height."""
     label: str
@@ -3460,6 +3491,13 @@ class _Row:
     segments: list[_Segment] = field(default_factory=list)
     compact: Optional[CompactEvent] = None
     wake: Optional[WakeEvent] = None
+    # Description of the only sub-agent the turn dispatched, shown after
+    # the bar. A turn that dispatches several gets a `header` row per
+    # sub-agent instead.
+    dispatch_note: str = ""
+    header: str = ""
+    # tool_use_id of the sub-agent that `dispatch_note` or `header` names.
+    title_tool_use_id: str = ""
     spacer: bool = False
     height: Optional[int] = None
     summary_text: Optional[str] = None
@@ -3525,8 +3563,6 @@ def _flatten_rows(sessions: list[Session]) -> tuple[list[_Row], list[_Group]]:
 
         for t in turns:
             label = f"{prefix}T{t.turn_index}"
-            rows.append(_Row(label=label, depth=depth, segments=_segment_turn(t),
-                             wake=t.wake))
             # Number sub-agents within this turn so labels disambiguate them.
             # A turn can issue several Agent calls (true parallel via multiple
             # tool_use blocks in one message); without numbering, every
@@ -3535,8 +3571,27 @@ def _flatten_rows(sessions: list[Session]) -> tuple[list[_Row], list[_Group]]:
                 tu for tu in t.tool_uses
                 if tu.name.lower() in _SUBAGENT_TOOLS and tu.subagent is not None
             ]
+            # The title of a sub-agent goes after the bar of the dispatching
+            # turn when it is the only one, else on a header row above it.
+            rows.append(_Row(
+                label=label, depth=depth, segments=_segment_turn(t), wake=t.wake,
+                dispatch_note=_subagent_title(subs[0]) if len(subs) == 1 else "",
+                title_tool_use_id=subs[0].id if len(subs) == 1 else "",
+            ))
             for sub_idx, tu in enumerate(subs, 1):
                 sub_prefix = f"{prefix}T{t.turn_index}/A{sub_idx}:"
+                if len(subs) > 1:
+                    # A thin gap above the title separates this sub-agent
+                    # from the row above (the dispatching turn or the
+                    # previous sibling); the title stays close to its rows.
+                    rows.append(_Row(
+                        label="", depth=depth + 1, spacer=True, height=_SIBLING_GAP_H,
+                    ))
+                    rows.append(_Row(
+                        label="", depth=depth + 1, spacer=True,
+                        height=_HEADER_ROW_H, header=_subagent_title(tu),
+                        title_tool_use_id=tu.id,
+                    ))
                 grp_start = len(rows)
                 sub_compacts: dict[int, list[CompactEvent]] = defaultdict(list)
                 for ev in tu.subagent.compact_events:
@@ -3551,13 +3606,6 @@ def _flatten_rows(sessions: list[Session]) -> tuple[list[_Row], list[_Group]]:
                         tool_use=tu,
                         is_async=tu.subagent.is_async,
                         session_ended=session_ended,
-                    ))
-                # Insert a thin spacer between sibling sub-agents so the
-                # boundary between A{n} and A{n+1} is visually obvious
-                # without wasting a full row of vertical space.
-                if sub_idx < len(subs):
-                    rows.append(_Row(
-                        label="", depth=depth + 1, spacer=True, height=8,
                     ))
             for ev in compacts_by_after.get(t.turn_index, []):
                 rows.append(_Row(label="", depth=depth, compact=ev))
@@ -3725,6 +3773,8 @@ def render_timeline_svg(sessions: list[Session]) -> str:
     )
 
     legend_x = 20
+    # Square + gap + longest label (about 7 px per char at font-size 11) + gap.
+    legend_step = max(80, 20 + 7 * max(len(cat) for cat in CAT_COLORS) + 16)
     for cat, color in CAT_COLORS.items():
         out.append(
             f'<rect x="{legend_x}" y="50" width="14" height="14" '
@@ -3733,7 +3783,7 @@ def render_timeline_svg(sessions: list[Session]) -> str:
         out.append(
             f'<text x="{legend_x + 20}" y="62" fill="{_TEXT}">{cat}</text>'
         )
-        legend_x += 80
+        legend_x += legend_step
 
     # X-axis tick marks (rough scale guide). Anchored at where depth-0 bars
     # actually start (label_w + bar_inset), so the ticks line up with the
@@ -3751,7 +3801,6 @@ def render_timeline_svg(sessions: list[Session]) -> str:
         )
 
     compact_color = "#c878d8"  # magenta-ish; stands out on dark bg
-    wake_color = "#4fb8b0"     # teal: first turn of a woken round of the main agent
 
     # Sub-agent group guide lines: a purple vertical stroke spanning all
     # rows that belong to one sub-agent dispatch. Sits in the indent gutter
@@ -3765,6 +3814,26 @@ def render_timeline_svg(sessions: list[Session]) -> str:
     # stopped before it finished (task status killed/stopped),
     # ○ = trace has no result event yet (session may still be live).
     # Red is deliberately not used — it already means build/error elsewhere.
+    # Linked elements. All elements of one sub-agent (its Agent segment, its
+    # guide line, its title, the line that returns to the main agent when it
+    # wakes it) share one CSS class; so do the segment and the return line
+    # of a background task that woke the main agent. Each such element
+    # carries a white outline (class "hl") at zero opacity; hovering any of
+    # them shows the outlines of all of them (CSS :has()). Titles and tags
+    # (class "ht") turn white instead. Every element shows the details as a
+    # tooltip.
+    link_ids = {g.tool_use.id for g in groups if g.tool_use is not None}
+    link_ids |= {r.wake.tool_use_id for r in rows if r.wake is not None and r.wake.tool_use_id}
+    link_class = {tid: f"lk{i}" for i, tid in enumerate(sorted(link_ids))}
+    if link_class:
+        out.append("<style>" + "".join(
+            f"svg:has(.{k}:hover) .{k} .hl{{stroke-opacity:1}}"
+            f"svg:has(.{k}:hover) .{k} .ht{{fill:{_TITLE}}}"
+            for k in link_class.values()
+        ) + "</style>")
+    halo = f'class="hl" stroke="{_TITLE}" stroke-opacity="0"'
+    group_tip: dict[str, str] = {}  # tool_use_id -> escaped tooltip of its sub-agent
+
     fade_defs: list[str] = []
     for grp_i, grp in enumerate(groups):
         gx = label_w + grp.depth * indent_px + 3
@@ -3820,8 +3889,9 @@ def render_timeline_svg(sessions: list[Session]) -> str:
         else:
             stroke = group_color
         parts = [
+            f'<line {halo} x1="{gx}" y1="{gy1}" x2="{gx}" y2="{gy2}" stroke-width="6"/>',
             f'<line x1="{gx}" y1="{gy1}" x2="{gx}" y2="{gy2}" '
-            f'stroke="{stroke}" stroke-width="3"{dash_attr}/>'
+            f'stroke="{stroke}" stroke-width="3"{dash_attr}/>',
         ]
         if frozen or stopped:
             # Thick stroked ✕ at the line end (a text glyph renders too thin).
@@ -3844,21 +3914,110 @@ def render_timeline_svg(sessions: list[Session]) -> str:
                     f'stroke-linecap="round" fill="none"/>'
                 )
             parts.extend(chevrons)
-        if tooltip:
-            out.append(f'<g><title>{tooltip}</title>{"".join(parts)}</g>')
-        else:
-            out.append("".join(parts))
+        cls = f' class="{link_class[grp.tool_use.id]}"' if grp.tool_use is not None else ""
+        if grp.tool_use is not None and tooltip:
+            group_tip[grp.tool_use.id] = tooltip
+        title = f"<title>{tooltip}</title>" if tooltip else ""
+        out.append(f'<g{cls}>{title}{"".join(parts)}</g>')
 
     if fade_defs:
         out.append("<defs>" + "".join(fade_defs) + "</defs>")
+
+    # Wake marks. The first turn of a woken round of the main agent gets an
+    # arrow from the narrow lane between the labels and the depth-0 bars,
+    # plus a tag after its bar naming the waker. The waker end gets a hook:
+    # a sub-agent's guide line bends into the lane (purple), a background
+    # task's turn sends a hook into it (exec red). When only main-agent rows
+    # lie between, the two ends join into one line. A scheduled wakeup or an
+    # unknown waker has no source and is grey. The return line of a
+    # sub-agent or task is one of its linked elements (see above). The x axis is size, not time, so the
+    # idle wait is only in the tooltip.
+    wake_lane = label_w + 4
+    group_by_tid = {g.tool_use.id: g for g in groups if g.tool_use is not None}
+    row_by_tid = {seg.tool_use_id: i for i, r in enumerate(rows)
+                  for seg in r.segments if seg.tool_use_id}
+
+    def only_main_rows(lo: int, hi: int) -> bool:
+        return all(r.depth == 0 and not r.header for r in rows[lo:hi])
+
+    def wake_mark(idx: int) -> tuple[str, str, str, str, str]:
+        """SVG of the wake mark of row `idx`, its tag text, its color, and
+        the class and escaped tooltip that the tag shares."""
+        ev = rows[idx].wake
+        mid = row_y[idx] + row_h / 2
+        lane, bar0 = wake_lane, label_w + bar_inset
+        arrive = f"M {lane} {mid - 9} L {lane} {mid - 3} Q {lane} {mid} {lane + 3} {mid}"
+        to_row = f" L {lane} {mid - 3} Q {lane} {mid} {lane + 3} {mid}"
+        paths: list[tuple[str, bool]] = []  # (path, dotted)
+        extra = ""
+        grp = group_by_tid.get(ev.tool_use_id) if ev.tool_use_id else None
+        src = row_by_tid.get(ev.tool_use_id) if ev.tool_use_id and grp is None else None
+        if grp is not None and grp.end_idx < idx:
+            color = CAT_COLORS[CAT_SUBAGENT]
+            gx = label_w + grp.depth * indent_px + 3
+            gy = row_y[grp.end_idx] + row_heights[grp.end_idx] - 1
+            hook = (f"M {gx} {gy} Q {gx} {gy + 6} {gx - 8} {gy + 6} "
+                    f"L {lane + 4} {gy + 6}")
+            if only_main_rows(grp.end_idx + 1, idx):
+                paths = [(hook + f" Q {lane} {gy + 6} {lane} {gy + 10}" + to_row, False)]
+            else:
+                paths = [(hook, True), (arrive, False)]
+                extra = (f'<circle {halo} cx="{gx}" cy="{gy}" r="2.5" '
+                         f'fill="{color}" stroke-width="1.5"/>')
+            source = rows[grp.start_idx].label.rsplit(":", 1)[0]
+            tag = f"↩ {source} {_subagent_title(grp.tool_use)}"
+        elif src is not None and src < idx and rows[src].depth == 0:
+            color = CAT_COLORS[CAT_EXEC]
+            ys = row_y[src] + row_h / 2
+            depart = f"M {bar0 - 2} {ys} Q {lane} {ys} {lane} {ys + 4}"
+            if only_main_rows(src + 1, idx):
+                paths = [(depart + to_row, False)]
+            else:
+                paths = [(depart + f" L {lane} {ys + 10}", True), (arrive, False)]
+            what = (ev.label.strip().splitlines() or [""])[0]
+            what = what if len(what) <= 60 else what[:59] + "…"
+            kind = "bash: " if ev.task_type == "local_bash" else ""
+            tag = f"↩ {rows[src].label} {kind}{what}"
+        else:
+            color = _TEXT_DIM
+            paths = [(arrive, False)]
+            tag = "⏰ wakeup" if ev.kind == "wakeup" else f"↩ {ev.describe()}"
+        idle = f" after {_format_duration(ev.idle_ms)} idle" if ev.idle_ms else ""
+        tooltip = _svg_escape(f"new round of the main agent{idle}: {ev.describe()}")
+        linked = color != _TEXT_DIM
+        cls = f' class="{link_class[ev.tool_use_id]}"' if linked else ""
+        if linked and ev.tool_use_id in group_tip:
+            tooltip += "\n" + group_tip[ev.tool_use_id]
+        dots = ' stroke-dasharray="1.5,2.5"'
+        svg = "".join(
+            f'<path {halo} d="{d}" fill="none" stroke-width="4.5" stroke-linecap="round"/>'
+            f'<path d="{d}" fill="none" stroke="{color}" stroke-width="1.5" '
+            f'stroke-linecap="round"{dots if dotted else ""}/>'
+            for d, dotted in paths
+        ) + extra + (
+            f'<path {halo} d="M {bar0 - 4} {mid - 3} L {bar0 - 0.5} {mid} L {bar0 - 4} {mid + 3} Z" '
+            f'fill="{color}" stroke-width="1"/>'
+        )
+        return f'<g{cls}><title>{tooltip}</title>{svg}</g>', tag, color, cls, tooltip
 
     for idx, row in enumerate(rows):
         y = row_y[idx]
         rh = row_heights[idx]
 
-        # Spacer: blank vertical gap between row groups (sub-agent siblings
-        # use a thin one; sessions use a full-row one). Draws nothing.
+        # Spacer: blank vertical gap (a full row between sessions). A header
+        # spacer carries the title of one sub-agent of a batch.
         if row.spacer:
+            if row.header:
+                hx = label_w + row.depth * indent_px + bar_inset
+                k = link_class.get(row.title_tool_use_id)
+                cls = f' class="{k}"' if k else ""
+                tip = group_tip.get(row.title_tool_use_id, "")
+                out.append(
+                    f'<g{cls}>{f"<title>{tip}</title>" if tip else ""}'
+                    f'<text class="ht" x="{hx}" y="{y + rh - 3}" '
+                    f'fill="{CAT_COLORS[CAT_SUBAGENT]}" font-size="10">'
+                    f'{_svg_escape(row.header)}</text></g>'
+                )
             continue
 
         # Session summary banner: end-of-session stats (turns, sub-agents,
@@ -3929,18 +4088,6 @@ def render_timeline_svg(sessions: list[Session]) -> str:
             f'<text x="{gutter_x - 5}" y="{y + 11}" text-anchor="end" '
             f'fill="{label_fill}">{_svg_escape(row.label)}</text>'
         )
-        # First turn of a woken round: a dashed line on the row's top edge.
-        # The x axis is size, not time, so the idle wait has no length here;
-        # the mark adds no row, which keeps runs with many rounds compact.
-        if row.wake is not None:
-            ev = row.wake
-            idle = f" after {_format_duration(ev.idle_ms)} idle" if ev.idle_ms else ""
-            tooltip = _svg_escape(f"new round of the main agent{idle}: {ev.describe()}")
-            out.append(
-                f'<g><title>{tooltip}</title>'
-                f'<line x1="{gutter_x - 40}" y1="{y + 0.5}" x2="{width - 40}" y2="{y + 0.5}" '
-                f'stroke="{wake_color}" stroke-width="1.5" stroke-dasharray="4,3"/></g>'
-            )
         x = float(bar_start)
         seg_gap = 2.0  # px gap between adjacent segments so equal-color blocks read separately
         for i, seg in enumerate(row.segments):
@@ -3949,14 +4096,37 @@ def render_timeline_svg(sessions: list[Session]) -> str:
             tooltip = _svg_escape(
                 f"{seg.category}: {seg.size:,} {seg.unit}\n{seg.tooltip}"
             )
+            k = link_class.get(seg.tool_use_id) if seg.tool_use_id else None
+            cls = f' class="{k}"' if k else ""
+            outline = f' {halo} stroke-width="1.5"' if k else ""
             out.append(
-                f'<g><title>{tooltip}</title>'
-                f'<rect x="{x:.2f}" y="{y + 1}" width="{w:.2f}" '
+                f'<g{cls}><title>{tooltip}</title>'
+                f'<rect{outline} x="{x:.2f}" y="{y + 1}" width="{w:.2f}" '
                 f'height="{row_h - 2}" fill="{color}"/></g>'
             )
             x += w
             if i < len(row.segments) - 1:
                 x += seg_gap
+        # Text after the bar: the wake tag, then the title of the only
+        # sub-agent this turn dispatched. About 6 px per char at size 10.
+        tx = x + 8
+        notes: list[tuple[str, str, str, str]] = []  # text, color, class, tooltip
+        if row.wake is not None:
+            mark, tag, tag_color, cls, tip = wake_mark(idx)
+            out.append(mark)
+            notes.append((tag, tag_color, cls, tip))
+        if row.dispatch_note:
+            k = link_class.get(row.title_tool_use_id)
+            notes.append((row.dispatch_note, CAT_COLORS[CAT_SUBAGENT],
+                          f' class="{k}"' if k else "",
+                          group_tip.get(row.title_tool_use_id, "")))
+        for text, color, cls, tip in notes:
+            out.append(
+                f'<g{cls}>{f"<title>{tip}</title>" if tip else ""}'
+                f'<text class="ht" x="{tx:.1f}" y="{y + 10.5}" fill="{color}" '
+                f'font-size="10">{_svg_escape(text)}</text></g>'
+            )
+            tx += 6 * len(text) + 16
 
     # Grand total across all sessions.
     if len(sessions) > 1:
