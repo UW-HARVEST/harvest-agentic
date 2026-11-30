@@ -33,7 +33,7 @@ Then do the actual verification:
    Look at the C headers to identify the public API and function call hierarchy.
 4. For each function: create fixed test inputs, call both C and Rust versions,
    assert outputs match byte-for-byte.
-5. Cover every row of the surface files from Step 2 ("Surface rows" of
+5. Cover every entry point of `SYMBOLS.md` ("Tests" of
    `inputs/prompts/verify/verify_rules.md`). Also test the generic boundaries of
    `inputs/prompts/verify/verify_rules.md`.
 6. Run `cargo test` and investigate any mismatches. Every time a test exposes a

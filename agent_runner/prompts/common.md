@@ -64,11 +64,11 @@ adds to it.
 
   ```
   nohup sh -c '<command> > scratch/run.log 2>&1; echo "EXIT $?" >> scratch/run.log' > /dev/null 2>&1 &
-  timeout 500 sh -c 'until grep -q "^EXIT" scratch/run.log; do sleep 15; done'; tail -5 scratch/run.log
+  timeout 240 sh -c 'until grep -q "^EXIT" scratch/run.log; do sleep 15; done'; tail -5 scratch/run.log
   ```
 
   Repeat the second line until the log has the `EXIT` line. Without a 10-minute tool timeout, use
-  `timeout 100` in place of `timeout 500`.
+  `timeout 100` in place of `timeout 240`.
 - Find and wait for a process by its PID too: when you start it in the background, write
   `$!` to a file in `scratch/` (the next command runs in a new shell). Wait with
   `while kill -0 <pid>` or for a marker file as above, and stop it with `kill <pid>`. A pattern

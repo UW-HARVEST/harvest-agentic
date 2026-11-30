@@ -97,7 +97,7 @@ Then do the actual verification:
    match byte-for-byte. A fixture (`TEST_F`) is the natural place to hold a
    library context across an `init -> configure -> call -> observe -> destroy`
    sequence, with a fresh context per test.
-3. Cover every row of the surface files from Step 2 ("Surface rows" of
+3. Cover every entry point of `SYMBOLS.md` ("Tests" of
    `inputs/prompts/verify/verify_rules.md`). Also test the generic boundaries of
    `inputs/prompts/verify/verify_rules.md`. Library code that only the
    executable registers (built-in commands or functions) is covered through

@@ -1,9 +1,9 @@
 # Property-based fuzzing with FuzzTest
 
 This file adds to `inputs/prompts/verify/method_gtest.md`. Name it in the prompt of each sub-agent
-that writes or runs tests, and in the prompt of the reviewer. The fuzz coverage map and the item
-that this file adds to the completion gate are duties of the main agent. A sub-agent does only the
-part of this file that its task message gives. A tester writes the `FUZZ_TEST`s of its part, and
+that writes or runs tests, and in the prompt of the reviewer. The item that this file adds to the
+completion gate is a duty of the main agent. A sub-agent does only the part of this file that its
+task message gives. A tester writes the `FUZZ_TEST`s of its part, and
 runs a campaign of each of them.
 
 `verify_env/` is also set up for FuzzTest,
@@ -47,9 +47,7 @@ hand-picked inputs reach. An error path also belongs in a property when its
 triggers are cheap to express as a domain: derive invalid sizes, buffer
 offsets, or enum values from fuzz input bytes and let the fuzzer sweep them
 against the rejection contract. When a trigger is too specific for a domain,
-write a fixed single-point `TEST` for that `ERRORS.md` row instead. Both
-mechanisms count as coverage of the row; pick whichever expresses the row
-with less harness code.
+write a fixed single-point `TEST` for it instead.
 
 Choose a domain that covers the legal range (see the domain
 guide below and, for anything not covered here, `verify_env/docs/`). Refer to the C documentation and implementation to determine the legal range of each parameter.
@@ -155,25 +153,13 @@ campaign:
   regression `TEST` when possible, and retain the file reproducer (printed
   values can be truncated). Fix the Rust. Then run that regression test, all unit tests, and
   the campaign of that property again. Do not run all campaigns again after each fix.
-- When you have no more fixes to make, run the whole `fuzz` column once more, with one
-  `run_fuzz_all.py` run on the current build. This is the final full run. Do it one time only.
-  When it finds a mismatch, fix it as above: the campaign of that property runs again, and the
-  other properties do not.
 - A new or changed `FUZZ_TEST` (its property, domains or seeds) needs a campaign of its own. A
   change that adds only a fixed `TEST` or a note does not need a campaign.
 
-Fuzz coverage map — add a `fuzz` column to `CONFIGS.md`. For each row that
-names a mode, flag, enum value, or route, write the `Suite.Property` that
-covers it, or `none` with a reason. A property covers a row only when it
-calls the row's entry point and its domain can produce the row's value. A
-fixed `TEST` does not count.
-
 In fuzzing mode, the completion gate has one more item:
 
-- [ ] Each property in the `fuzz` column ran a fuzzing-mode campaign. The
-      review sub-agent read its code and confirmed that it covers its rows.
-- [ ] The final full run of the `fuzz` column was done. Each property that failed in it
-      passed in a campaign of its own after its fix.
+- [ ] Each `FUZZ_TEST` ran a fuzzing-mode campaign after its last change, and that campaign
+      passed.
 
 Coverage guidance comes from the C reference (it is the instrumented side); the
 Rust translation is executed as a black box on every input, so any normalized

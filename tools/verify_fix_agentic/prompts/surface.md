@@ -15,13 +15,13 @@ Read these files first:
 Read each of these files completely, before you start your task. Do not cut
 a file with `head`, and do not skip a file.
 
-The four surface files `SYMBOLS.md`, `CONDITIONALS.md`, `ERRORS.md` and `CONFIGS.md` are the test
-plan of the verification of a C-to-Rust translation. The tests of the main agent cover their rows.
-The C code is in `inputs/c_src`. The Rust translation is in `src/`.
+The surface files `SYMBOLS.md` and `CONFIGS.md` map what the verification of a C-to-Rust
+translation covers. `SYMBOLS.md` lists the entry points: it is the test plan. `CONFIGS.md` maps the
+conditional compilation. The C code is in `inputs/c_src`. The Rust translation is in `src/`.
 
 Your task message gives:
 
-- your part: one of the four files, or the cfg completeness check,
+- your part: one of the two files, or the cfg completeness check,
 - the paths of the built C and Rust artifacts (libraries and executables).
 
 Do only your part. Its section below tells what to do. Read `inputs/c_src` and the built
@@ -40,7 +40,11 @@ Rust but is not reachable (not exported, not wired to the parser), or the
 C source was never translated. Report the diff. Do not change any code, and
 do not stub a missing entry.
 
-## `CONDITIONALS.md`
+For the executable, also run the C executable and the Rust executable one time
+on each option and on each command, with the same input, and compare the
+results. List each difference with its input and the two results.
+
+## `CONFIGS.md`
 
 The conditional-compilation surface. Collect every
 macro that `#if`, `#else` and other variants reference in `inputs/c_src`, deduplicated. Skip
@@ -69,43 +73,11 @@ default, so an `#if FOO_ALIGN` region is active unless the user overrides
 the macro at build time. Do not decide that a branch is inactive from
 reading alone.
 
-## `ERRORS.md`
-
-The rejection surface of the C code. Grep the C source for
-every distinct way an entry point rejects an input: error-return macros,
-`return NULL`, negative sentinels, error enums, `assert`, range checks,
-null checks, size limits, and the executable's error messages and exit
-statuses. Write one row per distinct rejection:
-
-| # | entry point | trigger (the exact invalid input) | expected C result |
-|---|-------------|------------------------------------|-------------------|
-
-Derive each row from what the C code checks. Do not invent rows and do not
-copy them from documentation alone. Three error branches in one function
-are three rows. When a rejection sits behind a conditional, write its
-premise from `CONDITIONALS.md` in the trigger column. Example row for a
-function that returns NULL on a null argument:
-`| 7 | cfg_parse | s == NULL | NULL |`.
-
-## `CONFIGS.md`
-
-The configuration surface. It is the mirror of `ERRORS.md`
-for valid inputs. Enumerate the axes the C code branches on. Use the
-feature-class macros from `CONDITIONALS.md` as configuration axes. Cover
-every option, mode, or flag that the public API or the command line can set. Cover every input
-shape the code special-cases: size classes, empty, one, many, boundary
-values, element types. Cover every public entry point, including the
-lowest-level ones and not only the convenience wrappers. Write one row per
-combination the code treats differently:
-
-| # | entry point(s) | configuration (options and input shape) | [ ] |
-|---|----------------|------------------------------------------|-----|
-
 ## The cfg completeness check
 
-For each region of `CONDITIONALS.md`, confirm one of two
+For each region of `CONFIGS.md`, confirm one of two
 cases in `src/`: a matching conditional exists, or the region is resolved
-to one branch with the resolution recorded in `CONDITIONALS.md`. A region
+to one branch with the resolution recorded in `CONFIGS.md`. A region
 that is reachable under some legal build configuration must not be
 dropped. When you find a dropped or mistranslated region, fix
 `src/` and rebuild. The Cargo features of the build options are in
@@ -116,8 +88,9 @@ dropped. When you find a dropped or mistranslated region, fix
 Reply with only these items:
 
 - your part, and the file that you wrote or the files that you changed,
-- the number of rows (for `CONDITIONALS.md`: the numbers of macros and of regions),
-- for `SYMBOLS.md`: each missing entry and its case,
+- for `SYMBOLS.md`: the number of entry points, each missing entry and its case, and each
+  difference between the two executables,
+- for `CONFIGS.md`: the numbers of macros and of regions,
 - for the cfg completeness check: each region that you corrected, and the result of the build,
-- the rows or regions that you could not settle, each with the reason ("none" when all are
+- the entries or regions that you could not settle, each with the reason ("none" when all are
   settled).

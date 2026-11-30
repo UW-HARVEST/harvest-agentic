@@ -41,9 +41,9 @@ whenever you are unsure — do not work from memory.
 | Role | Prompt file | When |
 |---|---|---|
 | surface | `inputs/prompts/verify/surface.md` | Step 2: writes one surface file, or does the cfg completeness check |
-| tester | `inputs/prompts/verify/tester.md` | Step 3: writes the tests of one part of the surface files |
+| tester | `inputs/prompts/verify/tester.md` | Step 3: writes the tests of one group of entry points |
 | fixer | `inputs/prompts/verify/fixer.md` | each fix of the Rust code: a divergence, or a missing entry of `SYMBOLS.md` |
-| reviewer | `inputs/prompts/verify/reviewer.md` | the completion gate: the final cross-review |
+| reviewer | `inputs/prompts/verify/reviewer.md` | the completion gate: the final review |
 
 ## Step 0: Read PLAN.md FIRST
 
@@ -124,9 +124,9 @@ are only in the prompt files.
    Suspected files and functions: <list, or "not known">.
    More prompt files: <the method prompt files of this run, when the fixer must build or run tests>.
    ```
-7. **When a hypothesis is tied to a table row or a test, name both in its
-   Coverage field.** Example: `Coverage: ERRORS.md #7; Test Init.RejectNull`.
-   This is what the final cross-review (see the completion gate) checks, so an
+7. **When a hypothesis is tied to an entry point or a test, name both in its
+   Coverage field.** Example: `Coverage: cfg_parse; Test Init.RejectNull`.
+   This is what the final review (see the completion gate) checks, so an
    entry without coverage data cannot be audited later.
 
 ### After a compaction
@@ -144,9 +144,9 @@ After the first actions of `inputs/prompts/main_agent.md`:
 
 ## Step 2: Map the verification surfaces
 
-Before you write any test, produce four files in the working directory.
-Together they are the test plan: tests cover their rows, and the completion
-gate checks them. Build the C reference and the Rust artifacts first: the
+Before you write any test, produce two files in the working directory.
+`SYMBOLS.md` is the test plan: the tests cover its entry points, and the
+completion gate checks them. Build the C reference and the Rust artifacts first: the
 library `.so` and the executable, for each kind the program has. Run the two
 executables on the same few inputs: such a smoke test finds gross divergences
 before any test exists. Generate
@@ -155,31 +155,29 @@ built artifacts, and writes exactly one file. Its prompt has this form:
 
 ```
 Read inputs/prompts/verify/surface.md and do the task in it.
-Your part: <SYMBOLS.md | CONDITIONALS.md | ERRORS.md | CONFIGS.md | the cfg completeness check>.
+Your part: <SYMBOLS.md | CONFIGS.md | the cfg completeness check>.
 Built artifacts: <the paths of the C and the Rust library and executable>.
 ```
 
-| Part | What it maps | Wave |
-|---|---|---|
-| `SYMBOLS.md` | the entry points: the exported symbols, and the options and commands of the executable | 1 |
-| `CONDITIONALS.md` | the conditional compilation: the macros and the conditional regions | 1 |
-| `ERRORS.md` | the rejections: each way in which an entry point rejects an input | 2 |
-| `CONFIGS.md` | the configurations: the options, modes and input shapes of valid inputs | 2 |
-| the cfg completeness check | each region of `CONDITIONALS.md`, checked and corrected in `src/` | 2 |
+| Part | What it maps |
+|---|---|
+| `SYMBOLS.md` | the entry points: the exported symbols, and the options and commands of the executable |
+| `CONFIGS.md` | the conditional compilation: the macros and the conditional regions |
+| the cfg completeness check | each region of `CONFIGS.md`, checked and corrected in `src/` |
 
-Dispatch in two waves. Dispatch `SYMBOLS.md` and `CONDITIONALS.md` in
-parallel. When `CONDITIONALS.md` is complete, dispatch `ERRORS.md`,
-`CONFIGS.md`, and the cfg completeness check in parallel.
+Dispatch `SYMBOLS.md` and `CONFIGS.md` in parallel. When `CONFIGS.md` is
+complete, dispatch the cfg completeness check. Step 3 starts when `SYMBOLS.md`
+is complete. It does not wait for the cfg completeness check.
 
-The sub-agent of `SYMBOLS.md` reports the diff. It does
-not change any code. When the diff is not empty, dispatch a separate
-sub-agent (a fixer) to resolve it (add the export or the wiring, or translate the
+The sub-agent of `SYMBOLS.md` reports the diff, and the differences between
+the two executables. It does not change any code. When the diff is not empty,
+dispatch a separate sub-agent (a fixer) to resolve it (add the export or the wiring, or translate the
 missing C source). Do not stub a missing entry to empty the diff. A stub
 that claims behavior is worse than a missing entry.
 
-Step 3 tests the rows ("Surface rows" of `inputs/prompts/verify/verify_rules.md`) and the
-generic boundaries of `inputs/prompts/verify/verify_rules.md`. The notes of the rows that cannot
-be tested are yours: write them from the replies of the testers.
+Step 3 tests the entry points ("Tests" of `inputs/prompts/verify/verify_rules.md`) and the
+generic boundaries of `inputs/prompts/verify/verify_rules.md`. The notes of the entry points that
+cannot be tested are yours: write them in `SYMBOLS.md` from the replies of the testers.
 
 ## Step 3: Test and fix
 
@@ -188,21 +186,21 @@ how you run them. `inputs/prompts/run.md` lists it with the additional prompt fi
 agent. Do what it tells. Name the method prompt files of this run in the prompt of each sub-agent
 that builds or runs tests.
 
-Give the writing of the tests to tester sub-agents. Split the rows of `CONFIGS.md` and
-`ERRORS.md` into parts, for example by entry point or by area, and send one tester for each part,
-in parallel, each in its own git worktree. Do not write the tests yourself: your context is for
-the hypotheses and the results. Send a tester with this prompt:
+Give the writing of the tests to tester sub-agents. Split the entry points of `SYMBOLS.md` into
+groups of related entry points, for example an area of the API or a family of commands, and send
+one tester for each group, in parallel, each in its own git worktree. Do not write the tests
+yourself: your context is for the hypotheses and the results. Send a tester with this prompt:
 
 ```
 Read inputs/prompts/verify/tester.md and do the task in it.
 Checkout: <wt/<name> (branch <name>)>.
-Your part: <the rows of CONFIGS.md and ERRORS.md>.
+Your part: <the entry points of the group>.
 Test file: <a new file name for the tests of this part>.
 More prompt files: <the method prompt files of this run>.
 ```
 
-Merge the branch of each tester. Log each divergence that a tester or a fixer reports as a
-hypothesis, and send it to a fixer.
+Merge the branch of each tester. Log each divergence that a surface sub-agent, a tester or a
+fixer reports as a hypothesis, and send it to a fixer.
 
 ## Completion gate
 
@@ -212,32 +210,23 @@ list after your last fix.
 
 - [ ] `SYMBOLS.md` has no open missing-entry rows. For the library, the
       `nm -D` symbol diff between the C `.so` and the Rust `.so` is empty.
-- [ ] A reviewer compared `HYPOTHESES.md`, the test files, and the
-      four surface files. It checked that every row has a test, that every
-      test maps back to a row or a logged hypothesis, that every
-      `confirmed` or `fixed` hypothesis has a passing test, and that every
-      unchecked-row note carries evidence. The last review reported no
-      blocking finding, or the third review is done and `Reviews` records its
-      open blocking findings.
+- [ ] A reviewer compared `HYPOTHESES.md`, the test files, and `SYMBOLS.md`.
+      It checked that every entry point has a test or a note with evidence,
+      and that every `confirmed` or `fixed` hypothesis has a passing test. It
+      compared C and Rust in experiments of its own. Its findings are fixed,
+      or `Review` records them as open.
 
-The reviewer marks each finding as blocking or as a note (`reviewer.md` tells which is which).
-After a review:
+Send the reviewer one time, when you have no more fixes to make. After the review:
 
-- Write the number of the review and the number of its blocking and note findings in
-  `HYPOTHESES.md`, under the heading `Reviews`. After a compaction, this tells which review
-  comes next.
-- Fix each blocking finding, and send the reviewer again.
-- Resolve the note findings of the first two reviews. Do not work on the note findings of the
-  third review: write them under `Reviews` as open notes.
-- Finish when a review reports no blocking finding, or after the third review. After the
-  third review, fix the blocking findings that you can, and write the others under `Reviews` as
-  open blocking findings, with the reason. Do not send the reviewer again only for note
-  findings.
+- Write the number of its findings in `HYPOTHESES.md`, under the heading `Review`. After a
+  compaction, this tells that the review is done.
+- Fix each finding. Write the findings that you cannot fix under `Review` as open findings,
+  with the reason.
+- Do not send the reviewer again.
 
 Send the reviewer with this prompt:
 
 ```
 Read inputs/prompts/verify/reviewer.md and do the task in it.
 More prompt files: <the method prompt files of this run>.
-Notes of the earlier reviews: <list, or "none">.
 ```

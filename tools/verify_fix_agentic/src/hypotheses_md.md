@@ -10,12 +10,12 @@ Format per entry:
 ### H<N>: <one-line hypothesis>
 - Status: open | confirmed | refuted | fixed
 - Evidence: <how I think I know>
-- Coverage: <ERRORS.md #N / CONFIGS.md #M / CONDITIONALS.md #K / test name; omit when not tied to a row or a test>
+- Coverage: <entry point / CONFIGS.md region / test name; omit when not tied to any of them>
 - Files/lines suspected: <file path:line>
 - Action taken: <Edit/test/none yet>
 - Outcome: <what happened after the action>
 
-## Reviews
+## Review
 
-One line for each final cross-review:
-- Review <N>: <B> blocking, <M> notes. Open: <the findings that you did not resolve, or none>
+One line for the final review:
+- Review: <N> findings. Open: <the findings that you did not fix, each with the reason, or none>
