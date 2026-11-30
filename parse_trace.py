@@ -3707,17 +3707,22 @@ def _format_session_summary(s: Session, s_idx: int) -> str:
     return "   ".join(parts)
 
 
-# Chars that are illegal in XML 1.0 no matter how they are escaped
-# (control chars other than \t \n \r, plus DEL). Trace text can contain
-# them verbatim — e.g. an agent echoing raw pcre2 bytecode dumped a literal
-# \x1f into a message, which made the whole SVG unparseable in browsers.
-_XML_INVALID_RE = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]")
+# XML 1.0 forbids control chars other than \t \n \r, lone surrogates,
+# and U+FFFE/U+FFFF, even in character references. Trace text can contain
+# these verbatim. Also keep escaping DEL for readability.
+_XML_INVALID_RE = re.compile(
+    r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\uD800-\uDFFF\uFFFE\uFFFF]"
+)
 
 
 def _svg_escape(text: str) -> str:
     # Keep the chars visible (`\x1f`) rather than dropping them: tooltips
     # exist for debugging and the raw byte is often the interesting part.
-    text = _XML_INVALID_RE.sub(lambda m: f"\\x{ord(m.group()):02x}", text)
+    text = _XML_INVALID_RE.sub(
+        lambda m: (f"\\x{ord(m.group()):02x}" if ord(m.group()) <= 0xFF
+                   else f"\\u{ord(m.group()):04x}"),
+        text,
+    )
     return html.escape(text)
 
 
