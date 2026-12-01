@@ -9,6 +9,7 @@ without the allowlist. `--probe` prints the Landlock ABI version (0: not availab
 """
 import ctypes
 import os
+import shutil
 import struct
 import sys
 
@@ -37,12 +38,16 @@ CASE_DIR = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 HOME = os.path.expanduser("~")
 CARGO_HOME = os.environ.get("CARGO_HOME") or os.path.join(HOME, ".cargo")
 RUSTUP_HOME = os.environ.get("RUSTUP_HOME") or os.path.join(HOME, ".rustup")
+# Resolved at import, before restrict(): a distribution can keep bash outside the FHS
+# directories (no /bin/bash at all), and PATH can reach it through the host home, which
+# the allowlist drops. The resolved path is allowlisted below, so the exec survives.
+BASH = os.path.realpath(shutil.which("bash") or "/bin/bash")
 
 
 def allowlist():
     """(path, access) pairs. Missing paths are skipped."""
     read = ["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc", "/opt", "/run",
-            "/proc", "/sys", "/nix"]
+            "/proc", "/sys", "/nix", BASH]
     write = [CASE_DIR, CARGO_HOME, RUSTUP_HOME, "/dev"]
     return [(p, READ) for p in read] + [(p, -1) for p in write]
 
@@ -87,7 +92,7 @@ def main():
         home = os.path.join(CASE_DIR, "home")
         os.makedirs(home, exist_ok=True)
         os.environ.update(HOME=home, CARGO_HOME=CARGO_HOME, RUSTUP_HOME=RUSTUP_HOME)
-    os.execv("/bin/bash", ["/bin/bash", "-c", sys.argv[1]])
+    os.execv(BASH, [BASH, "-c", sys.argv[1]])
 
 
 main()

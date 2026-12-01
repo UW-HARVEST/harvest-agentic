@@ -1387,6 +1387,7 @@ dependencies = [
 [[package]]
 name = "harvest-bench"
 version = "0.1.0"
+source = "git+https://github.com/UW-HARVEST/harvest-bench?rev=85bfc17b6326ab16d11d2389c2795eab2a5414f9#85bfc17b6326ab16d11d2389c2795eab2a5414f9"
 dependencies = [
  "clap",
  "libc",

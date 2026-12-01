@@ -6,7 +6,13 @@ set -uo pipefail
 
 here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 
-cg="/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup)"
+# Only the unified (v2) line: a legacy v1 controller mounted alongside it (net_cls, say)
+# adds lines of its own, and taking all of them builds a path with a newline inside.
+unified=""
+while IFS=: read -r hierarchy controllers path; do
+  if [[ $hierarchy == 0 && -z $controllers ]]; then unified="$path"; break; fi
+done < /proc/self/cgroup
+cg="/sys/fs/cgroup$unified"
 slice="${cg%/*}"
 
 # A signal to this PID (OpenCode timeout or abort) kills the whole command,

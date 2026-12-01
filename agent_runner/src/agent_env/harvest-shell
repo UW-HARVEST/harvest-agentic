@@ -6,7 +6,8 @@
 set -euo pipefail
 
 # Anything other than a tool call (e.g. an interactive terminal) is plain bash.
-[[ $# -eq 2 && $1 == -c ]] || exec /bin/bash "$@"
+# "$BASH" is this script's own interpreter: a system need not have /bin/bash.
+[[ $# -eq 2 && $1 == -c ]] || exec "$BASH" "$@"
 
 here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 # exec keeps the PID the agent spawned, so its timeout and abort signals land.
