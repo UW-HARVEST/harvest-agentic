@@ -91,6 +91,10 @@ pub(crate) fn backend_env(invocation: &AgentInvocation<'_>, shell: Option<&Path>
 
 const TEAMCLAUDE: &str = "teamclaude";
 
+/// The settings that the command line gives Claude Code, over those of the user and the project.
+const SETTINGS: &str =
+    r#"{"syncClaudeAiSkills":false,"disableBundledSkills":true,"disableClaudeAiConnectors":true}"#;
+
 /// The command line of the agent: the program and its arguments. The prompt is not in it: it
 /// goes on stdin.
 pub(crate) fn argv(invocation: &AgentInvocation<'_>) -> Result<Vec<String>, String> {
@@ -115,6 +119,10 @@ pub(crate) fn argv(invocation: &AgentInvocation<'_>) -> Result<Vec<String>, Stri
     // ScheduleWakeup and the Cron tools: a pending wakeup keeps `claude -p`
     // alive after the final answer, and the agent can set a new one each time.
     argv.extend(["ScheduleWakeup", "CronCreate", "CronDelete"]);
+    // The stages use no Claude Code skill and no claude.ai connector, and each agent context
+    // would list them. A `--settings` value, because Claude Code reads `syncClaudeAiSkills`
+    // only from user, local, managed and `--settings` settings.
+    argv.extend(["--settings", SETTINGS]);
     argv.push("--dangerously-skip-permissions");
     let system_prompt = system_prompt(invocation);
     if let Some(text) = &system_prompt {
@@ -426,6 +434,26 @@ mod tests {
                     "CronCreate",
                     "CronDelete"
                 ]
+            );
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn argv_turns_off_skills_and_connectors() {
+        let kind = harvest_core::config::AgentKind::Claude;
+        crate::prompt::tests::with_invocation(kind, None, false, |invocation| {
+            let argv = argv(invocation).expect("argv");
+            let at = argv.iter().position(|arg| arg == "--settings");
+            let settings: serde_json::Value =
+                serde_json::from_str(&argv[at.expect("--settings") + 1]).expect("JSON");
+            assert_eq!(
+                settings,
+                serde_json::json!({
+                    "syncClaudeAiSkills": false,
+                    "disableBundledSkills": true,
+                    "disableClaudeAiConnectors": true
+                })
             );
         });
     }

@@ -10,6 +10,7 @@ Read these files first:
 - `inputs/prompts/run.md`
 - `inputs/prompts/runtime.md`
 - `inputs/prompts/translate/translation_rules.md`
+- `inputs/prompts/translate/safe_rust.md`
 - `inputs/prompts/output_spec.md`
 - `inputs/prompts/cargo_features.md`
 
@@ -18,7 +19,8 @@ a file with `head`, and do not skip a file.
 
 You translate one subtask of a C-to-Rust translation, or you fix code of it. The C code is in
 `inputs/c_src`. The Rust crate is in your checkout. The main agent made the plan and gave you the
-subtask. It merges your branch and builds the crate.
+subtask. It merges your branch and builds the crate. A later stage tests the translation: do not
+write tests or test programs.
 
 Your task message gives:
 
@@ -26,6 +28,7 @@ Your task message gives:
 - your subtask: its C files and functions, and the Rust files that you write,
 - its dependencies: the types, constants and function signatures of other subtasks that you use,
   and the sections of `scout/REPORT_<n>.md` to read,
+- the functions of your subtask that are called before your work is merged,
 - the preprocessor macros that rename your functions, the feature names of your build options, and
   the decisions for the external dependencies that your code uses, when there are such,
 - more prompt files, when the subtask needs them (for example for data tables). Read them too.
@@ -37,8 +40,11 @@ Your task message gives:
    part that you need. Check a build detail with a scoped grep
    (`grep -n 'option(' inputs/c_src/CMakeLists.txt`).
 3. Translate every function, type, constant and macro of your subtask to Rust, by the rules of
-   `inputs/prompts/translate/translation_rules.md`. Use the names and signatures that your task
-   gives for the code of other subtasks. Do not write that code again.
+   `inputs/prompts/translate/translation_rules.md`. Use the names that your task gives for the
+   code of other subtasks. For a function that is merged, read its definition
+   (`grep -n 'fn NAME' src/*.rs`) and call it as it is. For a function that is not merged, use
+   its C prototype with raw pointers. Do not write that code again. Keep comments short: do not
+   copy long C comments, and do not describe the API at length.
 4. Finish each function before you start the next one. Do not leave a placeholder to fill in
    later, unless your subtask is to write a skeleton.
 5. When your subtask needs a change in a file of another subtask, make the change small and tell

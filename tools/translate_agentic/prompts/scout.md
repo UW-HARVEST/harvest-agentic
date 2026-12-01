@@ -22,8 +22,7 @@ Your task message gives:
 
 - your scout number `n` and the number of scouts `N`,
 - your file group: directories or files of `inputs/c_src`, or "all",
-- the context window and the output token limit of the translation sub-agents. They use the same
-  model as you.
+- the context window of the translation sub-agents. They use the same model as you.
 - more prompt files, when this run gives your scout more work. Read them too.
 
 Rules:
@@ -57,9 +56,11 @@ Find these facts for the files of your group:
 Divide the translation of your group into subtasks. Each subtask:
 
 - has a list of files or functions, and the subtasks that it depends on,
-- fits in one context window: C input + Rust output + tool overhead is at most 30% of the window,
-- has a Rust output below the output token limit. Rust output is about C lines × 1.2 lines, at about
-  10 tokens per line. Split a large file into function groups.
+- fits in one context window: C input + Rust output + tool overhead is at most 30% of the window.
+  Rust output is about C lines × 1.2 lines, at about 10 tokens per line. Split a file that is too
+  large for this into function groups.
+- has at least 1,000 lines of C: merge a small subtask with closely related ones, unless no
+  subtask is left to merge it with.
 
 Keep a call group in one subtask when you can. Put the program entry point (`main()`) and a test
 harness entry point in early subtasks.

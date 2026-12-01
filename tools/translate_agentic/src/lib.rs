@@ -41,11 +41,12 @@ const PLAN_MD: &str = include_str!("plan_md.md");
 /// one copy; a file names the files that its reader needs.
 ///
 /// The rules of the translation, for every prompt of the stage.
-const RULE_FILES: [(&str, &str); 2] = [
+const RULE_FILES: [(&str, &str); 3] = [
     (
         "translation_rules.md",
         include_str!("../prompts/translation_rules.md"),
     ),
+    ("safe_rust.md", include_str!("../prompts/safe_rust.md")),
     (
         "completion_gate.md",
         include_str!("../prompts/completion_gate.md"),
@@ -658,19 +659,27 @@ pub(crate) mod tests {
         with_stage_files(AgentKind::Claude, true, true, |case| {
             let files = agent_runner::prompt_check::load(&case.inputs()).unwrap();
             let rules = "translate/translation_rules.md";
+            let safe = "translate/safe_rust.md";
             let gate = "translate/completion_gate.md";
             let features = "cargo_features.md";
             // The shared file of the study that the rule files of the stage name.
             let spec = "output_spec.md";
             for (entry, more) in [
-                ("translate/main.md", &[rules, gate, features, spec][..]),
+                (
+                    "translate/main.md",
+                    // The main agent also knows the task of its translators.
+                    &[rules, safe, gate, features, spec, "translate/translator.md"][..],
+                ),
                 ("translate/scout.md", &[features, spec][..]),
-                ("translate/translator.md", &[rules, features, spec][..]),
+                (
+                    "translate/translator.md",
+                    &[rules, safe, features, spec][..],
+                ),
                 ("translate/reviewer.md", &[rules, gate, features, spec][..]),
                 ("translate/safe_wrapper_designer.md", &[][..]),
             ] {
                 let role: &[&str] = if entry == "translate/main.md" {
-                    &MAIN_AGENT
+                    &[MAIN_AGENT, SUBAGENT].concat()
                 } else {
                     &SUBAGENT
                 };

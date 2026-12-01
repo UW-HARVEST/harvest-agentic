@@ -4,8 +4,10 @@ Read these files first:
 
 - `inputs/prompts/main_agent.md`
 - `inputs/prompts/translate/translation_rules.md`
+- `inputs/prompts/translate/safe_rust.md`
 - `inputs/prompts/output_spec.md`
 - `inputs/prompts/translate/completion_gate.md`
+- `inputs/prompts/translate/translator.md` (the task of your translators: know it, do not do it)
 - `inputs/prompts/cargo_features.md`
 
 ## Task
@@ -64,8 +66,7 @@ Fill in the "Self-assessment" section of `PLAN.md` now, before you send the scou
 - Model: your model name as best you know it.
 - Window and output token limit: the context window and the output limit of the main agent in
   `inputs/prompts/run.md`.
-- Sub-agents: their model, context window and output limit in `inputs/prompts/run.md`. The
-  sub-agent output limit caps how much Rust code a single sub-agent call can write.
+- Sub-agents: their model, context window and output limit in `inputs/prompts/run.md`.
 
 Rule of thumb for the budget: ~4 chars per token; 200k tokens ≈ 800kB of text.
 
@@ -87,7 +88,7 @@ yourself: your context is for the plan and the build.
    ```
    Read inputs/prompts/translate/scout.md and do the task in it.
    Scout <n> of <N>. File group: <directories or files of inputs/c_src, or "all">.
-   Context window: <sub-agent window from 0.1>. Output token limit: <sub-agent output limit from 0.1>.
+   Context window: <sub-agent window from 0.1>.
    <the lines that the additional prompt files of this run give for this scout, or none>
    ```
 
@@ -120,18 +121,13 @@ all of the C source.
 
 ### 0.4 Size of a subtask
 
-Each subtask must satisfy TWO constraints:
+A subtask must fit in ONE uncompacted context window of the sub-agent: its input (C source to
+read) + output (Rust code to write) + tool overhead must not exceed **30%** of the sub-agent's
+usable context window. If it would, split the subtask. The output limit of one response does
+not limit the size of a subtask: a sub-agent writes a long file in several parts.
 
-1. **Context window**: the subtask's combined input (C source to read) + output
-   (Rust code to write) + tool overhead must fit within ONE uncompacted context
-   window. A safe rule: the total token count (C source + Rust output + tool
-   calls) for a single subtask should not exceed **30%** of the sub-agent's usable
-   context window. If it would, split the subtask further.
-2. **Output token limit**: the Rust code a sub-agent writes in a single response
-   must fit within the sub-agent's single-response output token limit (see
-   Self-assessment 0.1). When the estimate is larger, split at the plan level: assign
-   different function groups or line ranges of the same file to different subtasks. Give the
-   sub-agent a specific function range or module subset, not the whole file.
+Merge a small subtask with closely related ones into one subtask for one sub-agent, up to at
+least 1,000 lines of C, unless no subtask is left to merge it with.
 
 For each subtask, do a back-of-envelope estimate before you write it into `PLAN.md`, and again
 before you start it:
@@ -142,9 +138,6 @@ before you start it:
 - Tool overhead: each grep/ls/build-error round-trip costs a few hundred to a
   few thousand tokens.
 
-Either constraint is sufficient to force a split. Better to add three subtasks
-than to be compacted mid-write or hit the output cap mid-file.
-
 Subtask boundaries do NOT need to align with file boundaries. A large C file
 can be split into multiple subtasks by function group (e.g. "translate
 `api_encode` and its callees" vs "translate `api_decode` and its
@@ -152,7 +145,7 @@ callees"), as long as each subtask has well-defined inputs and outputs.
 
 To choose the function groups, use the **call groups** in the scout reports: sets of functions
 that call each other. Keep a
-call group in one subtask when it fits the two constraints above, also when its functions are in
+call group in one subtask when it fits the window, also when its functions are in
 different C files. When a call group is too large, split it where few calls cross the cut, and
 give the subtasks on both sides the signatures of the functions at the cut.
 
@@ -190,6 +183,7 @@ Subtask <Tn>: <name>.
 C files and functions: <list; give each C file as a path that starts with inputs/c_src/>.
 Rust files to write: <list>.
 Dependencies: <types, constants and signatures of other subtasks, or where to find them>.
+Called before merge: <the functions of this subtask that are not exported and that a subtask of the same batch or of an earlier batch calls: a list, "none", or "all non-static functions">.
 External dependencies: <the decision of PLAN.md for each one that the subtask uses, or "none">.
 Scout report sections: <sections of scout/REPORT_<n>.md>.
 Renaming macros: <the macros that rename its functions, from the scout reports, or "none">.
@@ -206,6 +200,10 @@ it will need from other modules. Either include the relevant type definitions di
 sub-agent's prompt, or give it the section of `scout/REPORT_<n>.md` that it needs, or give it
 specific `grep` commands. When each sub-agent reads the same 500-line infrastructure file, each
 one uses thousands of tokens on the same input.
+
+The contract that you give to the translators does not fix how a function body is written,
+whether a function is `unsafe`, or the parameters of a function that is not exported:
+`inputs/prompts/translate/safe_rust.md` tells that ("The plan").
 
 ## Step 2: Plan the translation
 
@@ -249,6 +247,7 @@ Run `cargo build --release` and fix any errors until it compiles.
 If the project has Cargo features, also run the configuration builds of
 `inputs/prompts/cargo_features.md`, and fix them until they compile.
 Send a fix that is larger than a small build fix to a sub-agent.
+Then apply the machine fixes for casts of `inputs/prompts/translate/safe_rust.md`.
 
 When all subtasks are checked and every build is green, check the main points of the completion
 gate (`inputs/prompts/translate/completion_gate.md`) yourself: the `nm -D` comparison when the

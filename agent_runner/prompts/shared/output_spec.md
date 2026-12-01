@@ -11,7 +11,7 @@ The framework builds the result and runs tests against it. For this, the result 
 - Program: when the C build makes an executable, the package has a `[[bin]]` target with the name
   `driver`. Tests run `driver` in place of the C executable.
 - Tests build the package with `cargo build --release` and the Rust toolchain that
-  `RUSTUP_TOOLCHAIN` names. The `default` features select the CMake default of each build
+  `RUSTUP_TOOLCHAIN` names. `Cargo.toml` sets `edition = "2021"`. The `default` features select the CMake default of each build
   option.
 - Build options become Cargo features. When `inputs/c_src/configuration.json` exists, its
   `configurable_variables` are the build options, and only those. A boolean option `NAME` is the
