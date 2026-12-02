@@ -37,10 +37,11 @@ import html
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import tempfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Iterator, Literal, Optional
@@ -69,11 +70,8 @@ class TokenUsage:
 
 @dataclass
 class ProgressSnapshot:
-    """
-    A framework-emitted progress update for a running sub-agent.
-    These are emitted as system/task_progress events and do NOT enter
-    the Claude API conversation — they are observability artifacts only.
-    """
+    """A system/task_progress update of a running sub-agent (framework
+    record, not part of the API conversation)."""
     total_tokens: int
     tool_uses: int
     duration_ms: int
@@ -105,7 +103,7 @@ class SubAgent:
       one; its end is `end_ms` (the task's `task_updated.patch.end_time`),
       not the parent's tool_result. When it ends, a `task_notification`
       wakes the main agent for a new round (see Turn.wake).
-    - Progress only (`is_async`): the trace has no records of the
+    - Progress only (`progress_only`): the trace has no records of the
       sub-agent's own conversation, only `task_progress` snapshots (one per
       tool call inside it); this is the case for a synchronous sub-agent's
       own sub-agents. For these, `conversation` is synthesized from
@@ -127,10 +125,10 @@ class SubAgent:
     status: str
 
     # Full nested conversation of the sub-agent (same structure as parent).
-    # For async sub-agents this is synthesized from progress_snapshots and
-    # is_async is set True.
+    # For progress-only sub-agents this is synthesized from
+    # progress_snapshots.
     conversation: list[Turn] = field(default_factory=list)
-    is_async: bool = False
+    progress_only: bool = False
 
     # Claude Code: launched with `run_in_background` (task_started
     # `is_backgrounded`), and when the task ended (epoch ms, from
@@ -240,7 +238,7 @@ class ToolUse:
     subagent: Optional[SubAgent] = None
 
     # When set, overrides the size computed from `result.content` etc.
-    # Used for synthesized ToolUses (async sub-agent progress events) where
+    # Used for synthesized ToolUses (progress-only sub-agent steps) where
     # the real result content isn't in the trace; we substitute a token-delta
     # estimate so the bar segment has a meaningful width.
     size_override: Optional[int] = None
@@ -270,20 +268,9 @@ class ToolUse:
 
 @dataclass
 class ContentBlock:
-    """
-    One content block within an API response, in server emission order.
-
-    Within a single Turn, the server streams blocks in a fixed order:
-        thinking* → text* → tool_use*
-
-    Claude API enforces that all thinking blocks precede any tool_use block.
-    Preserving this ordering allows downstream analysis of the model's
-    reasoning-before-action pattern.
-
-    Each ContentBlock corresponds to one JSON record in the trace file
-    (Claude Code emits each block as a separate streaming event), but all
-    blocks in a Turn share the same logical API response.
-    """
+    """One content block of an API response, in emission order (thinking*,
+    text*, tool_use*). Claude Code emits each block as its own record; all
+    blocks of a Turn belong to one response."""
     type: Literal["thinking", "text", "tool_use"]
     thinking: Optional[str] = None
     text: Optional[str] = None
@@ -311,9 +298,8 @@ class Turn:
     conversation. Sub-agent turns (nested inside a SubAgent) are counted
     separately in their own conversation and never contribute to the
     parent's index. This does NOT match the result event's num_turns,
-    which Claude Code appears to count per tool-result round trip (the old
-    per-round-trip split matched it), so a response with N parallel tool
-    calls adds up to N there but 1 here.
+    which Claude Code appears to count per tool-result round trip, so a
+    response with N parallel tool calls adds up to N there but 1 here.
     """
     turn_index: int
     content_blocks: list[ContentBlock] = field(default_factory=list)
@@ -325,7 +311,8 @@ class Turn:
 
     # Step window (epoch ms): from the API request being issued to the step
     # completing, tool execution included. 0 when the source has no timing
-    # (only OpenCode exports fill these: `message.info.time.created/completed`).
+    # (OpenCode exports: `message.info.time`; Claude Code: record timestamps,
+    # see TraceParser._parse_conversation).
     start_ms: int = 0
     end_ms: int = 0
     # Streaming window of the model's visible output (reasoning + text parts):
@@ -368,15 +355,8 @@ class Turn:
 
 @dataclass
 class MonitoringEvent:
-    """
-    A framework-level event that does NOT enter the Claude API conversation.
-
-    system/init, system/task_started, system/task_progress,
-    system/task_notification, and rate_limit_event records are emitted by
-    the Claude Code framework for observability. They share the session_id
-    but are never included in API requests. Keeping them in a separate list
-    makes it easy to reconstruct the pure API conversation history.
-    """
+    """A Claude Code framework record (system/*, rate_limit_event): it
+    shares the session_id but never enters the API conversation."""
     type: str
     subtype: Optional[str]
     line_number: int
@@ -409,8 +389,6 @@ class CompactEvent:
 @dataclass
 class InitEvent:
     model: str
-    cwd: str
-    permission_mode: str
     claude_code_version: str
     tool_names: list[str]
 
@@ -450,18 +428,15 @@ class Session:
     whose main agent is woken by background tasks has several rounds, each
     with its own system/init and its own result record (see `results`).
 
-    SEPARATION OF CONCERNS:
-    - conversation: only the top-level agent's Turns (pure API history)
-    - monitoring:   framework events that never entered the API
-    Sub-agent turns live recursively inside ToolUse.subagent.conversation,
-    not in this list. This preserves the tree structure of nested agents
-    while keeping the top-level view clean.
+    `conversation` holds only the top-level agent's Turns; sub-agent turns
+    live under ToolUse.subagent.conversation, nested like the agents.
+    `monitoring` holds the framework records.
     """
     session_id: str
     # Which pipeline stage produced this session ("translation",
     # "verification", "conformance"), or None when the trace does not say.
     # Only the runner's own "Invoking … agent" lines are authoritative: the
-    # stages run independently now, so a session's position in the file
+    # stages run independently, so a session's position in the file
     # implies nothing about which stage it is. Unknown renders as no name.
     phase: Optional[str]
     agent_type: str = "claude"  # "claude" | "opencode"
@@ -818,7 +793,7 @@ class TraceParser:
             # record (including the parent's own tool_result) belongs to.
             # parent_tool_use_id is the authoritative pointer:
             # main-agent records have it empty, sub-agent records carry their
-            # parent's tool_use_id. See c17 T17/T19 for the failure mode.
+            # parent's tool_use_id.
             parent_tid = obj.get("parent_tool_use_id") or ""
             if parent_tid:
                 subagent_records[parent_tid].append((lineno, obj))
@@ -868,103 +843,12 @@ class TraceParser:
         # per progress snapshot).
         for tid, sa in subagent_map.items():
             if not sa.conversation and sa.progress_snapshots:
-                sa.is_async = True
-                sa.conversation = _synthesize_async_subagent_turns(
+                sa.progress_only = True
+                sa.conversation = _synthesize_progress_subagent_turns(
                     sa.progress_snapshots
                 )
 
-        # Synthesize workflow sub-agents from task_progress events.
-        # Workflow phases are independent context-isolated agents.  Create one
-        # SubAgent per phase (agent label), each with grey turns (we don't know
-        # the individual tool calls).  Inject synthetic Task ToolUses after the
-        # original Workflow ToolUse so each phase gets its own purple guide line.
-        # The original Workflow ToolUse stays for the purple dispatch bar on T1.
-        for tid, progress_events in workflow_progress.items():
-            if tid not in subagent_map:
-                continue
-            parent_sa = subagent_map[tid]
-            # Inherit description/prompt from the task_started event so tooltips
-            # on the purple bars show meaningful content.
-            parent_desc = parent_sa.description or ""
-            parent_prompt = parent_sa.prompt or ""
-
-            # Group progress events by agent label.
-            agent_groups: dict[str, list[dict]] = defaultdict(list)
-            agent_order: list[str] = []
-            for ev in progress_events:
-                desc = ev.get("description", "") or "workflow-step"
-                if desc not in agent_groups:
-                    agent_order.append(desc)
-                agent_groups[desc].append(ev)
-
-            # Create one SubAgent per workflow agent.
-            # prev_tokens carries across agents because task_progress total_tokens
-            # is cumulative across the entire workflow, not per-agent.
-            wf_subagents: list[tuple[str, SubAgent]] = []
-            prev_tokens = 0
-            for label in agent_order:
-                evts = agent_groups[label]
-                turns, prev_tokens = _synthesize_workflow_agent_turns(evts, prev_tokens)
-                # Use per-agent tokens from workflow_progress[].tokens (which is
-                # cumulative per-agent, starting from ~8k for the system prompt).
-                # Do NOT use event-level usage.total_tokens — that is cumulative
-                # across the ENTIRE workflow and would double-count.
-                # Note: wp.label (e.g. "setup") differs from event description
-                # (e.g. "Setup: setup"), so we match by taking the LAST
-                # workflow_agent entry's tokens (each event has one active agent).
-                agent_token_end = 0
-                for ev in evts:
-                    for wp in ev.get("workflow_progress", []):
-                        if wp.get("type") == "workflow_agent":
-                            tok = wp.get("tokens", 0)
-                            if tok:
-                                agent_token_end = tok
-                last_usage = evts[-1].get("usage", {}) if evts else {}
-                sa = SubAgent(
-                    task_id=parent_sa.task_id,
-                    tool_use_id=f"{tid}:{label}",
-                    description=label,
-                    prompt=parent_prompt,
-                    status="completed",
-                    conversation=turns,
-                    is_async=True,
-                    total_tokens=agent_token_end,
-                    total_tool_uses=last_usage.get("tool_uses", 0),
-                    duration_ms=last_usage.get("duration_ms", 0),
-                )
-                subagent_map[sa.tool_use_id] = sa
-                wf_subagents.append((label, sa))
-
-            # Inject synthetic Task ToolUses into the parent turn after the
-            # original Workflow ToolUse.  Each Task carries its own SubAgent.
-            # Also patch the Workflow ToolUse input so its tooltip shows
-            # the description and prompt (original input only has "script").
-            # Then remove the parent SubAgent so it doesn't create a phantom
-            # empty sub-agent block with 0 turns.
-            for turn in session.conversation:
-                for blk in turn.content_blocks:
-                    if blk.type == "tool_use" and blk.tool_use and blk.tool_use.id == tid:
-                        # Patch Workflow ToolUse input for tooltip.
-                        if isinstance(blk.tool_use.input, dict):
-                            blk.tool_use.input.setdefault("description", parent_desc)
-                            blk.tool_use.input.setdefault("prompt", parent_prompt)
-                        insert_idx = turn.content_blocks.index(blk) + 1
-                        for j, (label, sa) in enumerate(wf_subagents):
-                            synthetic_tu = ToolUse(
-                                id=sa.tool_use_id,
-                                name="Task",
-                                input={
-                                    "description": label,
-                                    "prompt": parent_prompt,
-                                },
-                            )
-                            synthetic_tu.subagent = sa
-                            turn.content_blocks.insert(
-                                insert_idx + j,
-                                ContentBlock(type="tool_use", tool_use=synthetic_tu),
-                            )
-                        break
-            subagent_map.pop(tid, None)
+        _expand_workflows(session.conversation, subagent_map, workflow_progress)
 
         # Attach SubAgent objects to their parent Agent ToolUse
         self._attach_subagents(session.conversation, subagent_map)
@@ -977,10 +861,6 @@ class TraceParser:
             if tu.start_ms and not tu.end_ms and tu.id in task_ends:
                 tu.end_ms = max(task_ends[tu.id], tu.start_ms)
 
-        # Compute true wall-clock duration: span between earliest and latest
-        # `timestamp` field across all events for this session_id. Robust
-        # against async sub-agents (frame's duration_ms misses idle time)
-        # and against parallelism (frame's duration_api_ms double-counts).
         session.wall_clock_ms = _wall_clock_ms(events)
 
         # Main-agent idle time: the waits before its woken rounds, plus the
@@ -1169,7 +1049,7 @@ class TraceParser:
         """
         sa = tu.subagent
         usage = tu.subagent_final_usage
-        if sa is None or usage is None or sa.is_async or not sa.conversation:
+        if sa is None or usage is None or sa.progress_only or not sa.conversation:
             return
         last = sa.conversation[-1]
         if not last.tool_uses:
@@ -1189,8 +1069,6 @@ class TraceParser:
         ]
         return InitEvent(
             model=obj.get("model", ""),
-            cwd=obj.get("cwd", ""),
-            permission_mode=obj.get("permissionMode", ""),
             claude_code_version=obj.get("claude_code_version", ""),
             tool_names=tool_names,
         )
@@ -1216,6 +1094,59 @@ class TraceParser:
             result_text=obj.get("result", ""),
             model_usage=model_usage,
         )
+
+
+def _expand_workflows(conversation: list[Turn], subagent_map: dict[str, SubAgent],
+                      workflow_progress: dict[str, list[dict]]) -> None:
+    """A Workflow call runs several context-isolated agents, known only from
+    its task_progress events. Make one progress-only SubAgent per agent
+    (events grouped by description) and insert a synthetic Task call for
+    each right after the Workflow call, so each gets its own rows and guide
+    line. The Workflow call stays for its dispatch segment; it gets the
+    task's description and prompt for its tooltip (its input has only
+    "script"), and its own SubAgent is dropped so it draws no empty block."""
+    for tid, progress_events in workflow_progress.items():
+        parent_sa = subagent_map.pop(tid, None)
+        if parent_sa is None:
+            continue
+        by_agent: dict[str, list[dict]] = defaultdict(list)
+        for ev in progress_events:
+            by_agent[ev.get("description", "") or "workflow-step"].append(ev)
+        calls: list[ContentBlock] = []
+        # total_tokens is cumulative over the whole workflow, so the deltas
+        # carry across agents.
+        prev_tokens = 0
+        for label, evts in by_agent.items():
+            turns, prev_tokens = _synthesize_workflow_agent_turns(evts, prev_tokens)
+            # The agent's own tokens: the last `workflow_agent` entry's
+            # `tokens` (cumulative per agent). Its label differs from the
+            # event description, so the entries are not matched by name.
+            agent_tokens = 0
+            for ev in evts:
+                for wp in ev.get("workflow_progress", []):
+                    if wp.get("type") == "workflow_agent" and wp.get("tokens", 0):
+                        agent_tokens = wp["tokens"]
+            last_usage = evts[-1].get("usage", {})
+            sa = SubAgent(
+                task_id=parent_sa.task_id, tool_use_id=f"{tid}:{label}",
+                description=label, prompt=parent_sa.prompt or "", status="completed",
+                conversation=turns, progress_only=True, total_tokens=agent_tokens,
+                total_tool_uses=last_usage.get("tool_uses", 0),
+                duration_ms=last_usage.get("duration_ms", 0),
+            )
+            subagent_map[sa.tool_use_id] = sa
+            calls.append(ContentBlock(type="tool_use", tool_use=ToolUse(
+                id=sa.tool_use_id, name="Task", subagent=sa,
+                input={"description": label, "prompt": parent_sa.prompt or ""},
+            )))
+        for turn in conversation:
+            for i, blk in enumerate(turn.content_blocks):
+                if blk.type == "tool_use" and blk.tool_use and blk.tool_use.id == tid:
+                    if isinstance(blk.tool_use.input, dict):
+                        blk.tool_use.input.setdefault("description", parent_sa.description or "")
+                        blk.tool_use.input.setdefault("prompt", parent_sa.prompt or "")
+                    turn.content_blocks[i + 1:i + 1] = calls
+                    break
 
 
 def _merge_results(results: list[ResultEvent]) -> Optional[ResultEvent]:
@@ -1258,10 +1189,10 @@ _PROGRESS_PREFIX = {
 }
 
 
-def _synthesize_async_subagent_turns(
+def _synthesize_progress_subagent_turns(
     snapshots: list[ProgressSnapshot],
 ) -> list[Turn]:
-    """Async sub-agents have no parented conversation records in the trace,
+    """Progress-only sub-agents have no parented conversation records in the trace,
     only `task_progress` snapshots. Build one pseudo-Turn per snapshot, each
     holding a single ToolUse named after `last_tool_name`. Sizes use
     `total_tokens` deltas as a proxy for "context grown by this tool call".
@@ -1283,29 +1214,36 @@ def _synthesize_async_subagent_turns(
         token_delta = max(snap.total_tokens - prev_tokens, 0)
         prev_tokens = snap.total_tokens
         tool_name = snap.last_tool_name or "Bash"
-        # Strip the framework prefix to recover the body.
-        body = snap.description or ""
+        # Strip the framework prefix to recover the body; only these tools
+        # (exact names) have a known prefix scheme.
         prefix_re = _PROGRESS_PREFIX.get(tool_name)
-        if prefix_re is not None:
-            body = prefix_re.sub("", body, count=1)
-        # Populate the input field downstream code looks at, by tool kind.
-        synthetic_input: dict = {"description": snap.description}
-        if tool_name == "Bash":
-            synthetic_input["command"] = body
-        elif tool_name in ("Read", "Write", "Edit"):
-            synthetic_input["file_path"] = body
-        elif tool_name in ("Glob", "Grep"):
-            synthetic_input["pattern"] = body
-        tu = ToolUse(
-            id=f"async-progress-{idx}",
-            name=tool_name,
-            input=synthetic_input,
-            size_override=token_delta,
-        )
-        turn = Turn(turn_index=len(turns) + 1)
-        turn.content_blocks.append(ContentBlock(type="tool_use", tool_use=tu))
-        turns.append(turn)
+        body = prefix_re.sub("", snap.description or "", count=1) if prefix_re else None
+        turns.append(_synthetic_turn(
+            len(turns) + 1, f"async-progress-{idx}", tool_name,
+            snap.description, body, token_delta,
+        ))
     return turns
+
+
+# Input field that a synthesized tool call's summary goes into, by tool name
+# (lowercase): the field _classify_tool and the tooltips read.
+_SYNTHETIC_INPUT_FIELD = {
+    "bash": "command", "read": "file_path", "write": "file_path",
+    "edit": "file_path", "apply_patch": "patchText", "glob": "pattern", "grep": "pattern",
+}
+
+
+def _synthetic_turn(index: int, tool_id: str, tool_name: str, description: str,
+                    summary: Optional[str], size: int) -> Turn:
+    """A one-call Turn for a sub-agent step known only from a progress
+    event, sized by `size` (a token delta)."""
+    synthetic_input: dict = {"description": description}
+    field_name = _SYNTHETIC_INPUT_FIELD.get(tool_name.lower())
+    if field_name and summary is not None:
+        synthetic_input[field_name] = summary
+    tu = ToolUse(id=tool_id, name=tool_name, input=synthetic_input, size_override=size)
+    return Turn(turn_index=index,
+                content_blocks=[ContentBlock(type="tool_use", tool_use=tu)])
 
 
 def _synthesize_workflow_agent_turns(
@@ -1350,30 +1288,11 @@ def _synthesize_workflow_agent_turns(
                     tool_summary = ts
 
         label = f"{phase_title}: {desc}" if phase_title and phase_title not in desc else desc
-
-        # Build a ToolUse with the real tool name so _classify_tool assigns
-        # the right category (Read → read, Write → write, Bash → by command).
-        effective_name = tool_name if tool_name else "Other"
-        synthetic_input: dict = {"description": label}
-        if tool_name:
-            if tool_name.lower() == "bash":
-                synthetic_input["command"] = tool_summary
-            elif tool_name.lower() in ("read", "write", "edit"):
-                synthetic_input["file_path"] = tool_summary
-            elif tool_name.lower() == "apply_patch":
-                synthetic_input["patchText"] = tool_summary
-            elif tool_name.lower() in ("glob", "grep"):
-                synthetic_input["pattern"] = tool_summary
-
-        tu = ToolUse(
-            id=f"workflow-step-{idx}",
-            name=effective_name,
-            input=synthetic_input,
-            size_override=token_delta,
-        )
-        turn = Turn(turn_index=len(turns) + 1)
-        turn.content_blocks.append(ContentBlock(type="tool_use", tool_use=tu))
-        turns.append(turn)
+        # The real tool name makes _classify_tool pick the right category.
+        turns.append(_synthetic_turn(
+            len(turns) + 1, f"workflow-step-{idx}", tool_name or "Other",
+            label, tool_summary, token_delta,
+        ))
     return turns, prev_tokens
 
 
@@ -1410,73 +1329,26 @@ class OpenCodeParser:
         current_turn: Optional[Turn] = None
         turn_index = 0
         step_cost = 0.0
-
         for lineno, obj in events:
             typ = obj.get("type", "")
             part = obj.get("part", {})
-
             if typ == "step_start":
                 turn_index += 1
                 current_turn = Turn(turn_index=turn_index)
+            elif current_turn is None:
                 continue
-
-            if typ == "reasoning" and current_turn is not None:
-                text = part.get("text", "")
-                if text:
-                    current_turn.content_blocks.append(
-                        ContentBlock(type="thinking", thinking=text)
-                    )
-                continue
-
-            if typ == "text" and current_turn is not None:
-                text = part.get("text", "")
-                if text:
-                    current_turn.content_blocks.append(
-                        ContentBlock(type="text", text=text)
-                    )
-                continue
-
-            if typ == "tool_use" and current_turn is not None:
-                tool_name = part.get("tool", "unknown")
-                state = part.get("state", {})
-                inp = _opencode_tool_input(state)
-                output = state.get("output")
-                status = state.get("status", "")
-                call_id = part.get("callID", f"oc-{lineno}")
-
-                result = None
-                if output is not None or status:
-                    result = ToolResult(
-                        tool_use_id=call_id,
-                        content=str(output) if output is not None else "",
-                        is_error=status in ("error", "failed"),
-                    )
-
-                tu = ToolUse(id=call_id, name=tool_name, input=inp, result=result)
-                current_turn.content_blocks.append(
-                    ContentBlock(type="tool_use", tool_use=tu)
-                )
-                continue
-
-            if typ == "step_finish" and current_turn is not None:
+            elif typ in ("reasoning", "text"):
+                _add_opencode_text(current_turn, typ, part, stream_time=False)
+            elif typ == "tool_use":
+                current_turn.content_blocks.append(ContentBlock(
+                    type="tool_use", tool_use=_opencode_tool_use(part, f"oc-{lineno}", False)))
+            elif typ == "step_finish":
                 current_turn.usage = _opencode_step_usage(part)
-                cost = part.get("cost")
-                if cost is not None:
-                    step_cost += float(cost)
+                if part.get("cost") is not None:
+                    step_cost += float(part["cost"])
                 session.conversation.append(current_turn)
                 current_turn = None
-                continue
-
-        session.result = ResultEvent(
-            is_error=False,
-            stop_reason="end",
-            num_turns=len(session.conversation),
-            duration_ms=session.wall_clock_ms,
-            duration_api_ms=0,
-            total_cost_usd=step_cost if step_cost > 0 else 0.0,
-            result_text="",
-            model_usage={},
-        )
+        session.result = _opencode_result(session, step_cost, {})
         return session
 
 
@@ -1507,6 +1379,61 @@ def _opencode_tool_input(state: dict) -> dict:
     if not isinstance(inp, dict):
         inp = {"input": inp}
     return inp
+
+
+def _add_opencode_text(turn: Turn, kind: str, part: dict, stream_time: bool) -> None:
+    """Add a `reasoning` or `text` part to `turn`."""
+    text = part.get("text", "")
+    if text:
+        turn.content_blocks.append(
+            ContentBlock(type="thinking", thinking=text) if kind == "reasoning"
+            else ContentBlock(type="text", text=text))
+    if stream_time:
+        _note_stream_time(turn, part)
+
+
+def _opencode_tool_use(part: dict, fallback_id: str, from_export: bool) -> ToolUse:
+    """A `tool` part as a ToolUse. Only an export holds a call's final state
+    and its execution window: a call still "running"/"pending" there never
+    completed (the agent process ended, usually killed by the harness
+    timeout, while it was in flight)."""
+    state = part.get("state", {})
+    output = state.get("output")
+    status = state.get("status", "")
+    call_id = part.get("callID", fallback_id)
+    frozen = from_export and status in ("running", "pending")
+    result = None
+    if frozen:
+        result = ToolResult(
+            tool_use_id=call_id,
+            content=f"[FROZEN: still '{status}' at export time — "
+                    "never completed before the process ended]",
+            is_error=True,
+        )
+    elif output is not None or status:
+        result = ToolResult(
+            tool_use_id=call_id,
+            content=str(output) if output is not None else "",
+            is_error=status in ("error", "failed"),
+        )
+    tu = ToolUse(id=call_id, name=part.get("tool", "unknown"),
+                 input=_opencode_tool_input(state), result=result, frozen=frozen)
+    if from_export:
+        tm = state.get("time") or {}
+        if isinstance(tm.get("start"), (int, float)) and isinstance(tm.get("end"), (int, float)):
+            tu.start_ms, tu.end_ms = int(tm["start"]), int(tm["end"])
+    return tu
+
+
+def _opencode_result(session: Session, cost: float,
+                     model_usage: dict[str, ModelUsage]) -> ResultEvent:
+    """The ResultEvent of an OpenCode session, which has no result record."""
+    return ResultEvent(
+        is_error=False, stop_reason="end", num_turns=len(session.conversation),
+        duration_ms=session.wall_clock_ms, duration_api_ms=0,
+        total_cost_usd=cost, result_text="",
+        model_usage=model_usage,
+    )
 
 
 def _note_stream_time(turn: Turn, part: dict) -> None:
@@ -1560,19 +1487,12 @@ class OpenCodeExportParser:
         if isinstance(created, (int, float)) and isinstance(updated, (int, float)):
             session.wall_clock_ms = max(int(updated - created), 0)
 
-        # Parse messages into turns
-        messages = export_json.get("messages", [])
         current_turn: Optional[Turn] = None
         turn_index = 0
         step_cost = 0.0
-
-        for msg in messages:
-            msg_info = msg.get("info", {})
-            parts = msg.get("parts", [])
-
-            for part in parts:
+        for msg in export_json.get("messages", []):
+            for part in msg.get("parts", []):
                 ptype = part.get("type", "")
-
                 if ptype == "step-start":
                     # A step with no step-finish was cut off (the agent process
                     # was killed, then the session was resumed). Keep it, as
@@ -1582,33 +1502,15 @@ class OpenCodeExportParser:
                         session.conversation.append(current_turn)
                     turn_index += 1
                     current_turn = Turn(turn_index=turn_index)
-                    msg_time = msg_info.get("time") or {}
+                    msg_time = (msg.get("info", {}).get("time")) or {}
                     created = msg_time.get("created")
                     completed = msg_time.get("completed")
                     if isinstance(created, (int, float)) and isinstance(completed, (int, float)):
                         current_turn.start_ms = int(created)
                         current_turn.end_ms = int(completed)
-                    continue
-
-                if ptype == "reasoning" and current_turn is not None:
-                    text = part.get("text", "")
-                    if text:
-                        current_turn.content_blocks.append(
-                            ContentBlock(type="thinking", thinking=text)
-                        )
-                    _note_stream_time(current_turn, part)
-                    continue
-
-                if ptype == "text" and current_turn is not None:
-                    text = part.get("text", "")
-                    if text:
-                        current_turn.content_blocks.append(
-                            ContentBlock(type="text", text=text)
-                        )
-                    _note_stream_time(current_turn, part)
-                    continue
-
-                if ptype == "compaction":
+                elif ptype in ("reasoning", "text") and current_turn is not None:
+                    _add_opencode_text(current_turn, ptype, part, stream_time=True)
+                elif ptype == "compaction":
                     trigger = "auto" if part.get("auto") else "manual"
                     if part.get("overflow"):
                         trigger = f"{trigger}/overflow"
@@ -1620,59 +1522,16 @@ class OpenCodeExportParser:
                         line_number=0,
                         after_turn_index=len(session.conversation),
                     ))
-                    continue
-
-                if ptype == "tool" and current_turn is not None:
-                    tool_name = part.get("tool", "unknown")
-                    state = part.get("state", {})
-                    inp = _opencode_tool_input(state)
-                    output = state.get("output")
-                    status = state.get("status", "")
-                    call_id = part.get("callID", f"export-{turn_index}")
-
-                    # A tool still "running"/"pending" in a post-mortem export
-                    # never completed: the agent process ended (usually killed
-                    # by the harness timeout) while this call was in flight.
-                    frozen = status in ("running", "pending")
-
-                    result = None
-                    if frozen:
-                        result = ToolResult(
-                            tool_use_id=call_id,
-                            content=f"[FROZEN: still '{status}' at export time — "
-                                    "never completed before the process ended]",
-                            is_error=True,
-                        )
-                    elif output is not None or status:
-                        result = ToolResult(
-                            tool_use_id=call_id,
-                            content=str(output) if output is not None else "",
-                            is_error=status in ("error", "failed"),
-                        )
-
-                    tu = ToolUse(
-                        id=call_id, name=tool_name, input=inp,
-                        result=result, frozen=frozen,
-                    )
-                    tool_time = state.get("time") or {}
-                    t_start = tool_time.get("start")
-                    t_end = tool_time.get("end")
-                    if isinstance(t_start, (int, float)) and isinstance(t_end, (int, float)):
-                        tu.start_ms = int(t_start)
-                        tu.end_ms = int(t_end)
-                    current_turn.content_blocks.append(
-                        ContentBlock(type="tool_use", tool_use=tu)
-                    )
-                    continue
-
-                if ptype == "step-finish" and current_turn is not None:
+                elif ptype == "tool" and current_turn is not None:
+                    current_turn.content_blocks.append(ContentBlock(
+                        type="tool_use",
+                        tool_use=_opencode_tool_use(part, f"export-{turn_index}", True)))
+                elif ptype == "step-finish" and current_turn is not None:
                     current_turn.usage = _opencode_step_usage(part)
-                    cost = part.get("cost")
-                    if cost is not None:
-                        step_cost += float(cost)
+                    if part.get("cost") is not None:
+                        step_cost += float(part["cost"])
                     session.conversation.append(current_turn)
                     current_turn = None
-                    continue
 
         # Flush a trailing unfinished turn. A session that ended mid-flight
         # (stall / timeout kill) has a final message with no step-finish;
@@ -1681,11 +1540,10 @@ class OpenCodeExportParser:
             session.conversation.append(current_turn)
             current_turn = None
 
-        # Build result from info-level aggregation
+        # Totals from the session info.
         info_tokens = info.get("tokens", {})
-        info_cost = info.get("cost", 0.0)
-        model_info = info.get("model", {})
-        model_id = model_info.get("id", "unknown")
+        info_cost = float(info.get("cost", 0.0) or 0.0)
+        model_id = info.get("model", {}).get("id", "unknown")
         model_usage = {}
         if info_tokens:
             # Fold reasoning into output: billed at the output rate
@@ -1697,19 +1555,10 @@ class OpenCodeExportParser:
                 output_tokens=int(info_tokens.get("output", 0)) + reason_tok,
                 cache_read_tokens=int(info_tokens.get("cache", {}).get("read", 0)),
                 cache_creation_tokens=int(info_tokens.get("cache", {}).get("write", 0)),
-                cost_usd=float(info_cost) if info_cost else 0.0,
+                cost_usd=info_cost,
                 reasoning_tokens=reason_tok,
             )
-        session.result = ResultEvent(
-            is_error=False,
-            stop_reason="end",
-            num_turns=len(session.conversation),
-            duration_ms=session.wall_clock_ms,
-            duration_api_ms=0,
-            total_cost_usd=float(info_cost) if info_cost else 0.0,
-            result_text="",
-            model_usage=model_usage,
-        )
+        session.result = _opencode_result(session, info_cost, model_usage)
         return session
 
 
@@ -1742,57 +1591,25 @@ def _read_mixed_trace(
         pos += len(line)
     decoder = json.JSONDecoder(strict=False)
 
+    # A JSONL event is one line; an export block is pretty-printed over many.
+    # Decode each object straight from the text at the line where it starts,
+    # in one pass (re-joining lines and retrying is quadratic on large
+    # traces), then resume after the line holding its last character. Other
+    # lines (runner logs, benchmark output) are skipped.
     i = 0
-    n = len(lines)
-    while i < n:
+    while i < len(lines):
         line = lines[i]
-        stripped = line.strip()
-
-        # Skip empty / non-JSON lines (ANSI logs, benchmark output, markers)
-        if not stripped:
+        if not line.lstrip().startswith("{"):
             i += 1
             continue
-
-        # Detect export block: a multi-line JSON object with "info" + "messages".
-        # Single-line JSONL events are parsed immediately; multi-line export
-        # blocks are accumulated until json.loads succeeds.
-        if stripped.startswith("{"):
-            # Try single-line parse first (covers all JSONL events).
-            try:
-                obj = json.loads(stripped, strict=False)
-            except json.JSONDecodeError:
-                obj = None
-
-            if obj is not None:
-                # Single-line JSON: classify immediately.
-                classify(obj, i + 1)
-                i += 1
-                continue
-
-            # Multi-line JSON (a pretty-printed export): decode one object
-            # straight from the text, in a single pass. Re-joining the lines
-            # and retrying json.loads at every line ending in '}' was
-            # quadratic — ~40 s on a 50 MB trace with 30 exports.
-            start = offsets[i] + (len(line) - len(line.lstrip()))
-            try:
-                parsed_obj, end = decoder.raw_decode(text, start)
-            except json.JSONDecodeError:
-                parsed_obj = None
-
-            if parsed_obj is not None:
-                if isinstance(parsed_obj, dict):
-                    classify(parsed_obj, i + 1)
-                # Resume after the line holding the object's last char.
-                i = bisect.bisect_right(offsets, end - 1)
-                continue
-
-            # Could not parse as JSON; skip this line.
+        try:
+            obj, end = decoder.raw_decode(text, offsets[i] + len(line) - len(line.lstrip()))
+        except json.JSONDecodeError:
             i += 1
             continue
-
-        # Non-JSON line; skip.
-        i += 1
-
+        if isinstance(obj, dict):
+            classify(obj, i + 1)
+        i = max(i + 1, bisect.bisect_right(offsets, end - 1))
     return exports, jsonl_events
 
 
@@ -1924,7 +1741,8 @@ def _attach_opencode_child_sessions(
             call_id = part.get("callID", "")
             if not call_id:
                 continue
-            task_tool = _find_tool_use_by_id(parent_session.conversation, call_id)
+            task_tool = next((tu for tu in _iter_tool_uses(parent_session.conversation)
+                              if tu.id == call_id), None)
             if task_tool is None:
                 continue
 
@@ -1940,7 +1758,7 @@ def _attach_opencode_child_sessions(
                 prompt=inp.get("prompt", ""),
                 status=state.get("status", "completed"),
                 conversation=child_session.conversation,
-                is_async=False,
+                progress_only=False,
                 compact_events=child_session.compact_events,
                 total_tokens=_opencode_info_token_total(child_info),
                 total_tool_uses=sum(len(t.tool_uses) for t in child_session.conversation),
@@ -2019,7 +1837,7 @@ def _extract_runner_phase_windows(path: str) -> list[tuple[str, int, Optional[in
     session's own data.
 
     These lines are also the trace's only authoritative record of *which*
-    stages ran: since the stages became independently runnable, a trace may
+    stages ran: the stages run independently, so a trace may
     hold a verify alone, a conform alone, or any combination, so position in
     the file says nothing about which stage a session is.
 
@@ -2034,13 +1852,7 @@ def _extract_runner_phase_windows(path: str) -> list[tuple[str, int, Optional[in
 
     def _iso_ms(line: str) -> Optional[int]:
         m = _ISO_TS_RE.search(line)
-        if not m:
-            return None
-        try:
-            dt = datetime.fromisoformat(m.group(1).replace("Z", "+00:00"))
-        except ValueError:
-            return None
-        return int(dt.timestamp() * 1000)
+        return (_claude_ts_ms(m.group(1)) or None) if m else None
 
     try:
         with open(path, "r", errors="replace") as f:
@@ -2217,29 +2029,16 @@ def _iter_agent_calls(
             yield from _iter_agent_calls(tu.subagent.conversation, tu.subagent)
 
 
-def _find_tool_use_by_id(turns: list[Turn], tool_use_id: str) -> Optional[ToolUse]:
-    """Find a tool call by ID, descending into already-linked subagents."""
-    return next((tu for tu in _iter_tool_uses(turns) if tu.id == tool_use_id), None)
-
-
 def count_tools_in_conversation(turns: list[Turn]) -> dict[str, int]:
-    counts: dict[str, int] = defaultdict(int)
-    for turn in turns:
-        for tu in turn.tool_uses:
-            counts[tu.name] += 1
-    return dict(counts)
+    return dict(Counter(tu.name for turn in turns for tu in turn.tool_uses))
 
 
 def _count_subagents(turns: list[Turn]) -> tuple[int, int]:
-    """Count (sync, async) sub-agents recursively across the turn tree."""
-    async_ = sum(1 for sa in _iter_subagents(turns) if sa.is_async)
+    """Count (recorded, progress-only) sub-agents recursively across the turn
+    tree."""
+    approx = sum(1 for sa in _iter_subagents(turns) if sa.progress_only)
     total = sum(1 for _ in _iter_subagents(turns))
-    return total - async_, async_
-
-
-def _count_frozen_tools(turns: list[Turn]) -> int:
-    """Recursively count tool calls frozen mid-flight (never completed)."""
-    return sum(1 for tu in _iter_tool_uses(turns) if tu.frozen)
+    return total - approx, approx
 
 
 def _session_ended(s: Session) -> bool:
@@ -2309,6 +2108,19 @@ def _stall_gap_ms(s: Session) -> int:
     return 0
 
 
+def _zero_tokens() -> dict[str, int]:
+    return {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "unclassified": 0,
+            "output_partial": 0}
+
+
+def _add_usage(tok: dict[str, int], usage) -> None:
+    """Add a TokenUsage or ModelUsage to a token-total dict."""
+    tok["input"] += usage.input_tokens
+    tok["output"] += usage.output_tokens
+    tok["cache_read"] += usage.cache_read_tokens
+    tok["cache_write"] += usage.cache_creation_tokens
+
+
 def _sum_subagent_tokens(turns: list[Turn]) -> dict[str, int]:
     """Recursively sum token usage from all sub-agents in a turn tree.
 
@@ -2318,24 +2130,14 @@ def _sum_subagent_tokens(turns: list[Turn]) -> dict[str, int]:
       breakdown (OpenCode exports).
     - unclassified: flat total_tokens from sub-agents without breakdown (Claude).
     """
-    agg = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "unclassified": 0,
-           "output_partial": 0}
-
+    agg = _zero_tokens()
     for sa in _iter_subagents(turns):
-        # Prefer per-turn breakdown from the sub-agent's conversation.
-        has_breakdown = False
-        for t in sa.conversation:
-            if t.usage:
-                agg["input"] += t.usage.input_tokens
-                agg["output"] += t.usage.output_tokens
-                agg["cache_read"] += t.usage.cache_read_tokens
-                agg["cache_write"] += t.usage.cache_creation_tokens
-                has_breakdown = True
-
-        # If no per-turn breakdown, count as unclassified.
-        if not has_breakdown and sa.total_tokens:
+        # Prefer the per-turn breakdown; without one, count as unclassified.
+        usages = [t.usage for t in sa.conversation if t.usage]
+        for u in usages:
+            _add_usage(agg, u)
+        if not usages and sa.total_tokens:
             agg["unclassified"] += sa.total_tokens
-
     return agg
 
 
@@ -2356,24 +2158,17 @@ def _session_token_totals(s: Session) -> dict[str, int]:
     real, but the output is only the streamed snapshots (~1% of the truth),
     so `output_partial` is set and the output must not be shown as a number."""
     if s.agent_type == "claude" and s.result is not None:
-        tok = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "unclassified": 0,
-               "output_partial": 0}
+        tok = _zero_tokens()
     else:
         tok = _sum_subagent_tokens(s.conversation)
     if s.agent_type == "claude" and s.result is None:
         for t in s.conversation:
             if t.usage:
-                tok["input"] += t.usage.input_tokens
-                tok["output"] += t.usage.output_tokens
-                tok["cache_read"] += t.usage.cache_read_tokens
-                tok["cache_write"] += t.usage.cache_creation_tokens
+                _add_usage(tok, t.usage)
         tok["output_partial"] = 1
     if s.result is not None:
         for mu in s.result.model_usage.values():
-            tok["input"] += mu.input_tokens
-            tok["output"] += mu.output_tokens
-            tok["cache_read"] += mu.cache_read_tokens
-            tok["cache_write"] += mu.cache_creation_tokens
+            _add_usage(tok, mu)
     return tok
 
 
@@ -2414,6 +2209,14 @@ def _format_duration(ms: int) -> str:
     if m < 60: return f"{m}m{s:02d}s"
     h, m = divmod(m, 60)
     return f"{h}h{m:02d}m"
+
+
+def _format_step_time(ms: int) -> str:
+    """Duration of one step for tooltips: tenths of a second below 10 s,
+    where most steps fall, else as _format_duration."""
+    if ms < 0:
+        return "?"
+    return f"{ms / 1000:.1f}s" if ms < 10_000 else _format_duration(ms)
 
 
 def _format_compact_int(n: int) -> str:
@@ -2473,7 +2276,7 @@ def _apply_patch_files(patch_text: str) -> list[str]:
 #     timestamp only user records, so they get no report. Claude does not
 #     stream per-turn output tokens or first-token times, so `decode` is
 #     never shown for it and `overall` uses the session's result totals.
-#     Workflow agents, async sub-agents and nested synchronous sub-agents
+#     Workflow agents and nested synchronous sub-agents
 #     (a synchronous sub-agent's own sub-agents) leave no per-step records in
 #     the Claude stream, only progress snapshots: they are left out of every
 #     time cell, `overall` is dropped (its token total would include them),
@@ -2499,7 +2302,7 @@ def _apply_patch_files(patch_text: str) -> list[str]:
 #              (last part end, or first tool start when the step called tools);
 #              token-weighted, so long steps dominate
 #   ⚠ untimed  number of sub-agents without step timing (Claude workflow
-#              phases / async sub-agents / nested synchronous sub-agents),
+#              phases / nested synchronous sub-agents),
 #              excluded from all cells above
 #   main-idle  Claude only, shown when nonzero: time the main agent sat idle
 #              waiting for background tasks or a scheduled wakeup (between
@@ -2525,9 +2328,6 @@ class TimeAttribution:
     gen_tokens: int        # Σ output(+reasoning) tokens over steps with timing
     decode_ms: int         # Σ decode time (steps with a streaming window)
     decode_tokens: int     # Σ generated tokens of those same steps
-    # Wall partition by what is active: "L" only LLM, "T" only tool,
-    # "LT" both, "idle" neither. Computed for downstream use, not printed.
-    coverage: dict[str, int]
     # (label, duration_ms, steps, llm_ms, tool_ms) for the longest sub-agents.
     top_subagents: list[tuple[str, int, int, int, int]]
     # Sub-agents left out because they have no per-step timing.
@@ -2615,28 +2415,12 @@ def _time_attribution(s: Session) -> Optional[TimeAttribution]:
     tool_ms = sum(b - a for a, b in tool_iv)
     llm_cov = _union_ms(llm_iv)
 
-    # Coverage sweep over the wall clock, anchored at the first LLM start.
-    w0 = min(a for a, _ in llm_iv)
-    w1 = w0 + wall
-    events: list[tuple[int, int, int]] = []
-    for a, b in llm_iv:
-        events.append((a, 1, 0)); events.append((b, -1, 0))
-    for a, b in tool_iv:
-        events.append((a, 0, 1)); events.append((b, 0, -1))
-    coverage: dict[str, int] = {"L": 0, "T": 0, "LT": 0, "idle": 0}
-    n_l = n_t = 0
-    llm_peak = 0
-    prev = w0
-    for t, dl, dt in sorted(events):
-        t = min(max(t, w0), w1)
-        if t > prev:
-            key = ("L" if n_l else "") + ("T" if n_t else "")
-            coverage[key or "idle"] += t - prev
-        prev = t
-        n_l += dl
-        n_t += dt
-        llm_peak = max(llm_peak, n_l)
-    coverage["idle"] += max(0, w1 - prev)
+    # Peak number of concurrent LLM calls (an end sorts before a start at
+    # the same instant).
+    llm_peak = active = 0
+    for _, step in sorted([(a, 1) for a, _ in llm_iv] + [(b, -1) for _, b in llm_iv]):
+        active += step
+        llm_peak = max(llm_peak, active)
 
     # Longest sub-agents spawned by the main agent (direct children only).
     subs: list[tuple[str, int, int, int, int]] = []
@@ -2660,9 +2444,9 @@ def _time_attribution(s: Session) -> Optional[TimeAttribution]:
             ))
     subs.sort(key=lambda x: -x[1])
 
-    # Synthesized conversations (Claude workflow phases, async sub-agents,
-    # nested synchronous sub-agents) carry no timing.
-    untimed = sum(1 for sa in _iter_subagents(s.conversation) if sa.is_async)
+    # Synthesized conversations (Claude workflow phases, nested synchronous
+    # sub-agents) carry no timing.
+    untimed = sum(1 for sa in _iter_subagents(s.conversation) if sa.progress_only)
     gen_tokens = acc.get("gen_tokens", 0)
     if s.agent_type == "claude":
         # The streamed per-turn output_tokens are partial snapshots (≈1% of
@@ -2675,7 +2459,7 @@ def _time_attribution(s: Session) -> Optional[TimeAttribution]:
 
     return TimeAttribution(
         wall_ms=wall, llm_ms=llm_ms, tool_ms=tool_ms, llm_cov_ms=llm_cov,
-        llm_peak=llm_peak, coverage=coverage, top_subagents=subs[:3],
+        llm_peak=llm_peak, top_subagents=subs[:3],
         gen_tokens=gen_tokens, decode_ms=acc.get("decode_ms", 0),
         decode_tokens=acc.get("decode_tokens", 0),
         untimed_subagents=untimed,
@@ -2775,7 +2559,7 @@ def print_session_stats(sessions: list[Session]) -> None:
                 sub_turns = len(st.conversation)
                 sub_tools = count_tools_in_conversation(st.conversation)
                 prog_steps = len(st.progress_snapshots)
-                unfinished = ag.frozen or st.status in ("running", "pending")
+                unfinished = _subagent_unfinished(ag)
                 if unfinished and _session_ended(s):
                     frozen_note = "  ⚠ FROZEN (never completed; process ended mid-task)"
                 elif unfinished:
@@ -3059,8 +2843,15 @@ def _extract_bash_files(cmd: str) -> list[str]:
     return list(files)
 
 
-def _estimate_read_bytes(offset: int, limit: int) -> int:
-    return max(0, (limit - offset + 1)) * 80
+def _int_arg(value, default: int) -> int:
+    """An integer tool argument (a list holds it as its first item)."""
+    if isinstance(value, list):
+        value = value[0] if value else default
+    return value if isinstance(value, int) else default
+
+
+def _str_len(value) -> int:
+    return len(value) if isinstance(value, str) else 0
 
 
 def _flatten_tool_uses(sessions: list[Session]) -> Iterator[tuple[str, ToolUse]]:
@@ -3083,71 +2874,40 @@ def generate_file_io_report(sessions: list[Session]) -> dict:
 
     for sid, tu in _flatten_tool_uses(sessions):
         inp = tu.input if isinstance(tu.input, dict) else {}
-        ts = ''  # the IR carries no per-call timestamp; kept for the report schema
-
-        name_lower = tu.name.lower()
-        if name_lower == 'read':
-            fp = inp.get('file_path', inp.get('filePath', ''))
-            if not fp:
-                continue
-            np = _normalize_io_path(fp)
-            offset = inp.get('offset', 1)
-            limit = inp.get('limit', 500)
-            if isinstance(offset, list): offset = offset[0] if offset else 1
-            if isinstance(limit, list): limit = limit[0] if limit else 500
-            if not isinstance(offset, int): offset = 1
-            if not isinstance(limit, int): limit = 500
-            file_ops[np].append({
-                'op': 'read', 'session': sid, 'ts': ts,
-                'bytes': _estimate_read_bytes(offset, limit),
-                'offset': offset, 'limit': limit,
-            })
-
-        elif name_lower == 'write':
-            fp = inp.get('file_path', inp.get('filePath', ''))
-            if not fp:
-                continue
-            np = _normalize_io_path(fp)
-            clen = len(inp.get('content', '')) if isinstance(inp.get('content', ''), str) else 0
-            file_ops[np].append({
-                'op': 'write', 'session': sid, 'ts': ts, 'bytes': clen,
-            })
-
-        elif name_lower == 'edit':
-            fp = inp.get('file_path', inp.get('filePath', ''))
-            if not fp:
-                continue
-            np = _normalize_io_path(fp)
-            old_l = len(inp.get('old_string', inp.get('oldString', ''))) if isinstance(inp.get('old_string', inp.get('oldString', '')), str) else 0
-            new_l = len(inp.get('new_string', inp.get('newString', ''))) if isinstance(inp.get('new_string', inp.get('newString', '')), str) else 0
-            file_ops[np].append({
-                'op': 'edit', 'session': sid, 'ts': ts,
-                'old_len': old_l, 'new_len': new_l,
-            })
-
-        elif name_lower == 'bash':
+        name = tu.name.lower()
+        # The IR carries no per-call timestamp; `ts` stays for the schema.
+        if name == 'bash':
             cmd = inp.get('command', '')
             for fp in _extract_bash_files(cmd):
-                np = _normalize_io_path(fp)
-                file_ops[np].append({
-                    'op': 'bash_ref', 'session': sid, 'ts': ts,
-                    'cmd': cmd[:200],
-                })
+                file_ops[_normalize_io_path(fp)].append(
+                    {'op': 'bash_ref', 'session': sid, 'ts': '', 'cmd': cmd[:200]})
+            continue
+        fp = inp.get('file_path', inp.get('filePath', ''))
+        if name not in ('read', 'write', 'edit') or not fp:
+            continue
+        op = {'op': name, 'session': sid, 'ts': ''}
+        if name == 'read':
+            offset, limit = _int_arg(inp.get('offset', 1), 1), _int_arg(inp.get('limit', 500), 500)
+            # About 80 bytes per line.
+            op.update(bytes=max(0, limit - offset + 1) * 80, offset=offset, limit=limit)
+        elif name == 'write':
+            op['bytes'] = _str_len(inp.get('content', ''))
+        else:
+            op['old_len'] = _str_len(inp.get('old_string', inp.get('oldString', '')))
+            op['new_len'] = _str_len(inp.get('new_string', inp.get('newString', '')))
+        file_ops[_normalize_io_path(fp)].append(op)
 
     files = {}
     for fp in sorted(file_ops.keys()):
         ops = file_ops[fp]
-        reads = [o for o in ops if o['op'] == 'read']
-        writes = [o for o in ops if o['op'] == 'write']
-        edits = [o for o in ops if o['op'] == 'edit']
-        bash_refs = [o for o in ops if o['op'] == 'bash_ref']
+        by_op = {k: [o for o in ops if o['op'] == k] for k in ('read', 'write', 'edit', 'bash_ref')}
         files[fp] = {
-            'read_count': len(reads),
-            'write_count': len(writes),
-            'edit_count': len(edits),
-            'bash_ref_count': len(bash_refs),
-            'total_read_bytes': sum(o.get('bytes', 0) for o in reads),
-            'total_write_bytes': sum(o.get('bytes', 0) for o in writes),
+            'read_count': len(by_op['read']),
+            'write_count': len(by_op['write']),
+            'edit_count': len(by_op['edit']),
+            'bash_ref_count': len(by_op['bash_ref']),
+            'total_read_bytes': sum(o.get('bytes', 0) for o in by_op['read']),
+            'total_write_bytes': sum(o.get('bytes', 0) for o in by_op['write']),
             'sessions': sorted(set(o['session'][:8] for o in ops)),
             'ops': ops,
         }
@@ -3180,11 +2940,12 @@ def generate_file_io_report(sessions: list[Session]) -> dict:
 #           Bash redirects/sed -i)
 #   exec  — execution of a program (cargo/cmake/make/gcc/python/./bin/...)
 #           sized by tool_result length (the output that re-entered context)
+#   wait  — a Bash call that only waits (sleep, a polling loop)
 #   sub-agent — a sub-agent dispatch, sized by its returned result; the
 #           sub-agent's own turns follow as indented rows with a guide line
 #   other — anything we couldn't classify
 #
-# Synthesized turns (async sub-agents, workflow phases) have no content, so
+# Synthesized turns (progress-only sub-agents, workflow phases) have no content, so
 # their segments are sized by `size_override` (a token delta) instead.
 #
 # Bar TOTAL width is normalized to the longest turn in the trace, so a
@@ -3192,8 +2953,8 @@ def generate_file_io_report(sessions: list[Session]) -> dict:
 # turns. Hover any segment to see the full command/preview as a tooltip.
 # ---------------------------------------------------------------------------
 
-CAT_READ, CAT_OUTPUT, CAT_WRITE, CAT_EXEC, CAT_SUBAGENT, CAT_OTHER = (
-    "read", "output", "write", "exec", "sub-agent", "other",
+CAT_READ, CAT_OUTPUT, CAT_WRITE, CAT_EXEC, CAT_WAIT, CAT_SUBAGENT, CAT_OTHER = (
+    "read", "output", "write", "exec", "wait", "sub-agent", "other",
 )
 
 CAT_COLORS = {
@@ -3201,8 +2962,9 @@ CAT_COLORS = {
     CAT_OUTPUT:   "#5b9bd5",   # blue
     CAT_WRITE:    "#e8a020",   # amber
     CAT_EXEC:     "#e05050",   # red
+    CAT_WAIT:     "#555555",   # dark grey: little happens
     CAT_SUBAGENT: "#9b80c8",   # purple-grey
-    CAT_OTHER:    "#555555",   # dark grey
+    CAT_OTHER:    "#a0a0a0",   # light grey
 }
 
 # Dark theme palette
@@ -3212,132 +2974,291 @@ _TEXT        = "#cccccc"
 _TEXT_DIM    = "#888888"
 _GRID        = "#333333"
 _TITLE       = "#e0e0e0"
+_TEXT_DIMMER = "#6a6a6a"
 
-# Bash command classification by leading word.
+# Bash command classification. Agents write compound commands (`cd X &&`,
+# pipelines, heredocs, loops, `sh -c '…'`), so every simple command in the
+# call is classified and the strongest category wins: exec > write > wait >
+# read. A command that only waits (sleep, a polling loop) is `wait`. Unknown
+# programs have no say. Inline interpreter code (`python3 - <<EOF`, `-c`)
+# can do anything and cannot be judged simply: it outranks wait and read,
+# whose commands around it are usually only checks, and makes the call
+# `other`; so does a call where nothing has a say.
 _READ_CMDS = {
     # Real shell commands
-    "ls", "cat", "head", "tail", "find", "grep", "rg", "wc", "file",
-    "stat", "du", "pwd", "which", "tree", "diff", "less", "more",
-    "nm", "objdump", "readelf", "strings", "od", "xxd", "awk", "sed",
-    "jq", "column", "sort", "uniq", "cut", "tr",
-    "ps", "pgrep", "pidof", "ldd", "ldconfig",
-    "echo", "printf",
-    # English-verb intent (used by async sub-agent progress descriptions
+    "ls", "cat", "head", "tail", "find", "grep", "egrep", "rg", "wc", "file",
+    "stat", "du", "df", "pwd", "which", "tree", "diff", "cmp", "comm", "less",
+    "more", "nm", "objdump", "readelf", "strings", "od", "xxd", "hexdump",
+    "awk", "sed", "jq", "column", "sort", "uniq", "cut", "tr", "nl", "tac",
+    "paste", "join", "fold", "basename", "dirname", "realpath", "readlink",
+    "md5sum", "sha1sum", "sha256sum", "cksum", "ps", "pgrep", "pidof", "ldd",
+    "ldconfig", "date", "nproc", "free", "uname", "lscpu", "type", "lsof",
+    # English-verb intent (used by progress-only sub-agent descriptions
     # that carry a prose summary instead of an actual shell command).
     "list", "show", "view", "check", "verify", "search", "count",
     "look", "examine", "read", "inspect", "scan", "lookup",
 }
 _WRITE_CMDS = {
     "cp", "mv", "mkdir", "touch", "rm", "rmdir", "ln", "chmod", "chown",
-    "patch", "tar", "unzip", "zip",
+    "patch", "tar", "unzip", "zip", "tee", "truncate", "install",
     # English-verb intent
     "create", "delete", "remove", "write", "save", "make_dir", "rename",
 }
 _EXEC_CMDS = {
-    "cargo", "cmake", "make", "ninja", "gcc", "clang", "g++", "clang++",
-    "rustc", "rustfmt", "clippy", "go", "python", "python3", "node",
-    "npm", "yarn", "pnpm",
-    "ctest", "bear", "opt", "llvm-link", "llc", "ld", "ar",
-    "bash", "sh", "zsh", "fish",
+    "cargo", "cmake", "make", "ninja", "gcc", "clang", "g++", "clang++", "cc",
+    "c++", "rustc", "rustfmt", "rustup", "clippy", "go", "npm", "yarn",
+    "pnpm", "ctest", "bear", "opt", "llvm-link", "llc", "ld", "ar", "ranlib",
+    "objcopy", "strip", "gdb", "valgrind", "strace", "ltrace", "perf",
+    "gcov", "llvm-cov", "lcov", "sqlite3", "tclsh", "php",
     # English-verb intent
-    "compile", "build", "test", "run",
+    "compile", "build", "run",
 }
+_WAIT_CMDS = {"sleep", "wait"}
+_OPAQUE = "?"  # category of inline interpreter code
+# Commands that set up the shell or print a header line; they never decide.
+_NEUTRAL_CMDS = {
+    "cd", "pushd", "popd", "set", "unset", "export", "local", "declare",
+    "readonly", "source", ".", "true", "false", ":", "test", "[", "[[",
+    "echo", "printf", "ulimit", "umask", "trap", "shift", "break", "continue",
+    "exit", "return", "for", "case", "esac", "done", "fi",
+}
+# Words that start a compound command; the command follows them.
+_KEYWORDS = {"if", "then", "else", "elif", "while", "until", "do", "!", "{", "}"}
+# Wrappers that run the command after their own options; values are the
+# options that take an argument, and how many positional arguments the
+# wrapper itself takes (timeout's duration, taskset's mask).
+_WRAPPERS = {
+    "timeout": ({"-s", "--signal", "-k", "--kill-after"}, 1),
+    "env": ({"-u", "--unset", "-C", "--chdir"}, 0),
+    "nice": ({"-n", "--adjustment"}, 0),
+    "nohup": (set(), 0), "setsid": (set(), 0), "time": ({"-o", "-f"}, 0),
+    "stdbuf": (set(), 0), "exec": (set(), 0),
+    "taskset": (set(), 1),
+    "xargs": ({"-n", "-I", "-P", "-L", "-d", "-s", "-E", "-a"}, 0),
+}
+_INTERPRETERS = re.compile(r"^(python[\d.]*|perl|node|ruby)$")
+_SHELLS = {"sh", "bash", "zsh", "dash"}
+_GIT_WRITE = {
+    "add", "commit", "apply", "checkout", "restore", "stash", "worktree",
+    "merge", "mv", "rm", "reset", "cherry-pick", "rebase", "pull", "fetch",
+    "init", "clone", "tag", "revert", "am", "switch", "clean", "submodule",
+    "update-ref", "gc", "prune", "push", "commit-tree", "read-tree",
+}
+_ASSIGN_RE = re.compile(r"^[A-Za-z_]\w*(\[[^\]]*\])?\+?=")
+_HEREDOC_RE = re.compile(r"(?<!<)<<(?!<)-?\s*(['\"]?)([A-Za-z_][\w.-]*)\1")
+# A redirect of standard output (`>`, `>>`, `1>`, `&>`, `>|`) and its target,
+# found on the command with quoted text masked.
+_STDOUT_REDIRECT_RE = re.compile(r"(?:^|[^\w<>&-])(?:1|&)?>>?\|?\s*([^\s;&|<>()]+)")
 
 
-def _peel_bash(cmd: str) -> str:
-    """Strip wrapper prefixes / loop scaffolding and return a simple head command.
+def _strip_heredoc_bodies(cmd: str) -> str:
+    """Drop heredoc bodies: their text is data, not commands."""
+    lines = cmd.split("\n")
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        i += 1
+        for m in _HEREDOC_RE.finditer(line):
+            while i < len(lines) and lines[i].strip() != m.group(2):
+                i += 1
+            i += 1  # the terminator
+    return "\n".join(out)
 
-    Handles: set -..., timeout, cd X (&&|newline), env, leading comments,
-    backslash line-continuation, bare VAR=value assignments, echo "..." &&,
-    and for/while/until ...; do BODY; done (returns BODY's head)."""
-    cmd = cmd.strip()
-    while True:
-        new_cmd = cmd
-        # Leading comment lines: "# foo\n..."
-        new_cmd = re.sub(r"^#[^\n]*\n+", "", new_cmd)
-        # Backslash line-continuation at start: "\\\n cmd"
-        new_cmd = re.sub(r"^\\\s*\n+", "", new_cmd)
-        # set -e; / set -o pipefail; / etc
-        new_cmd = re.sub(r"^set\s+-\S+(\s+\S+)*\s*;\s*", "", new_cmd)
-        # timeout NN
-        new_cmd = re.sub(r"^timeout\s+\S+\s+", "", new_cmd)
-        # cd X (followed by &&, ;, or newline)
-        new_cmd = re.sub(r"^cd\s+\S+\s*(?:&&|;|\n)\s*", "", new_cmd)
-        # env VAR=val ...
-        new_cmd = re.sub(r"^env\s+(?:\w+=\S+\s+)+", "", new_cmd)
-        # Bare VAR=val assignments (one or more), incl. VAR=$(...) and VAR="..."
-        # Stops at the first token that isn't an assignment. Uses [\s\S] inside
-        # $(...) and quoted strings so multiline values are handled. Trailing
-        # separator can be whitespace or `;`.
-        new_cmd = re.sub(
-            r"""^(?:\w+=(?:"[^"]*"|'[^']*'|\$\([\s\S]*?\)|[^\s$"'(]\S*)[;\s]+)+""",
-            "", new_cmd,
-        )
-        # echo "..." &&  (a "report header" before the real cmd)
-        new_cmd = re.sub(
-            r"""^echo\s+(?:"[^"]*"|'[^']*'|\S+)\s*&&\s*""",
-            "", new_cmd,
-        )
-        new_cmd = new_cmd.lstrip()
-        if new_cmd == cmd:
+
+def _skip_group(cmd: str, i: int) -> int:
+    """Index after the `)` closing the `$(` at `i` (quotes inside honored)."""
+    depth, quote, j = 0, "", i + 1
+    while j < len(cmd):
+        c = cmd[j]
+        if quote:
+            if c == quote:
+                quote = ""
+        elif c in "'\"":
+            quote = c
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth -= 1
+            if depth == 0:
+                return j + 1
+        j += 1
+    return j
+
+
+def _split_commands(cmd: str) -> list[str]:
+    """Split a shell command into simple commands at `; & | && || newline`
+    and parentheses, outside quotes, `$(…)` and comments. Redirections like
+    `2>&1` and `&>` stay in their command."""
+    parts: list[str] = []
+    cur: list[str] = []
+    quote = ""
+    i, n = 0, len(cmd)
+    while i < n:
+        c = cmd[i]
+        if quote:
+            cur.append(c)
+            if c == "\\" and quote == '"' and i + 1 < n:
+                cur.append(cmd[i + 1])
+                i += 1
+            elif c == quote:
+                quote = ""
+            i += 1
+            continue
+        if c in "'\"`":
+            quote = c
+        elif c == "\\" and i + 1 < n:
+            # A line continuation is only whitespace.
+            cur.append(" " if cmd[i + 1] == "\n" else cmd[i:i + 2])
+            i += 2
+            continue
+        elif c == "$" and cmd.startswith("$(", i):
+            j = _skip_group(cmd, i)
+            cur.append(cmd[i:j])
+            i = j
+            continue
+        elif c == "#" and (not cur or cur[-1].isspace()):
+            while i < n and cmd[i] != "\n":
+                i += 1
+            continue
+        elif c in ";|&\n()":
+            prev = cmd[i - 1] if i else ""
+            nxt = cmd[i + 1] if i + 1 < n else ""
+            # `2>&1`, `>&2`, `&>f`, `>|f` are redirections, not separators.
+            if not ((c == "&" and (prev in "<>" or nxt == ">")) or (c == "|" and prev == ">")):
+                parts.append("".join(cur))
+                cur = []
+                i += 1
+                continue
+        cur.append(c)
+        i += 1
+    parts.append("".join(cur))
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _mask_quotes(text: str) -> str:
+    """`text` with the contents of quotes replaced by `_` (same length)."""
+    out, quote = [], ""
+    for c in text:
+        if quote:
+            out.append(c if c == quote else "_")
+            if c == quote:
+                quote = ""
+        else:
+            if c in "'\"":
+                quote = c
+            out.append(c)
+    return "".join(out)
+
+
+def _writes_file(segment: str) -> bool:
+    """True when the command sends its standard output into a real file."""
+    for m in _STDOUT_REDIRECT_RE.finditer(_mask_quotes(segment)):
+        target = segment[m.start(1):m.end(1)].strip("'\"")
+        if target and not target.startswith(("&", "/dev/")):
+            return True
+    return False
+
+
+def _command_words(segment: str) -> list[str]:
+    """Words of a simple command after the keywords, assignments and
+    wrappers that only lead up to the command that runs."""
+    try:
+        words = shlex.split(segment)
+    except ValueError:
+        words = segment.split()
+    i = 0
+    while i < len(words):
+        w = words[i]
+        if w in _KEYWORDS or _ASSIGN_RE.match(w):
+            i += 1
+        elif w in _WRAPPERS:
+            with_arg, positional = _WRAPPERS[w]
+            i += 1
+            while i < len(words) and (words[i].startswith("-") or _ASSIGN_RE.match(words[i])):
+                i += 2 if words[i] in with_arg else 1
+            i += positional
+        else:
             break
-        cmd = new_cmd
+    return words[i:]
 
-    # for/while/until ... do BODY; done — recurse into BODY
-    m = re.match(
-        r"^(?:for|while|until)\b.*?\bdo\s+(.+?)(?:;\s*done\b.*)?$",
-        cmd, re.DOTALL,
-    )
-    if m:
-        body = m.group(1).strip()
-        if body and body != cmd:
-            return _peel_bash(body)
 
-    # if COND; then BODY; (else ...;)? fi — recurse into BODY
-    m = re.match(
-        r"^if\b.*?;\s*then\s+(.+?)(?:;\s*(?:elif|else|fi)\b.*)?$",
-        cmd, re.DOTALL,
-    )
-    if m:
-        body = m.group(1).strip()
-        if body and body != cmd:
-            return _peel_bash(body)
+def _command_categories(segment: str) -> set[str]:
+    """Categories a simple command has a say in (empty: no say)."""
+    words = _command_words(segment)
+    cats: set[str] = set()
+    if words:
+        head = words[0]
+        args = words[1:]
+        base = head.rsplit("/", 1)[-1].lower()
+        if head.startswith(("./", "../")):
+            cats.add(CAT_EXEC)  # a local program, even one named `test`
+        elif base in _WAIT_CMDS:
+            cats.add(CAT_WAIT)
+        elif base == "git":
+            sub = [a for a in args if not a.startswith("-")]
+            # `git -C dir …` / `git -c k=v …`: the option's argument is not
+            # the subcommand.
+            if args[:1] in (["-C"], ["-c"]):
+                sub = [a for a in args[2:] if not a.startswith("-")]
+            write = sub[:1] and sub[0] in _GIT_WRITE and sub[1:2] not in (["list"], ["show"])
+            cats.add(CAT_WRITE if write else CAT_READ)
+        elif base in ("sed", "perl") and any(
+                re.match(r"^-[a-zA-Z]*i", a) or a.startswith("--in-place") for a in args):
+            cats.add(CAT_WRITE)
+        elif _INTERPRETERS.match(base):
+            # A script or module runs a program; inline code (`-c`, `-e`,
+            # `-` or nothing, with a heredoc) is opaque.
+            if not any(a in ("-c", "-e", "-") for a in args) and any(
+                    not a.startswith("-") or a == "-m" for a in args):
+                cats.add(CAT_EXEC)
+            else:
+                cats.add(_OPAQUE)
+        elif base in _SHELLS:
+            if "-c" in args and args.index("-c") + 1 < len(args):
+                cats |= _bash_categories(args[args.index("-c") + 1])
+            else:
+                cats.add(CAT_EXEC)
+        elif base in _NEUTRAL_CMDS:
+            pass
+        elif base in _READ_CMDS:
+            cats.add(CAT_READ)
+        elif base in _WRITE_CMDS:
+            cats.add(CAT_WRITE)
+        elif base in _EXEC_CMDS or "/" in head or head.startswith("$"):
+            # A program or script given by path or variable runs it.
+            cats.add(CAT_EXEC)
+    # Command substitutions run too (`c=$(grep …)` in a loop body).
+    i = segment.find("$(")
+    while i >= 0:
+        end = _skip_group(segment, i)
+        if not segment.startswith("$((", i):
+            cats |= _bash_categories(segment[i + 2:end - 1])
+        i = segment.find("$(", end)
+    if _writes_file(segment) and CAT_EXEC not in cats:
+        # Output into a file creates it; the log of a build stays exec.
+        cats.add(CAT_WRITE)
+    return cats
 
-    # Split on first command separator (newline, |, ;, &&, ||).
-    parts = re.split(r"[\|;\n]|&&|\|\|", cmd, maxsplit=1)
-    return parts[0].strip()
+
+def _bash_categories(cmd: str) -> set[str]:
+    cats: set[str] = set()
+    for segment in _split_commands(_strip_heredoc_bodies(cmd)):
+        cats |= _command_categories(segment)
+    return cats
 
 
 def _classify_bash(cmd: str) -> str:
-    """Classify a bash command by its primary purpose.
+    """Classify a bash command by its strongest simple command.
 
-    Also handles English-prose descriptions emitted by async sub-agent
-    progress events (e.g. "Check compilation", "List source files") by
-    matching a lowercased leading verb against the same category sets."""
-    # Write detection: redirect, tee, sed -i anywhere in the line.
-    if (re.search(r"(^|\s)>>?\s", cmd)
-            or re.search(r"\btee\s", cmd)
-            or re.search(r"\bsed\s+-i\b", cmd)):
-        return CAT_WRITE
-
-    head = _peel_bash(cmd)
-    if not head:
-        return CAT_OTHER
-    tokens = head.split()
-    first = tokens[0] if tokens else ""
-    first_lc = first.lower()
-
-    if first.startswith(("./", "/", "../")):
-        return CAT_EXEC
-    # Lowercase comparison so English-verb prose ("Check ...", "List ...")
-    # still matches. Real shell commands are already lowercase, so this
-    # doesn't change their classification.
-    if first_lc in _READ_CMDS:
-        return CAT_READ
-    if first_lc in _WRITE_CMDS:
-        return CAT_WRITE
-    if first_lc in _EXEC_CMDS:
-        return CAT_EXEC
+    Also handles English-prose descriptions emitted by progress-only
+    sub-agent progress events (e.g. "Check compilation", "List source
+    files") through the English verbs in the tables."""
+    cats = _bash_categories(cmd)
+    for cat in (CAT_EXEC, CAT_WRITE, _OPAQUE, CAT_WAIT, CAT_READ):
+        if cat in cats:
+            return CAT_OTHER if cat == _OPAQUE else cat
     return CAT_OTHER
 
 
@@ -3387,9 +3308,6 @@ class _Segment:
     category: str
     size: int
     tooltip: str
-    # Unit of `size`: characters, except for synthesized ToolUses (async
-    # sub-agent / workflow steps), whose size is a context-token delta.
-    unit: str = "chars"
     tool_use_id: str = ""  # the ToolUse of a tool segment; empty for output
 
 PREVIEW_SIZE = 400  # chars of tool input/result to show in tooltip
@@ -3401,12 +3319,16 @@ _HEADER_ROW_H = 13
 _SIBLING_GAP_H = 6
 
 
-def _subagent_title(tu: ToolUse) -> str:
-    """Short title of a sub-agent dispatch: its description, else the
-    first line of its prompt."""
+def _subagent_title(tu: ToolUse, path: str) -> str:
+    """Title of a sub-agent dispatch: its path (e.g. `T42/A1`), then its
+    description, else the first line of its prompt. Its rows are labelled
+    only `T<n>`, so the title is where the path is shown. "≈" marks a
+    sub-agent whose rows are synthesized from progress snapshots."""
     desc, prompt_preview, _ = _task_previews(tu)
     title = (desc or prompt_preview).strip()
-    return title if len(title) <= 80 else title[:79] + "…"
+    title = title if len(title) <= 80 else title[:79] + "…"
+    approx = " ≈" if tu.subagent is not None and tu.subagent.progress_only else ""
+    return f"{path} {title}{approx}"
 
 
 def _task_previews(tu: ToolUse) -> tuple[str, str, str]:
@@ -3424,58 +3346,85 @@ def _task_previews(tu: ToolUse) -> tuple[str, str, str]:
     return desc, prompt_preview, result_preview
 
 
+def _step_tip(cat: str, size: int, unit: str, ms: int, detail: str) -> str:
+    """Tooltip of one step, shared by its context segment and its time
+    piece: `cat: size unit, time`, then what the step did. `ms` < 0 when the
+    source has no timing."""
+    head = f"{cat}: {size:,} {unit}" if size else cat
+    if ms >= 0:
+        head += (", " if size else ": ") + _format_step_time(ms)
+    return f"{head}\n{detail}" if detail else head
+
+
+def _output_tip(turn: Turn) -> str:
+    """Tooltip of the model's step of a turn."""
+    previews: list[str] = []
+    for b in turn.content_blocks:
+        if b.type == "thinking" and b.thinking:
+            previews.append("💭 " + b.thinking[:200].replace("\n", " "))
+        elif b.type == "text" and b.text:
+            previews.append("💬 " + b.text[:200].replace("\n", " "))
+    ms = turn.llm_end_ms - turn.start_ms if turn.start_ms and turn.llm_end_ms else -1
+    return _step_tip(CAT_OUTPUT, _output_size(turn), "chars", ms, "\n".join(previews[:4]))
+
+
+def _tool_step_tip(tu: ToolUse) -> str:
+    """Tooltip of a tool call; the time of a sub-agent call is the
+    sub-agent's whole run."""
+    if tu.name.lower() in _SUBAGENT_TOOLS and tu.subagent is not None:
+        start, end = _subagent_window(tu)
+    else:
+        start, end = tu.start_ms, tu.end_ms
+    ms = end - start if start and end >= start else -1
+    # Synthesized steps (progress-only sub-agents) are sized by a token delta.
+    unit = "tok" if tu.size_override is not None else "chars"
+    return _step_tip(_classify_tool(tu), _tool_size(tu), unit, ms, _tool_tip(tu))
+
+
 def _segment_turn(turn: Turn) -> list[_Segment]:
     """Break a turn into ordered segments; model output first, then tool ops."""
     segs: list[_Segment] = []
-
     output_size = _output_size(turn)
     if output_size > 0:
-        previews: list[str] = []
-        for b in turn.content_blocks:
-            if b.type == "thinking" and b.thinking:
-                previews.append("💭 " + b.thinking[:200].replace("\n", " "))
-            elif b.type == "text" and b.text:
-                previews.append("💬 " + b.text[:200].replace("\n", " "))
-        tip = "\n".join(previews[:4]) if previews else f"output ({output_size})"
-        segs.append(_Segment(CAT_OUTPUT, output_size, tip))
-
+        segs.append(_Segment(CAT_OUTPUT, output_size, _output_tip(turn)))
     for tu in turn.tool_uses:
         size = _tool_size(tu)
-        if size <= 0:
-            continue
-        cat = _classify_tool(tu)
-        inp = tu.input if isinstance(tu.input, dict) else {}
-        # For synthesized async-sub-agent ToolUses the only input we have is
-        # `description` (lifted from a task_progress snapshot). Use it as a
-        # universal fallback when the usual fields aren't present.
-        desc_fallback = inp.get("description", "")
-        name_lower = tu.name.lower()
-        if name_lower == "bash":
-            cmd = inp.get("command", "")
-            tip = f"$ {cmd[:400]}" if cmd else f"Bash: {desc_fallback}"
-        elif name_lower in ("read", "glob", "grep"):
-            target = (
-                inp.get("file_path") or inp.get("filePath")
-                or inp.get("pattern", "") or desc_fallback
-            )
-            tip = f"{tu.name}: {target}"
-        elif name_lower in ("write", "edit"):
-            target = inp.get("file_path") or inp.get("filePath") or desc_fallback
-            tip = f"{tu.name}: {target}"
-        elif name_lower == "apply_patch":
-            ops = _apply_patch_files(inp.get("patchText", ""))
-            target = "; ".join(ops) or desc_fallback
-            tip = f"{tu.name}: {target}"
-        elif name_lower in _SUBAGENT_TOOLS:
-            desc, prompt_preview, result_preview = _task_previews(tu)
-            frozen_note = "⚠ FROZEN — never completed\n" if tu.frozen else ""
-            tip = f"{frozen_note}[task] {desc}\n[prompt] {prompt_preview}\n[result] {result_preview}"
-        else:
-            tip = f"{tu.name}: {desc_fallback}" if desc_fallback else tu.name
-        unit = "tok" if tu.size_override is not None else "chars"
-        segs.append(_Segment(cat, size, tip, unit, tu.id))
-
+        if size > 0:
+            segs.append(_Segment(_classify_tool(tu), size, _tool_step_tip(tu), tu.id))
     return segs
+
+
+def _tool_tip(tu: ToolUse) -> str:
+    """Tooltip text naming what a tool call did (command, file, task)."""
+    inp = tu.input if isinstance(tu.input, dict) else {}
+    # For synthesized progress-only sub-agent ToolUses the only input is
+    # `description` (lifted from a task_progress snapshot). Use it as a
+    # universal fallback when the usual fields aren't present.
+    desc_fallback = inp.get("description", "")
+    name_lower = tu.name.lower()
+    if name_lower == "bash":
+        cmd = inp.get("command", "")
+        tip = f"$ {cmd[:400]}" if cmd else f"Bash: {desc_fallback}"
+    elif name_lower in ("read", "glob", "grep"):
+        target = (
+            inp.get("file_path") or inp.get("filePath")
+            or inp.get("pattern", "") or desc_fallback
+        )
+        tip = f"{tu.name}: {target}"
+    elif name_lower in ("write", "edit"):
+        target = inp.get("file_path") or inp.get("filePath") or desc_fallback
+        tip = f"{tu.name}: {target}"
+    elif name_lower == "apply_patch":
+        ops = _apply_patch_files(inp.get("patchText", ""))
+        target = "; ".join(ops) or desc_fallback
+        tip = f"{tu.name}: {target}"
+    elif name_lower in _SUBAGENT_TOOLS:
+        desc, prompt_preview, result_preview = _task_previews(tu)
+        frozen_note = "⚠ FROZEN — never completed\n" if tu.frozen else ""
+        tip = f"{frozen_note}[task] {desc}\n[prompt] {prompt_preview}\n[result] {result_preview}"
+    else:
+        tip = f"{tu.name}: {desc_fallback}" if desc_fallback else tu.name
+    return tip
 
 
 @dataclass
@@ -3489,6 +3438,10 @@ class _Row:
     label: str
     depth: int
     segments: list[_Segment] = field(default_factory=list)
+    # The turn a turn row shows (for its timing).
+    turn: Optional[Turn] = None
+    # Row synthesized from progress snapshots: drawn faded.
+    approx: bool = False
     compact: Optional[CompactEvent] = None
     wake: Optional[WakeEvent] = None
     # Description of the only sub-agent the turn dispatched, shown after
@@ -3510,14 +3463,133 @@ class _Row:
 class _Group:
     """A contiguous span of rows belonging to one sub-agent dispatch.
     Rendered as a thin vertical guide line in the indent gutter so siblings
-    are visually grouped. Async sub-agents draw the line dashed because the
-    row order is approximate (synthesized from progress snapshots)."""
+    are visually grouped. A background sub-agent draws the line dashed: its
+    parent did not wait for it."""
     depth: int       # depth of the sub-agent's own rows (parent_depth + 1)
     start_idx: int   # first row index belonging to this sub-agent (inclusive)
     end_idx: int     # last row index (inclusive)
-    tool_use: Optional[ToolUse] = None  # the parent's Agent ToolUse that spawned this group
-    is_async: bool = False
-    session_ended: bool = True  # False for a live trace (no result event yet)
+    tool_use: ToolUse  # the parent's Agent call that spawned this group
+    path: str        # e.g. "T42/A1" or "T32/A2:T21/A1"
+    session_ended: bool  # False for a live trace (no result event yet)
+
+    @property
+    def state(self) -> str:
+        """"frozen" (never completed, and the session ended), "stopped",
+        "in_flight" (still running in a live trace), or "" (finished)."""
+        unfinished = _subagent_unfinished(self.tool_use)
+        if unfinished and self.session_ended:
+            return "frozen"
+        if self.tool_use.subagent.stopped:
+            return "stopped"
+        return "in_flight" if unfinished else ""
+
+    def tooltip(self) -> str:
+        """Escaped tooltip shared by all elements of the sub-agent."""
+        tu = self.tool_use
+        desc, prompt_preview, result_preview = _task_previews(tu)
+        lines = {
+            "frozen": ["⚠ FROZEN — still running when the process ended"],
+            "stopped": ["⚠ STOPPED — this sub-agent was stopped before it finished"],
+            "in_flight": ["⏳ in progress — trace has no result event yet (live session)"],
+        }.get(self.state, [])
+        lines.append(_tool_step_tip(tu).split("\n", 1)[0])
+        if tu.subagent.progress_only:
+            lines.append("≈ rows synthesized from progress snapshots")
+        lines += [f"[task] {desc}", f"[prompt] {prompt_preview}", f"[result] {result_preview}"]
+        return _svg_escape("\n".join(lines))
+
+
+# Time overlay: a thin bar over each row's context bar, left-aligned, whose
+# length is the turn's own wall time. Context size and time are unrelated,
+# so time gets its own encoding on one fixed scale for every trace. Most
+# steps take a few seconds and stay invisible; the long ones stand out.
+_TIME_PX_PER_S = 0.6   # 1 min = 36 px
+_TIME_BAR_H = 4
+_TIME_MIN_PX = 6       # ≈10 s; a shorter time bar would read as a dot
+
+
+@dataclass
+class _TimePiece:
+    category: str
+    ms: int
+    tooltip: str
+    tool_use_id: str = ""
+
+
+def _time_pieces(turn: Turn) -> list[_TimePiece]:
+    """The turn's own wall time in order: the model's step, then the part of
+    each leaf tool not covered by an earlier piece (parallel tools count
+    once). A synchronous sub-agent call adds nothing: its rows show their own
+    time. Empty when the source has no timing."""
+    if not turn.start_ms or not turn.end_ms:
+        return []
+    llm_end = turn.llm_end_ms
+    pieces = [_TimePiece(CAT_OUTPUT, llm_end - turn.start_ms, _output_tip(turn))]
+    cursor = llm_end
+    timed = sorted((tu for tu in turn.tool_uses if tu.start_ms and tu.end_ms > tu.start_ms),
+                   key=lambda tu: tu.start_ms)
+    for tu in timed:
+        if tu.name.lower() in _SUBAGENT_TOOLS and not (tu.subagent and tu.subagent.background):
+            continue
+        ms = tu.end_ms - max(tu.start_ms, cursor)
+        cursor = max(cursor, tu.end_ms)
+        if ms > 0:
+            pieces.append(_TimePiece(_classify_tool(tu), ms, _tool_step_tip(tu), tu.id))
+    return pieces
+
+
+def _time_bar(x0: float, cy: float, pieces: list[tuple[str, float, str]],
+              x_limit: float) -> tuple[str, float]:
+    """SVG of one row's time bar and its right end. `pieces` are (category,
+    width px, tooltip). Pieces have their category colors; a thin edge in
+    the background color around the whole bar separates it from any bar
+    beneath, also from one of the same color. A piece
+    under 1 px is merged into its neighbor; a bar past `x_limit` is cut
+    there and ends in a break mark."""
+    merged: list[list] = []
+    for cat, w, tip in pieces:
+        if merged and w < 1:
+            merged[-1][1] += w
+        elif merged and merged[-1][1] < 1:
+            merged[-1] = [cat, merged[-1][1] + w, tip]
+        else:
+            merged.append([cat, w, tip])
+    total = sum(w for _, w, _ in merged)
+    end = min(x0 + total, x_limit)
+    h = _TIME_BAR_H
+    y = cy - h / 2
+    out = [f'<rect x="{x0 - 1:.2f}" y="{y - 1:.1f}" width="{end - x0 + 2:.2f}" '
+           f'height="{h + 2}" fill="{_BG}"/>']
+    x = x0
+    for cat, w, tip in merged:
+        w = min(w, end - x)
+        if w <= 0:
+            break
+        title = f"<title>{_svg_escape(tip)}</title>" if tip else ""
+        out.append(f'<g>{title}<rect x="{x:.2f}" y="{y:.1f}" width="{w:.2f}" '
+                   f'height="{h}" fill="{CAT_COLORS.get(cat, "#999999")}"/></g>')
+        x += w
+    if x0 + total > x_limit:
+        # Two slanted cuts in the background color: the bar goes on.
+        for dx in (9, 5):
+            out.append(f'<line x1="{end - dx - 1.5:.1f}" y1="{y + h + 2:.1f}" '
+                       f'x2="{end - dx + 1.5:.1f}" y2="{y - 2:.1f}" '
+                       f'stroke="{_BG}" stroke-width="1.5"/>')
+    return "".join(out), end
+
+
+def _turn_time_tip(turn: Turn) -> str:
+    """Tooltip of a turn label: the turn's own time and its split."""
+    pieces = _time_pieces(turn)
+    if not pieces:
+        return ""
+    total = sum(p.ms for p in pieces)
+    model = pieces[0].ms
+    lines = [f"{_format_step_time(total)} (model {_format_step_time(model)}, "
+             f"tools {_format_step_time(total - model)})"]
+    if turn.wake is not None and turn.wake.idle_ms:
+        lines.append(f"started after {_format_duration(turn.wake.idle_ms)} idle")
+    return "\n".join(lines)
 
 
 def _count_live_subagents(sessions: list[Session]) -> int:
@@ -3554,19 +3626,22 @@ def _flatten_rows(sessions: list[Session]) -> tuple[list[_Row], list[_Group]]:
     rows: list[_Row] = []
     groups: list[_Group] = []
 
-    def emit(turns: list[Turn], prefix: str, depth: int,
+    def emit(turns: list[Turn], prefix: str, path: str, depth: int,
              compacts_by_after: dict[int, list[CompactEvent]],
-             session_ended: bool) -> None:
+             session_ended: bool, approx: bool = False) -> None:
+        """`prefix` is the session prefix of main-agent labels; `path` is the
+        path of the sub-agent whose turns these are ("" for the main agent).
+        Sub-agent rows are labelled `T<n>` only; the path is in the title."""
         # Compaction can occur before any turn was issued (rare).
         for ev in compacts_by_after.get(0, []):
             rows.append(_Row(label="", depth=depth, compact=ev))
 
         for t in turns:
-            label = f"{prefix}T{t.turn_index}"
-            # Number sub-agents within this turn so labels disambiguate them.
-            # A turn can issue several Agent calls (true parallel via multiple
-            # tool_use blocks in one message); without numbering, every
-            # sub-agent's "T1" looks identical to every other sub-agent's "T1".
+            label = f"{prefix}T{t.turn_index}" if not path else f"T{t.turn_index}"
+            turn_path = f"{path}:{label}" if path else label
+            # Number sub-agents within this turn so their paths disambiguate
+            # them: a turn can issue several Agent calls (parallel tool_use
+            # blocks in one message).
             subs = [
                 tu for tu in t.tool_uses
                 if tu.name.lower() in _SUBAGENT_TOOLS and tu.subagent is not None
@@ -3575,11 +3650,13 @@ def _flatten_rows(sessions: list[Session]) -> tuple[list[_Row], list[_Group]]:
             # turn when it is the only one, else on a header row above it.
             rows.append(_Row(
                 label=label, depth=depth, segments=_segment_turn(t), wake=t.wake,
-                dispatch_note=_subagent_title(subs[0]) if len(subs) == 1 else "",
+                turn=t, approx=approx,
+                dispatch_note=(_subagent_title(subs[0], f"{turn_path}/A1")
+                               if len(subs) == 1 else ""),
                 title_tool_use_id=subs[0].id if len(subs) == 1 else "",
             ))
             for sub_idx, tu in enumerate(subs, 1):
-                sub_prefix = f"{prefix}T{t.turn_index}/A{sub_idx}:"
+                sub_path = f"{turn_path}/A{sub_idx}"
                 if len(subs) > 1:
                     # A thin gap above the title separates this sub-agent
                     # from the row above (the dispatching turn or the
@@ -3589,22 +3666,22 @@ def _flatten_rows(sessions: list[Session]) -> tuple[list[_Row], list[_Group]]:
                     ))
                     rows.append(_Row(
                         label="", depth=depth + 1, spacer=True,
-                        height=_HEADER_ROW_H, header=_subagent_title(tu),
+                        height=_HEADER_ROW_H, header=_subagent_title(tu, sub_path),
                         title_tool_use_id=tu.id,
                     ))
                 grp_start = len(rows)
                 sub_compacts: dict[int, list[CompactEvent]] = defaultdict(list)
                 for ev in tu.subagent.compact_events:
                     sub_compacts[ev.after_turn_index].append(ev)
-                emit(tu.subagent.conversation, sub_prefix, depth + 1,
-                     sub_compacts, session_ended)
+                emit(tu.subagent.conversation, "", sub_path, depth + 1,
+                     sub_compacts, session_ended, tu.subagent.progress_only)
                 grp_end = len(rows) - 1
                 if grp_end >= grp_start:
                     groups.append(_Group(
                         depth=depth + 1,
                         start_idx=grp_start, end_idx=grp_end,
                         tool_use=tu,
-                        is_async=tu.subagent.is_async,
+                        path=sub_path,
                         session_ended=session_ended,
                     ))
             for ev in compacts_by_after.get(t.turn_index, []):
@@ -3620,7 +3697,7 @@ def _flatten_rows(sessions: list[Session]) -> tuple[list[_Row], list[_Group]]:
         by_after: dict[int, list[CompactEvent]] = defaultdict(list)
         for ev in s.compact_events:
             by_after[ev.after_turn_index].append(ev)
-        emit(s.conversation, prefix, 0, by_after, _session_ended(s))
+        emit(s.conversation, prefix, "", 0, by_after, _session_ended(s))
         # Append a summary banner at the end of this session, followed by the
         # compact time report when the source carries per-step timing.
         rows.append(_Row(
@@ -3657,12 +3734,12 @@ def _format_session_summary(s: Session, s_idx: int) -> str:
     if s.agent_type == "opencode":
         parts.append(f"[{s.data_source}]")
     parts.append(f"{len(s.conversation)} turns")
-    sync_n, async_n = _count_subagents(s.conversation)
-    if sync_n or async_n:
-        if async_n:
-            parts.append(f"{sync_n + async_n} sub-agents ({async_n} async)")
+    rec_n, approx_n = _count_subagents(s.conversation)
+    if rec_n or approx_n:
+        if approx_n:
+            parts.append(f"{rec_n + approx_n} sub-agents ({approx_n} progress-only)")
         else:
-            parts.append(f"{sync_n} sub-agents")
+            parts.append(f"{rec_n} sub-agents")
     if s.compact_events:
         parts.append(f"{len(s.compact_events)} compactions")
     # Token totals: main session + classified sub-agent tokens.
@@ -3674,12 +3751,8 @@ def _format_session_summary(s: Session, s_idx: int) -> str:
         parts.append(
             f"+{_format_compact_int(tok['unclassified'])} sub-agent tok (mixed)"
         )
-    # Use the timestamp-derived wall clock — the only field that matches
-    # actual elapsed time. Frame-side `duration_ms` is broken for async
-    # sub-agents (only counts main-agent activity, missing idle wait), and
-    # `duration_api_ms` double-counts parallel sub-agent work.
-    # If parallel work compressed real time noticeably (api_ms > 1.3× wall),
-    # also report api_ms as a secondary "parallel work" figure.
+    # The wall clock (see Session.wall_clock_ms), plus api_ms as a "parallel
+    # work" figure when parallel work compressed real time (api > 1.3× wall).
     if s.wall_clock_ms:
         parts.append(_format_duration(s.wall_clock_ms))
         if r is not None and r.duration_api_ms > s.wall_clock_ms * 13 // 10:
@@ -3701,7 +3774,7 @@ def _format_session_summary(s: Session, s_idx: int) -> str:
             f"⚠ stalled {_format_duration(stall_ms)} after last activity "
             f"(process ran {_format_duration(s.process_wall_ms)})"
         )
-    frozen_n = _count_frozen_tools(s.conversation)
+    frozen_n = sum(1 for tu in _iter_tool_uses(s.conversation) if tu.frozen)
     if frozen_n:
         parts.append(f"⚠ {frozen_n} frozen task(s) never completed")
     return "   ".join(parts)
@@ -3724,6 +3797,55 @@ def _svg_escape(text: str) -> str:
         text,
     )
     return html.escape(text)
+
+
+def _compaction_svg(ev: CompactEvent, x0: float, x1: float, cy: float) -> str:
+    """A context compaction: a dashed line across the row with a label."""
+    color = "#c878d8"  # magenta-ish; stands out on dark bg
+    counted = ev.pre_tokens or ev.post_tokens
+    token_line = (
+        f"{ev.pre_tokens:,} → {ev.post_tokens:,} tokens "
+        f"({100 * ev.post_tokens / max(ev.pre_tokens, 1):.0f}%)"
+        if counted else "token counts unavailable"
+    )
+    tooltip = _svg_escape(
+        f"context compaction ({ev.trigger})\n{token_line}\n"
+        f"duration: {ev.duration_ms / 1000:.1f}s"
+    )
+    token_label = (f"{ev.pre_tokens // 1000}k → {ev.post_tokens // 1000}k tok"
+                   if counted else "tokens n/a")
+    label = f"⌁ compact: {token_label} ({ev.duration_ms / 1000:.0f}s, {ev.trigger})"
+    return (
+        f'<g><title>{tooltip}</title>'
+        f'<line x1="{x0}" y1="{cy:.1f}" x2="{x1}" y2="{cy:.1f}" '
+        f'stroke="{color}" stroke-width="1" stroke-dasharray="4,3"/>'
+        f'<text x="{x0 + 10}" y="{cy + 4:.1f}" '
+        f'fill="{color}" font-size="10">{_svg_escape(label)}</text>'
+        f'</g>'
+    )
+
+
+def _band_svg(x0: float, x1: float, y: float, h: float, text: str, bold: bool) -> str:
+    """A full-width banner: the session summary, its time report, the grand
+    total."""
+    return (
+        f'<rect x="{x0}" y="{y}" width="{x1 - x0}" '
+        f'height="{h}" fill="#2a2f3a" stroke="{_GRID}" stroke-width="0.5"/>\n'
+        f'<text x="{x0 + 8}" y="{y + 11}" '
+        f'fill="{_TITLE}" font-size="11" font-weight="{"bold" if bold else "normal"}">'
+        f'{_svg_escape(text)}</text>'
+    )
+
+
+def _linked_text_svg(cls: str, tip: str, x: str, y: float, color: str, text: str) -> str:
+    """A sub-agent title or wake tag: hover-linked by class `cls`, with the
+    escaped tooltip `tip`."""
+    return (
+        f'<g{f" class={chr(34)}{cls}{chr(34)}" if cls else ""}>'
+        f'{f"<title>{tip}</title>" if tip else ""}'
+        f'<text class="ht" x="{x}" y="{y}" fill="{color}" '
+        f'font-size="10">{_svg_escape(text)}</text></g>'
+    )
 
 
 def render_timeline_svg(sessions: list[Session]) -> str:
@@ -3789,6 +3911,13 @@ def render_timeline_svg(sessions: list[Session]) -> str:
             f'<text x="{legend_x + 20}" y="62" fill="{_TEXT}">{cat}</text>'
         )
         legend_x += legend_step
+    # The time overlay, drawn as on a row: a thin bar over a context block.
+    sample_w = 60 * _TIME_PX_PER_S
+    out.append(
+        f'<rect x="{legend_x}" y="50" width="16" height="14" fill="{CAT_COLORS[CAT_OUTPUT]}"/>'
+        + _time_bar(legend_x, 57, [(CAT_OUTPUT, sample_w, "")], width)[0]
+        + f'<text x="{legend_x + sample_w + 8}" y="62" fill="{_TEXT}">wall time</text>'
+    )
 
     # X-axis tick marks (rough scale guide). Anchored at where depth-0 bars
     # actually start (label_w + bar_inset), so the ticks line up with the
@@ -3804,8 +3933,6 @@ def render_timeline_svg(sessions: list[Session]) -> str:
             f'<text x="{x}" y="{pad_top - 10}" text-anchor="middle" '
             f'fill="{_TEXT_DIM}" font-size="10">{int(max_total * frac):,}</text>'
         )
-
-    compact_color = "#c878d8"  # magenta-ish; stands out on dark bg
 
     # Sub-agent group guide lines: a purple vertical stroke spanning all
     # rows that belong to one sub-agent dispatch. Sits in the indent gutter
@@ -3827,7 +3954,7 @@ def render_timeline_svg(sessions: list[Session]) -> str:
     # them shows the outlines of all of them (CSS :has()). Titles and tags
     # (class "ht") turn white instead. Every element shows the details as a
     # tooltip.
-    link_ids = {g.tool_use.id for g in groups if g.tool_use is not None}
+    link_ids = {g.tool_use.id for g in groups}
     link_ids |= {r.wake.tool_use_id for r in rows if r.wake is not None and r.wake.tool_use_id}
     link_class = {tid: f"lk{i}" for i, tid in enumerate(sorted(link_ids))}
     if link_class:
@@ -3844,44 +3971,13 @@ def render_timeline_svg(sessions: list[Session]) -> str:
         gx = label_w + grp.depth * indent_px + 3
         gy1 = row_y[grp.start_idx] + 1
         gy2 = row_y[grp.end_idx] + row_heights[grp.end_idx] - 1
-        # "Never completed" evidence: an export that caught the tool still
-        # running (tu.frozen) or a sub-agent status stuck at running/pending.
-        # Either is only FROZEN once the session actually ended; in a live
-        # trace it just means the sub-agent is still running right now.
-        unfinished = grp.tool_use is not None and _subagent_unfinished(grp.tool_use)
-        frozen = unfinished and grp.session_ended
-        in_flight = unfinished and not grp.session_ended
-        # Stopped before it finished (task status killed/stopped): drawn like a
-        # frozen one, with its own tooltip.
-        stopped = (grp.tool_use is not None and grp.tool_use.subagent is not None
-                   and grp.tool_use.subagent.stopped)
-        tooltip_lines = []
-        if grp.tool_use is not None:
-            tu = grp.tool_use
-            size = _tool_size(tu)
-            desc, prompt_preview, result_preview = _task_previews(tu)
-            if frozen:
-                tooltip_lines.append(
-                    "⚠ FROZEN — still running when the process ended"
-                )
-            elif stopped:
-                tooltip_lines.append(
-                    "⚠ STOPPED — this sub-agent was stopped before it finished"
-                )
-            elif in_flight:
-                tooltip_lines.append(
-                    "⏳ in progress — trace has no result event yet (live session)"
-                )
-            tooltip_lines.append(f"{CAT_SUBAGENT}: {size:,} chars")
-            tooltip_lines.append(f"[task] {desc}")
-            tooltip_lines.append(f"[prompt] {prompt_preview}")
-            tooltip_lines.append(f"[result] {result_preview}")
-        tooltip = _svg_escape("\n".join(tooltip_lines)) if tooltip_lines else ""
-        # Async sub-agents: dashed line, signaling that the row order is
-        # only approximate (synthesized from progress snapshots, not a true
-        # API conversation).
-        dash_attr = ' stroke-dasharray="5,3"' if grp.is_async else ''
-        if unfinished or stopped:
+        # Unfinished: FROZEN only once the session ended; in a live trace the
+        # sub-agent is still running.
+        state = grp.state
+        tooltip = grp.tooltip()
+        # Background sub-agents: dashed line, the parent did not wait.
+        dash_attr = ' stroke-dasharray="5,3"' if grp.tool_use.subagent.background else ''
+        if state:
             grad_id = f"gfade{grp_i}"
             fade_defs.append(
                 f'<linearGradient id="{grad_id}" gradientUnits="userSpaceOnUse" '
@@ -3898,7 +3994,7 @@ def render_timeline_svg(sessions: list[Session]) -> str:
             f'<line x1="{gx}" y1="{gy1}" x2="{gx}" y2="{gy2}" '
             f'stroke="{stroke}" stroke-width="3"{dash_attr}/>',
         ]
-        if frozen or stopped:
+        if state in ("frozen", "stopped"):
             # Thick stroked ✕ at the line end (a text glyph renders too thin).
             cy = gy2 - 3
             parts.append(
@@ -3907,23 +4003,18 @@ def render_timeline_svg(sessions: list[Session]) -> str:
                 f'stroke="{group_color}" stroke-width="2.5" '
                 f'stroke-linecap="round" fill="none"/>'
             )
-        elif in_flight:
+        elif state == "in_flight":
             # Three chevrons pointing down ("still flowing"), drawn over the
             # faded tail of the guide line.
-            chevrons = []
-            for k in range(3):
-                y0 = gy2 - 14 + k * 5
-                chevrons.append(
-                    f'<path d="M {gx - 4} {y0} L {gx} {y0 + 4} L {gx + 4} {y0}" '
-                    f'stroke="{group_color}" stroke-width="2.5" '
-                    f'stroke-linecap="round" fill="none"/>'
-                )
-            parts.extend(chevrons)
-        cls = f' class="{link_class[grp.tool_use.id]}"' if grp.tool_use is not None else ""
-        if grp.tool_use is not None and tooltip:
-            group_tip[grp.tool_use.id] = tooltip
-        title = f"<title>{tooltip}</title>" if tooltip else ""
-        out.append(f'<g{cls}>{title}{"".join(parts)}</g>')
+            parts += [
+                f'<path d="M {gx - 4} {y0} L {gx} {y0 + 4} L {gx + 4} {y0}" '
+                f'stroke="{group_color}" stroke-width="2.5" '
+                f'stroke-linecap="round" fill="none"/>'
+                for y0 in (gy2 - 14, gy2 - 9, gy2 - 4)
+            ]
+        group_tip[grp.tool_use.id] = tooltip
+        out.append(f'<g class="{link_class[grp.tool_use.id]}"><title>{tooltip}</title>'
+                   f'{"".join(parts)}</g>')
 
     if fade_defs:
         out.append("<defs>" + "".join(fade_defs) + "</defs>")
@@ -3933,17 +4024,58 @@ def render_timeline_svg(sessions: list[Session]) -> str:
     # plus a tag after its bar naming the waker. The waker end gets a hook:
     # a sub-agent's guide line bends into the lane (purple), a background
     # task's turn sends a hook into it (exec red). When only main-agent rows
-    # lie between, the two ends join into one line. A scheduled wakeup or an
-    # unknown waker has no source and is grey. The return line of a
-    # sub-agent or task is one of its linked elements (see above). The x axis is size, not time, so the
-    # idle wait is only in the tooltip.
+    # lie between and nothing else uses the lane there, the two ends join
+    # into one line. A scheduled wakeup or an unknown waker has no source
+    # and is grey. The return line of a sub-agent or task is one of its
+    # linked elements (see above). The idle wait is only in the tooltip.
     wake_lane = label_w + 4
-    group_by_tid = {g.tool_use.id: g for g in groups if g.tool_use is not None}
+    group_by_tid = {g.tool_use.id: g for g in groups}
     row_by_tid = {seg.tool_use_id: i for i, r in enumerate(rows)
                   for seg in r.segments if seg.tool_use_id}
 
     def only_main_rows(lo: int, hi: int) -> bool:
         return all(r.depth == 0 and not r.header for r in rows[lo:hi])
+
+    def wake_source(idx: int) -> tuple[Optional[_Group], Optional[int]]:
+        """The sub-agent group or the main-agent row whose task woke row
+        `idx`, when it lies above; (None, None) when there is none."""
+        ev = rows[idx].wake
+        grp = group_by_tid.get(ev.tool_use_id) if ev.tool_use_id else None
+        if grp is not None:
+            return (grp, None) if grp.end_idx < idx else (None, None)
+        src = row_by_tid.get(ev.tool_use_id) if ev.tool_use_id else None
+        if src is not None and src < idx and rows[src].depth == 0:
+            return None, src
+        return None, None
+
+    # Lane positions in row units: where each return line leaves its source
+    # (below a group's last row, or at the middle of a task's row) and where
+    # each arrival stub sits. A return line is drawn in one piece only if
+    # its span crosses no other source, arrival or one-piece line; else
+    # several lines would run together in the lane and read as one line
+    # that branches.
+    wake_rows = [i for i, r in enumerate(rows) if r.wake is not None]
+    lane_src: dict[int, float] = {}
+    for i in wake_rows:
+        grp, src = wake_source(i)
+        if grp is not None:
+            lane_src[i] = grp.end_idx + 1.0
+        elif src is not None:
+            lane_src[i] = src + 0.5
+    near_wakes: set[int] = set()
+    near_spans: list[tuple[float, float]] = []
+    for i in wake_rows:
+        if i not in lane_src:
+            continue
+        a, b = lane_src[i], i + 0.5
+        if not only_main_rows(int(a + 0.5), i):
+            continue
+        busy = any(j != i and j - 0.15 < b and j + 0.5 > a for j in wake_rows)
+        busy = busy or any(j != i and a < p < b for j, p in lane_src.items())
+        busy = busy or any(a < y and x < b for x, y in near_spans)
+        if not busy:
+            near_wakes.add(i)
+            near_spans.append((a, b))
 
     def wake_mark(idx: int) -> tuple[str, str, str, str, str]:
         """SVG of the wake mark of row `idx`, its tag text, its color, and
@@ -3955,27 +4087,25 @@ def render_timeline_svg(sessions: list[Session]) -> str:
         to_row = f" L {lane} {mid - 3} Q {lane} {mid} {lane + 3} {mid}"
         paths: list[tuple[str, bool]] = []  # (path, dotted)
         extra = ""
-        grp = group_by_tid.get(ev.tool_use_id) if ev.tool_use_id else None
-        src = row_by_tid.get(ev.tool_use_id) if ev.tool_use_id and grp is None else None
-        if grp is not None and grp.end_idx < idx:
+        grp, src = wake_source(idx)
+        if grp is not None:
             color = CAT_COLORS[CAT_SUBAGENT]
             gx = label_w + grp.depth * indent_px + 3
             gy = row_y[grp.end_idx] + row_heights[grp.end_idx] - 1
             hook = (f"M {gx} {gy} Q {gx} {gy + 6} {gx - 8} {gy + 6} "
                     f"L {lane + 4} {gy + 6}")
-            if only_main_rows(grp.end_idx + 1, idx):
+            if idx in near_wakes:
                 paths = [(hook + f" Q {lane} {gy + 6} {lane} {gy + 10}" + to_row, False)]
             else:
                 paths = [(hook, True), (arrive, False)]
                 extra = (f'<circle {halo} cx="{gx}" cy="{gy}" r="2.5" '
                          f'fill="{color}" stroke-width="1.5"/>')
-            source = rows[grp.start_idx].label.rsplit(":", 1)[0]
-            tag = f"↩ {source} {_subagent_title(grp.tool_use)}"
-        elif src is not None and src < idx and rows[src].depth == 0:
+            tag = f"↩ {_subagent_title(grp.tool_use, grp.path)}"
+        elif src is not None:
             color = CAT_COLORS[CAT_EXEC]
             ys = row_y[src] + row_h / 2
             depart = f"M {bar0 - 2} {ys} Q {lane} {ys} {lane} {ys + 4}"
-            if only_main_rows(src + 1, idx):
+            if idx in near_wakes:
                 paths = [(depart + to_row, False)]
             else:
                 paths = [(depart + f" L {lane} {ys + 10}", True), (arrive, False)]
@@ -3990,7 +4120,7 @@ def render_timeline_svg(sessions: list[Session]) -> str:
         idle = f" after {_format_duration(ev.idle_ms)} idle" if ev.idle_ms else ""
         tooltip = _svg_escape(f"new round of the main agent{idle}: {ev.describe()}")
         linked = color != _TEXT_DIM
-        cls = f' class="{link_class[ev.tool_use_id]}"' if linked else ""
+        cls = link_class[ev.tool_use_id] if linked else ""
         if linked and ev.tool_use_id in group_tip:
             tooltip += "\n" + group_tip[ev.tool_use_id]
         dots = ' stroke-dasharray="1.5,2.5"'
@@ -4003,7 +4133,8 @@ def render_timeline_svg(sessions: list[Session]) -> str:
             f'<path {halo} d="M {bar0 - 4} {mid - 3} L {bar0 - 0.5} {mid} L {bar0 - 4} {mid + 3} Z" '
             f'fill="{color}" stroke-width="1"/>'
         )
-        return f'<g{cls}><title>{tooltip}</title>{svg}</g>', tag, color, cls, tooltip
+        g = f'<g class="{cls}">' if cls else "<g>"
+        return f'{g}<title>{tooltip}</title>{svg}</g>', tag, color, cls, tooltip
 
     for idx, row in enumerate(rows):
         y = row_y[idx]
@@ -4013,66 +4144,24 @@ def render_timeline_svg(sessions: list[Session]) -> str:
         # spacer carries the title of one sub-agent of a batch.
         if row.spacer:
             if row.header:
-                hx = label_w + row.depth * indent_px + bar_inset
-                k = link_class.get(row.title_tool_use_id)
-                cls = f' class="{k}"' if k else ""
-                tip = group_tip.get(row.title_tool_use_id, "")
-                out.append(
-                    f'<g{cls}>{f"<title>{tip}</title>" if tip else ""}'
-                    f'<text class="ht" x="{hx}" y="{y + rh - 3}" '
-                    f'fill="{CAT_COLORS[CAT_SUBAGENT]}" font-size="10">'
-                    f'{_svg_escape(row.header)}</text></g>'
-                )
+                out.append(_linked_text_svg(
+                    link_class.get(row.title_tool_use_id, ""),
+                    group_tip.get(row.title_tool_use_id, ""),
+                    label_w + row.depth * indent_px + bar_inset, y + rh - 3,
+                    CAT_COLORS[CAT_SUBAGENT], row.header,
+                ))
             continue
 
         # Session summary banner: end-of-session stats (turns, sub-agents,
         # compactions, tokens, duration, cost). Spans the full width.
         if row.summary_text is not None:
-            band_x = label_w
-            band_w = width - band_x - 40
-            out.append(
-                f'<rect x="{band_x}" y="{y}" width="{band_w}" '
-                f'height="{rh}" fill="#2a2f3a" stroke="{_GRID}" stroke-width="0.5"/>'
-            )
-            weight = "normal" if row.summary_minor else "bold"
-            out.append(
-                f'<text x="{band_x + 8}" y="{y + 11}" '
-                f'fill="{_TITLE}" font-size="11" font-weight="{weight}">'
-                f'{_svg_escape(row.summary_text)}</text>'
-            )
+            out.append(_band_svg(label_w, width - 40, y, rh, row.summary_text,
+                                 not row.summary_minor))
             continue
 
         # Compaction divider: full-width band with a label.
         if row.compact is not None:
-            ev = row.compact
-            band_x = label_w
-            band_w = width - band_x - 40
-            cy = y + row_h / 2
-            token_line = (
-                f"{ev.pre_tokens:,} → {ev.post_tokens:,} tokens "
-                f"({100 * ev.post_tokens / max(ev.pre_tokens, 1):.0f}%)"
-                if ev.pre_tokens or ev.post_tokens else
-                "token counts unavailable"
-            )
-            tooltip = _svg_escape(
-                f"context compaction ({ev.trigger})\n"
-                f"{token_line}\n"
-                f"duration: {ev.duration_ms / 1000:.1f}s"
-            )
-            token_label = (
-                f"{ev.pre_tokens // 1000}k → {ev.post_tokens // 1000}k tok"
-                if ev.pre_tokens or ev.post_tokens else
-                "tokens n/a"
-            )
-            label = f"⌁ compact: {token_label} ({ev.duration_ms / 1000:.0f}s, {ev.trigger})"
-            out.append(
-                f'<g><title>{tooltip}</title>'
-                f'<line x1="{band_x}" y1="{cy:.1f}" x2="{band_x + band_w}" y2="{cy:.1f}" '
-                f'stroke="{compact_color}" stroke-width="1" stroke-dasharray="4,3"/>'
-                f'<text x="{band_x + 10}" y="{cy + 4:.1f}" '
-                f'fill="{compact_color}" font-size="10">{_svg_escape(label)}</text>'
-                f'</g>'
-            )
+            out.append(_compaction_svg(row.compact, label_w, width - 40, y + row_h / 2))
             continue
 
         # `gutter_x` is where the group guide line lives; bars start
@@ -4088,18 +4177,25 @@ def render_timeline_svg(sessions: list[Session]) -> str:
                 f'width="{width - bar_start - 40}" '
                 f'height="{row_h}" fill="{_ROW_ALT}"/>'
             )
-        label_fill = _TEXT_DIM if row.depth > 0 else _TEXT
+        # Labels of all sub-agent rows share one column left of the first
+        # guide line, so no label crosses a guide line of any depth.
+        label_fill = (_TEXT, _TEXT_DIM, _TEXT_DIMMER)[min(row.depth, 2)]
+        label_x = label_w + min(row.depth, 1) * indent_px - 5
+        time_tip = _turn_time_tip(row.turn) if row.turn is not None else ""
         out.append(
-            f'<text x="{gutter_x - 5}" y="{y + 11}" text-anchor="end" '
-            f'fill="{label_fill}">{_svg_escape(row.label)}</text>'
+            f'<g>{f"<title>{_svg_escape(time_tip)}</title>" if time_tip else ""}'
+            f'<text x="{label_x}" y="{y + 11}" text-anchor="end" '
+            f'fill="{label_fill}">{_svg_escape(row.label)}</text></g>'
         )
         x = float(bar_start)
         seg_gap = 2.0  # px gap between adjacent segments so equal-color blocks read separately
+        faded = ' fill-opacity="0.5"' if row.approx else ""
         for i, seg in enumerate(row.segments):
             w = max(seg.size / max_total * bar_w, 0.5)
             color = CAT_COLORS.get(seg.category, "#999")
+            approx_note = "\n≈ synthesized from a progress snapshot" if row.approx else ""
             tooltip = _svg_escape(
-                f"{seg.category}: {seg.size:,} {seg.unit}\n{seg.tooltip}"
+                f"{seg.tooltip}{approx_note}"
             )
             k = link_class.get(seg.tool_use_id) if seg.tool_use_id else None
             cls = f' class="{k}"' if k else ""
@@ -4107,36 +4203,39 @@ def render_timeline_svg(sessions: list[Session]) -> str:
             out.append(
                 f'<g{cls}><title>{tooltip}</title>'
                 f'<rect{outline} x="{x:.2f}" y="{y + 1}" width="{w:.2f}" '
-                f'height="{row_h - 2}" fill="{color}"/></g>'
+                f'height="{row_h - 2}" fill="{color}"{faded}/></g>'
             )
             x += w
             if i < len(row.segments) - 1:
                 x += seg_gap
-        # Text after the bar: the wake tag, then the title of the only
+        bar_end = x
+        if row.turn is not None:
+            pieces = [(p.category, p.ms / 1000 * _TIME_PX_PER_S, p.tooltip)
+                      for p in _time_pieces(row.turn)]
+            if sum(w for _, w, _ in pieces) >= _TIME_MIN_PX:
+                time_svg, time_end = _time_bar(bar_start, y + row_h / 2, pieces,
+                                               width - 40)
+                out.append(time_svg)
+                bar_end = max(bar_end, time_end)
+        # Text after the bars: the wake tag, then the title of the only
         # sub-agent this turn dispatched. About 6 px per char at size 10.
-        tx = x + 8
+        tx = bar_end + 8
         notes: list[tuple[str, str, str, str]] = []  # text, color, class, tooltip
         if row.wake is not None:
             mark, tag, tag_color, cls, tip = wake_mark(idx)
             out.append(mark)
             notes.append((tag, tag_color, cls, tip))
         if row.dispatch_note:
-            k = link_class.get(row.title_tool_use_id)
             notes.append((row.dispatch_note, CAT_COLORS[CAT_SUBAGENT],
-                          f' class="{k}"' if k else "",
+                          link_class.get(row.title_tool_use_id, ""),
                           group_tip.get(row.title_tool_use_id, "")))
         for text, color, cls, tip in notes:
-            out.append(
-                f'<g{cls}>{f"<title>{tip}</title>" if tip else ""}'
-                f'<text class="ht" x="{tx:.1f}" y="{y + 10.5}" fill="{color}" '
-                f'font-size="10">{_svg_escape(text)}</text></g>'
-            )
+            out.append(_linked_text_svg(cls, tip, f"{tx:.1f}", y + 10.5, color, text))
             tx += 6 * len(text) + 16
 
     # Grand total across all sessions.
     if len(sessions) > 1:
-        grand = {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0, "unclassified": 0,
-                 "output_partial": 0}
+        grand = _zero_tokens()
         grand_cost = 0.0
         for s in sessions:
             grand_cost += _session_total_cost(s)[0]
@@ -4150,17 +4249,7 @@ def render_timeline_svg(sessions: list[Session]) -> str:
             grand_text += f"   ${grand_cost:.2f}"
             if grand["unclassified"] > 0:
                 grand_text += " (main only)"
-        band_x = label_w
-        band_w = width - band_x - 40
-        out.append(
-            f'<rect x="{band_x}" y="{grand_y}" width="{band_w}" '
-            f'height="{row_h}" fill="#2a2f3a" stroke="{_GRID}" stroke-width="0.5"/>'
-        )
-        out.append(
-            f'<text x="{band_x + 8}" y="{grand_y + 11}" '
-            f'fill="{_TITLE}" font-size="11" font-weight="bold">'
-            f'{_svg_escape(grand_text)}</text>'
-        )
+        out.append(_band_svg(label_w, width - 40, grand_y, row_h, grand_text, True))
 
     out.append('</svg>')
     return "\n".join(out)
