@@ -41,15 +41,35 @@ const PLAN_MD: &str = include_str!("plan_md.md");
 /// one copy; a file names the files that its reader needs.
 ///
 /// The rules of the translation, for every prompt of the stage.
-const RULE_FILES: [(&str, &str); 3] = [
+const RULE_FILES: [(&str, &str); 2] = [
     (
         "translation_rules.md",
         include_str!("../prompts/translation_rules.md"),
     ),
-    ("safe_rust.md", include_str!("../prompts/safe_rust.md")),
     (
         "completion_gate.md",
         include_str!("../prompts/completion_gate.md"),
+    ),
+];
+/// The safety strategy of the run, the same two files in every run: the part of a translator
+/// (`safety.md`) and the part of the main agent (`safety_main.md`). Without safe_wrapper: safe
+/// forms inside the crate.
+const SAFETY_DEFAULT: [(&str, &str); 2] = [
+    ("safety.md", include_str!("../prompts/safety_default.md")),
+    (
+        "safety_main.md",
+        include_str!("../prompts/safety_main_default.md"),
+    ),
+];
+/// With safe_wrapper: the safe API wrapper design.
+const SAFETY_SAFE_WRAPPER: [(&str, &str); 2] = [
+    (
+        "safety.md",
+        include_str!("../prompts/safety_safe_wrapper.md"),
+    ),
+    (
+        "safety_main.md",
+        include_str!("../prompts/safety_main_safe_wrapper.md"),
     ),
 ];
 /// The main agent and the sub-agent roles.
@@ -73,23 +93,11 @@ const TAB2RUST_FILES: [(&str, &str); 2] = [
     ),
     ("tab2rust.md", include_str!("../prompts/tab2rust.md")),
 ];
-/// With safe_wrapper: the part of the main agent, an additional prompt file of the run.
-const SAFE_WRAPPER_MAIN: (&str, &str, &str) = (
-    "safe_wrapper_main.md",
-    "the safe API wrapper design of this run",
-    include_str!("../prompts/safe_wrapper_main.md"),
-);
-/// With safe_wrapper: the designer role and the part of a translator.
-const SAFE_WRAPPER_FILES: [(&str, &str); 2] = [
-    (
-        "safe_wrapper_designer.md",
-        include_str!("../prompts/safe_wrapper_designer.md"),
-    ),
-    (
-        "safe_wrapper_translator.md",
-        include_str!("../prompts/safe_wrapper_translator.md"),
-    ),
-];
+/// With safe_wrapper: the designer role.
+const SAFE_WRAPPER_DESIGNER: [(&str, &str); 1] = [(
+    "safe_wrapper_designer.md",
+    include_str!("../prompts/safe_wrapper_designer.md"),
+)];
 static SAFE_WRAPPER_RT: Dir = include_dir!("$CARGO_MANIFEST_DIR/safe_wrapper_rt/src");
 
 pub struct TranslateAgentic;
@@ -181,11 +189,7 @@ impl Kit {
                 return Ok(Kit::Harvest {
                     tab2rust: config.tab2rust,
                     safe_wrapper: config.safe_wrapper,
-                    additional: additional_prompts(
-                        config.tab2rust,
-                        config.safe_wrapper,
-                        config.tool_wishlist,
-                    ),
+                    additional: additional_prompts(config.tab2rust, config.tool_wishlist),
                 });
             }
             Profile::Vanilla => baseline::vanilla::stage,
@@ -298,17 +302,12 @@ fn post_process(
 /// The prompt files that the options of the run add for the main agent. `agent_runner` writes
 /// them and lists them in `run.md`. Each file of an option names the files of the option for the
 /// sub-agents.
-fn additional_prompts(
-    tab2rust: bool,
-    safe_wrapper: bool,
-    tool_wishlist: bool,
-) -> Vec<AdditionalPrompt> {
+fn additional_prompts(tab2rust: bool, tool_wishlist: bool) -> Vec<AdditionalPrompt> {
     let stage = AgentPhase::Translate.prompt_dir();
-    let options = [(tab2rust, TAB2RUST_MAIN), (safe_wrapper, SAFE_WRAPPER_MAIN)];
-    let mut files: Vec<AdditionalPrompt> = options
+    let mut files: Vec<AdditionalPrompt> = tab2rust
+        .then_some(TAB2RUST_MAIN)
         .into_iter()
-        .filter(|(on, _)| *on)
-        .map(|(_, (name, purpose, text))| AdditionalPrompt {
+        .map(|(name, purpose, text)| AdditionalPrompt {
             path: format!("{stage}/{name}"),
             purpose,
             text,
@@ -319,15 +318,22 @@ fn additional_prompts(
 }
 
 /// Writes the files of a HARVEST stage. Into `inputs/prompts/translate/`: the rules of the
-/// translation, and the prompt files of the main agent and of the roles; with tab2rust, its
-/// prompt files for the sub-agents and the skill (`agent_skills/tab2rust/`); with safe_wrapper,
-/// its prompt files for the sub-agents and the framework items (`safe_wrapper_rt/`), from which
-/// the designer copies the parts that its design uses. `agent_runner` writes the files of the
-/// options for the main agent ([`additional_prompts`]). Into the workspace: `PLAN.md`, the state
-/// file of the main agent, and `scout/`, where the scouts and the designer write their reports.
+/// translation, the safety strategy of the run, and the prompt files of the main agent and of
+/// the roles; with tab2rust, its prompt files for the sub-agents and the skill
+/// (`agent_skills/tab2rust/`); with safe_wrapper, the designer role and the framework items
+/// (`safe_wrapper_rt/`), from which the designer copies the parts that its design uses.
+/// `agent_runner` writes the files of the options for the main agent ([`additional_prompts`]).
+/// Into the workspace: `PLAN.md`, the state file of the main agent, and `scout/`, where the
+/// scouts and the designer write their reports.
 fn write_stage_files(case: &CaseDir, tab2rust: bool, safe_wrapper: bool) -> io::Result<()> {
     let stage = AgentPhase::Translate.prompt_dir();
     case.write_prompts(stage, &RULE_FILES)?;
+    let safety = if safe_wrapper {
+        &SAFETY_SAFE_WRAPPER
+    } else {
+        &SAFETY_DEFAULT
+    };
+    case.write_prompts(stage, safety)?;
     case.write_prompts(stage, &PLAN_FILES)?;
     if tab2rust {
         case.write_skill("tab2rust")?;
@@ -337,7 +343,7 @@ fn write_stage_files(case: &CaseDir, tab2rust: bool, safe_wrapper: bool) -> io::
         let rt = case.inputs().join("safe_wrapper_rt");
         fs::create_dir_all(&rt)?;
         SAFE_WRAPPER_RT.extract(&rt)?;
-        case.write_prompts(stage, &SAFE_WRAPPER_FILES)?;
+        case.write_prompts(stage, &SAFE_WRAPPER_DESIGNER)?;
     }
     fs::write(case.workspace().join("PLAN.md"), PLAN_MD)?;
     fs::create_dir_all(case.workspace().join("scout"))
@@ -618,35 +624,52 @@ pub(crate) mod tests {
                         "tab2rust={tab2rust} safe_wrapper={safe_wrapper}"
                     );
                     let files = agent_runner::prompt_check::load(&inputs).unwrap();
-                    // An option that is off leaves no word in the files of the run.
-                    for (on, words) in [
-                        (tab2rust, &["tab2rust"][..]),
-                        (safe_wrapper, &["safe_wrapper", "safe api", "wrapper"][..]),
+                    // A mode or an option leaves no word in the files of a run without it, and
+                    // no file says that a part of another file does not apply.
+                    for (absent, words) in [
+                        (!tab2rust, &["tab2rust"][..]),
+                        (
+                            !safe_wrapper,
+                            &["safe_wrapper", "safe api", "wrapper", "design.md"][..],
+                        ),
+                        (
+                            safe_wrapper,
+                            &["called before merge", "p.wrapping_add(n)", "safe_rust"][..],
+                        ),
+                        (true, &["does not apply"][..]),
                     ] {
-                        for (name, text) in files.iter().filter(|_| !on) {
+                        for (name, text) in files.iter().filter(|_| absent) {
                             let text = text.to_ascii_lowercase();
                             for word in words {
                                 assert!(!text.contains(word), "{name} reveals {word}");
                             }
                         }
                     }
+                    // The safety strategy has the same two files in each mode, which the files
+                    // of the stage name.
+                    for slot in ["translate/safety.md", "translate/safety_main.md"] {
+                        assert!(files.contains_key(slot), "{slot}");
+                    }
+                    assert_eq!(
+                        files.contains_key("translate/safe_wrapper_designer.md"),
+                        safe_wrapper
+                    );
                     // The options of the run are files of their own, and run.md lists the one
                     // of the main agent.
                     let run = &files["run.md"];
-                    for (on, option) in [(tab2rust, "tab2rust"), (safe_wrapper, "safe_wrapper")] {
-                        let main = format!("translate/{option}_main.md");
-                        assert_eq!(files.contains_key(&main), on, "{main}");
-                        assert_eq!(run.contains(&format!("inputs/prompts/{main}")), on);
-                        // The file of the main agent names the files of the sub-agents.
-                        let named: Vec<&String> = files
-                            .keys()
-                            .filter(|name| name.starts_with(&format!("translate/{option}")))
-                            .filter(|name| **name != main)
-                            .collect();
-                        assert_eq!(named.len(), if on { 2 } else { 0 }, "{option}");
-                        for name in named {
-                            assert!(files[&main].contains(&format!("inputs/prompts/{name}")));
-                        }
+                    assert!(!run.contains("inputs/prompts/translate/safety"));
+                    let main = "translate/tab2rust_main.md";
+                    assert_eq!(files.contains_key(main), tab2rust, "{main}");
+                    assert_eq!(run.contains(&format!("inputs/prompts/{main}")), tab2rust);
+                    // The file of the main agent names the files of the sub-agents.
+                    let named: Vec<&String> = files
+                        .keys()
+                        .filter(|name| name.starts_with("translate/tab2rust"))
+                        .filter(|name| *name != main)
+                        .collect();
+                    assert_eq!(named.len(), if tab2rust { 2 } else { 0 });
+                    for name in named {
+                        assert!(files[main].contains(&format!("inputs/prompts/{name}")));
                     }
                 });
             }
@@ -656,62 +679,77 @@ pub(crate) mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn each_reader_must_read_the_files_of_its_rules() {
-        with_stage_files(AgentKind::Claude, true, true, |case| {
-            let files = agent_runner::prompt_check::load(&case.inputs()).unwrap();
-            let rules = "translate/translation_rules.md";
-            let safe = "translate/safe_rust.md";
-            let gate = "translate/completion_gate.md";
-            let features = "cargo_features.md";
-            // The shared file of the study that the rule files of the stage name.
-            let spec = "output_spec.md";
-            for (entry, more) in [
-                (
-                    "translate/main.md",
-                    // The main agent also knows the task of its translators.
-                    &[rules, safe, gate, features, spec, "translate/translator.md"][..],
-                ),
-                ("translate/scout.md", &[features, spec][..]),
-                (
-                    "translate/translator.md",
-                    &[rules, safe, features, spec][..],
-                ),
-                ("translate/reviewer.md", &[rules, gate, features, spec][..]),
-                ("translate/safe_wrapper_designer.md", &[][..]),
-            ] {
-                let role: &[&str] = if entry == "translate/main.md" {
-                    &[MAIN_AGENT, SUBAGENT].concat()
-                } else {
-                    &SUBAGENT
-                };
-                assert_eq!(
-                    must_read(&files, entry),
-                    sorted(&[&EVERY_AGENT, role, more]),
-                    "{entry}"
-                );
-                // A role file names every file itself: a sub-agent does not follow a chain.
-                if entry != "translate/main.md" {
-                    let not_listed = agent_runner::prompt_check::not_listed(&files, entry);
-                    assert_eq!(not_listed, [""; 0], "{entry}");
+        for safe_wrapper in [false, true] {
+            with_stage_files(AgentKind::Claude, true, safe_wrapper, |case| {
+                let files = agent_runner::prompt_check::load(&case.inputs()).unwrap();
+                let rules = "translate/translation_rules.md";
+                let safety = "translate/safety.md";
+                let safety_main = "translate/safety_main.md";
+                let gate = "translate/completion_gate.md";
+                let features = "cargo_features.md";
+                // The shared file of the study that the rule files of the stage name.
+                let spec = "output_spec.md";
+                for (entry, more) in [
+                    (
+                        "translate/main.md",
+                        // The main agent also knows the task of its translators.
+                        &[
+                            rules,
+                            safety,
+                            safety_main,
+                            gate,
+                            features,
+                            spec,
+                            "translate/translator.md",
+                        ][..],
+                    ),
+                    ("translate/scout.md", &[features, spec][..]),
+                    (
+                        "translate/translator.md",
+                        &[rules, safety, features, spec][..],
+                    ),
+                    ("translate/reviewer.md", &[rules, gate, features, spec][..]),
+                    ("translate/safe_wrapper_designer.md", &[][..]),
+                ]
+                .into_iter()
+                .filter(|(entry, _)| safe_wrapper || !entry.contains("safe_wrapper"))
+                {
+                    let role: &[&str] = if entry == "translate/main.md" {
+                        &[MAIN_AGENT, SUBAGENT].concat()
+                    } else {
+                        &SUBAGENT
+                    };
+                    assert_eq!(
+                        must_read(&files, entry),
+                        sorted(&[&EVERY_AGENT, role, more]),
+                        "{entry}"
+                    );
+                    // A role file names every file itself: a sub-agent does not follow a chain.
+                    if entry != "translate/main.md" {
+                        let not_listed = agent_runner::prompt_check::not_listed(&files, entry);
+                        assert_eq!(not_listed, [""; 0], "{entry}");
+                    }
                 }
-            }
-            // The parts that an option adds to a role name no files of their own to read first.
-            for part in [
-                "translate/tab2rust_main.md",
-                "translate/tab2rust_scout.md",
-                "translate/tab2rust.md",
-                "translate/safe_wrapper_main.md",
-                "translate/safe_wrapper_translator.md",
-            ] {
-                assert_eq!(must_read(&files, part), [""; 0], "{part}");
-            }
-            // The main prompt names the role files.
-            for role in ["scout.md", "translator.md", "reviewer.md"] {
-                assert!(
-                    files["translate/main.md"]
-                        .contains(&format!("inputs/prompts/translate/{role}"))
-                );
-            }
-        });
+                // The parts that an option or the safety strategy adds to a role name no files of their
+                // own to read first.
+                for part in [
+                    "translate/tab2rust_main.md",
+                    "translate/tab2rust_scout.md",
+                    "translate/tab2rust.md",
+                    safety,
+                    safety_main,
+                ] {
+                    assert_eq!(must_read(&files, part), [""; 0], "{part}");
+                }
+                // The main prompt names the role files.
+                for role in ["scout.md", "translator.md", "reviewer.md"] {
+                    assert!(
+                        files["translate/main.md"]
+                            .contains(&format!("inputs/prompts/translate/{role}"))
+                    );
+                }
+            });
+        }
     }
 
     #[test]

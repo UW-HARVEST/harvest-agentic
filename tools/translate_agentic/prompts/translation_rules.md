@@ -17,8 +17,8 @@ to them.
   `nm -D` against the C build. Each export must be a real
   translation of its C function. An export whose body does not do what the C
   function does counts as missing, also when `nm -D` shows its name.
-- Inside the crate, write the safe forms of `inputs/prompts/translate/safe_rust.md`. Do not
-  relax the C ABI on exports.
+- Inside the crate, write Rust as `inputs/prompts/translate/safety.md` tells. Do not relax
+  the C ABI on exports.
 - Do not turn off clippy lints or the `unused_unsafe` warning for the whole crate
   (`#![allow(clippy::...)]`, `#![allow(unused_unsafe)]`).
 

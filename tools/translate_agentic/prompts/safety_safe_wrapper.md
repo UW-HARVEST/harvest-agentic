@@ -28,8 +28,7 @@ Rules:
 4. Implement the methods of `wrap` and the functions of `api` of your task as `DESIGN.md` and their
    doc comments describe. `src/wrap/rt/` holds the framework items. Use them, and never change
    them.
-5. Keep the signatures and the containers and views of the design. The section "Signatures"
-   of `inputs/prompts/translate/safe_rust.md` does not apply. When the design misses a
+5. Keep the signatures and the containers and views of the design. When the design misses a
    method or a signature does not work, add a method or function next to it. Never replace a
    container or a view.
 6. In your report, list your design changes with their C lines: new functions and methods, new

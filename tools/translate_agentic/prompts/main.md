@@ -4,7 +4,8 @@ Read these files first:
 
 - `inputs/prompts/main_agent.md`
 - `inputs/prompts/translate/translation_rules.md`
-- `inputs/prompts/translate/safe_rust.md`
+- `inputs/prompts/translate/safety.md`
+- `inputs/prompts/translate/safety_main.md`
 - `inputs/prompts/output_spec.md`
 - `inputs/prompts/translate/completion_gate.md`
 - `inputs/prompts/translate/translator.md` (the task of your translators: know it, do not do it)
@@ -54,8 +55,8 @@ decisions are the plan, the merges, the routing of build errors, and the cross-m
 | translator | `inputs/prompts/translate/translator.md` | Step 3: translates one subtask; also each fix of code |
 | reviewer | `inputs/prompts/translate/reviewer.md` | Step 4: checks the completion gate |
 
-The additional prompt files of this run (see `inputs/prompts/main_agent.md`) name more roles and
-more prompt files when this run uses them.
+`inputs/prompts/translate/safety_main.md` and the additional prompt files of this run (see
+`inputs/prompts/main_agent.md`) name more roles and more prompt files when this run uses them.
 
 ## Step 0: Know yourself, the limits, and the code
 
@@ -93,8 +94,8 @@ yourself: your context is for the plan and the build.
    ```
 
    The additional prompt files of this run can give more lines for the prompt of a scout. They
-   can also give more sub-agents to send in the same message as the scouts. Add these lines and
-   these sub-agents here.
+   and `inputs/prompts/translate/safety_main.md` can also give more sub-agents to send in the
+   same message as the scouts. Add these lines and these sub-agents here.
 
 4. Each scout writes `scout/REPORT_<n>.md` and replies with a codebase summary, proposed subtasks,
    and risks.
@@ -183,16 +184,16 @@ Subtask <Tn>: <name>.
 C files and functions: <list; give each C file as a path that starts with inputs/c_src/>.
 Rust files to write: <list>.
 Dependencies: <types, constants and signatures of other subtasks, or where to find them>.
-Called before merge: <the functions of this subtask that are not exported and that a subtask of the same batch or of an earlier batch calls: a list, "none", or "all non-static functions">.
 External dependencies: <the decision of PLAN.md for each one that the subtask uses, or "none">.
 Scout report sections: <sections of scout/REPORT_<n>.md>.
 Renaming macros: <the macros that rename its functions, from the scout reports, or "none">.
 Feature names: <from `cargo_features.py names`, or "none">.
 ```
 
-Add the lines that the additional prompt files of this run give for special subtasks (for example
-data tables). Use the same form, with the same prompt file, for a sub-agent that fixes code: give
-the files, the errors or the findings, and what to change.
+Add the lines that `inputs/prompts/translate/safety_main.md` gives, and the lines that the
+additional prompt files of this run give for special subtasks (for example data tables). Use the
+same form, with the same prompt file, for a sub-agent that fixes code: give the files, the errors
+or the findings, and what to change.
 
 Pre-inject dependencies into the sub-agent prompt. Before launching
 a sub-agent, think about what types, constants, or function signatures
@@ -200,10 +201,6 @@ it will need from other modules. Either include the relevant type definitions di
 sub-agent's prompt, or give it the section of `scout/REPORT_<n>.md` that it needs, or give it
 specific `grep` commands. When each sub-agent reads the same 500-line infrastructure file, each
 one uses thousands of tokens on the same input.
-
-The contract that you give to the translators does not fix how a function body is written,
-whether a function is `unsafe`, or the parameters of a function that is not exported:
-`inputs/prompts/translate/safe_rust.md` tells that ("The plan").
 
 ## Step 2: Plan the translation
 
@@ -247,7 +244,7 @@ Run `cargo build --release` and fix any errors until it compiles.
 If the project has Cargo features, also run the configuration builds of
 `inputs/prompts/cargo_features.md`, and fix them until they compile.
 Send a fix that is larger than a small build fix to a sub-agent.
-Then apply the machine fixes for casts of `inputs/prompts/translate/safe_rust.md`.
+`inputs/prompts/translate/safety_main.md` can add work for this step.
 
 When all subtasks are checked and every build is green, check the main points of the completion
 gate (`inputs/prompts/translate/completion_gate.md`) yourself: the `nm -D` comparison when the
