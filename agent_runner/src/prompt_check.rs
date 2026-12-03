@@ -80,8 +80,14 @@ impl PreparedAgent<'_> {
         let case = invocation.case;
         let shell = crate::agent_env::write_scripts(case.root())?;
         let env = invocation.environment(Some(&shell), &self.limits)?;
-        let started =
-            crate::start_stage(invocation, &self.routes, Some(&shell), &self.earlier, &env)?;
+        let started = crate::start_stage(
+            invocation,
+            &self.routes,
+            &self.efforts,
+            Some(&shell),
+            &self.earlier,
+            &env,
+        )?;
         let mut files = BTreeMap::new();
         for entry in given::list(case)? {
             let text = match entry.kind {
@@ -515,6 +521,7 @@ mod tests {
             timeout_secs: 1,
             model: None,
             subagent_model: None,
+            effort: crate::DEFAULT_EFFORT,
             teamclaude: true,
             extra_env: &env,
             output_log_path: None,
@@ -591,6 +598,7 @@ mod tests {
                             "CLAUDE_CODE_TMPDIR",
                             "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
                             "CLAUDE_CODE_SHELL_PREFIX",
+                            "CLAUDE_CODE_EFFORT_LEVEL",
                         ],
                         AgentKind::OpenCode => &["XDG_CONFIG_HOME"],
                     };
@@ -744,6 +752,7 @@ mod tests {
                 timeout_secs: 1,
                 model: None,
                 subagent_model: None,
+                effort: crate::DEFAULT_EFFORT,
                 teamclaude: true,
                 extra_env: &env,
                 output_log_path: None,

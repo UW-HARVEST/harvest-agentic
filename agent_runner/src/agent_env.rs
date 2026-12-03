@@ -3,10 +3,11 @@
 //! Both run every bash tool call as `harvest-shell -c <command>`: OpenCode
 //! through the `shell` of its project config, Claude Code through
 //! `CLAUDE_CODE_SHELL_PREFIX`. Each command then runs in
-//! its own systemd scope under `harvest.slice`, which caps the memory and swap
-//! of all harvest agent commands on the machine together. When they run out,
-//! the OOM killer stops the largest command, usually the runaway one, and the
-//! agent is told why; the agent and the host keep running.
+//! its own systemd scope under the slice of its run, which caps the memory and
+//! swap of all agent commands of the run together. Each run has its own slice,
+//! so the commands of one run do not take the memory of another. When they run
+//! out, the OOM killer stops the largest command, usually the runaway one, and
+//! the agent is told why; the agent and the host keep running.
 //!
 //! `harvest-sandbox` runs the command under a Landlock allowlist: the command
 //! reads the system files and the Rust toolchain, and writes only the case
@@ -25,17 +26,31 @@ const HARVEST_SHELL: &str = include_str!("agent_env/harvest-shell");
 const HARVEST_SHELL_INNER: &str = include_str!("agent_env/harvest-shell-inner");
 const HARVEST_SANDBOX: &str = include_str!("agent_env/harvest-sandbox");
 
-/// The slice `harvest-shell` puts every command in, and its limits.
-const SLICE: &str = "harvest.slice";
+/// The limits of the slice of a run: all agent commands of the run together.
 const SLICE_MEMORY_GIB: u32 = 5;
-const SLICE_SWAP_GIB: u32 = 10;
+const SLICE_SWAP_GIB: u32 = 5;
 
-/// The shared limits of the agent commands, for `run.md`.
-pub(crate) fn shared_limits() -> String {
-    format!("{SLICE_MEMORY_GIB} GiB of memory and {SLICE_SWAP_GIB} GiB of swap (`{SLICE}`)")
+/// The limits of the agent commands of a run, for `run.md`.
+pub(crate) fn run_limits() -> String {
+    format!("{SLICE_MEMORY_GIB} GiB of memory and {SLICE_SWAP_GIB} GiB of swap")
 }
 
-/// Whether [`install`] can set the shared limit: the systemd user manager answers. Changes
+/// The slice of the agent commands of the run in `case_root`: `harvest_` and the name of the
+/// case directory, with `_` for each character that is not an ASCII letter or digit.
+/// `harvest-shell` makes the same name from its own path. The name has no dash: systemd makes
+/// `a-b.slice` a child of `a.slice`, and the limits of a parent hold all its children
+/// together. The parent of each run slice is thus the root slice of the user manager, which
+/// has no limit.
+fn slice_name(case_root: &Path) -> String {
+    let case = case_root.file_name().unwrap_or_default().to_string_lossy();
+    let case: String = case
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    format!("harvest_{case}.slice")
+}
+
+/// Whether [`install`] can set the limits of a run: the systemd user manager answers. Changes
 /// nothing on the host.
 pub(crate) fn limit_available() -> bool {
     Command::new("systemctl")
@@ -44,48 +59,81 @@ pub(crate) fn limit_available() -> bool {
         .is_ok_and(|out| out.status.success())
 }
 
-/// What [`install`] does about the shared limits.
+/// What [`install`] does about the limits of the run.
 pub(crate) enum Limits {
-    /// A run: sets them on the host.
+    /// A run: sets them on the host, until the [`AgentShell`] is dropped.
     Set,
     /// A dry-run: changes nothing on the host. The value tells whether the host can set them
     /// ([`limit_available`]).
     Available(bool),
 }
 
-/// Writes the shell into `<case_dir>/agent_env/` and returns its path.
+/// The shell of the agent commands of a run. When the run set the limits of its slice, dropping
+/// it ends the slice: commands of the run that still run are stopped, and the limits are
+/// removed from the host. When a signal ends the run, the slice and its limits stay on the
+/// host until the systemd user manager stops.
+pub(crate) struct AgentShell {
+    pub(crate) path: PathBuf,
+    slice: Option<String>,
+}
+
+impl Drop for AgentShell {
+    fn drop(&mut self) {
+        let Some(slice) = &self.slice else {
+            return;
+        };
+        for action in ["stop", "revert"] {
+            match Command::new("systemctl")
+                .args(["--user", action, slice])
+                .output()
+            {
+                Ok(out) if out.status.success() => {}
+                Ok(out) => warn!(
+                    "systemctl --user {action} {slice}: {}",
+                    String::from_utf8_lossy(&out.stderr).trim()
+                ),
+                Err(e) => warn!("systemctl --user {action} {slice}: {e}"),
+            }
+        }
+    }
+}
+
+/// Writes the shell into `<case_dir>/agent_env/` and returns it.
 /// `None` when the slice limits cannot be set: commands then run unlimited.
-pub(crate) fn install(case_root: &Path, limits: Limits) -> Option<PathBuf> {
+pub(crate) fn install(case_root: &Path, limits: Limits) -> Option<AgentShell> {
     try_install(case_root, limits)
         .inspect_err(|e| warn!("Agent commands run without memory limits: {e}"))
         .ok()
 }
 
-fn try_install(case_root: &Path, limits: Limits) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    let shell = write_scripts(case_root)?;
+fn try_install(case_root: &Path, limits: Limits) -> Result<AgentShell, Box<dyn std::error::Error>> {
+    let path = write_scripts(case_root)?;
     let dir = case_root.join("agent_env");
-    match limits {
+    let slice = match limits {
         Limits::Set => {
+            let slice = slice_name(case_root);
             let output = Command::new("systemctl")
-                .args(["--user", "set-property", "--runtime", SLICE])
+                .args(["--user", "set-property", "--runtime", &slice])
                 .arg(format!("MemoryMax={SLICE_MEMORY_GIB}G"))
                 .arg(format!("MemorySwapMax={SLICE_SWAP_GIB}G"))
                 .output()?;
             if !output.status.success() {
                 return Err(String::from_utf8_lossy(&output.stderr).trim().into());
             }
+            info!("Agent commands run in {slice}");
+            Some(slice)
         }
-        Limits::Available(true) => {}
+        Limits::Available(true) => None,
         Limits::Available(false) => {
             return Err("the systemd user manager does not answer".into());
         }
-    }
+    };
     log_sandbox(&dir.join("harvest-sandbox"));
-    Ok(shell)
+    Ok(AgentShell { path, slice })
 }
 
 /// The command that runs `script` as an agent command of the run in `case_root` runs: under the
-/// shared memory limit and the file allowlist of the case directory. It writes the scripts of
+/// memory limit of the run and the file allowlist of the case directory. It writes the scripts of
 /// `agent_env/` again, so a change that the agent made to them has no effect. A hook of a
 /// baseline arm uses it for a program that works on files of the agent. Without the systemd
 /// user manager the command has the allowlist and no memory limit.
@@ -179,6 +227,36 @@ mod tests {
         assert!(!other.path().join("marker").exists());
         // The shell of the agent commands starts the script in the same way.
         assert!(HARVEST_SHELL_INNER.contains("python3 -I \"$here/harvest-sandbox\""));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn the_shell_puts_a_command_in_the_slice_of_its_run() {
+        let root = crate::case_dir::large_temp_dir();
+        let case = tempfile::Builder::new()
+            .prefix(".a-b.c")
+            .tempdir_in(&root)
+            .unwrap();
+        let shell = write_scripts(case.path()).unwrap();
+        // A systemd-run that only prints its arguments.
+        let bin = case.path().join("bin");
+        fs::create_dir(&bin).unwrap();
+        let fake = bin.join("systemd-run");
+        fs::write(&fake, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let out = Command::new(&shell)
+            .args(["-c", "true"])
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        let slice = slice_name(case.path());
+        assert!(
+            slice.starts_with("harvest__a_b_c") && !slice.contains('-'),
+            "{slice}"
+        );
+        let args = String::from_utf8_lossy(&out.stdout);
+        assert!(args.contains(&format!("\n--slice={slice}\n")), "{args}");
     }
 
     #[test]

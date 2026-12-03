@@ -42,7 +42,7 @@ whenever you are unsure — do not work from memory.
 |---|---|---|
 | surface | `inputs/prompts/verify/surface.md` | Step 2: writes one surface file, or does the cfg completeness check |
 | tester | `inputs/prompts/verify/tester.md` | Step 3: writes the tests of one group of entry points |
-| fixer | `inputs/prompts/verify/fixer.md` | each fix of the Rust code: a divergence, or a missing entry of `SYMBOLS.md` |
+| fixer | `inputs/prompts/verify/fixer.md` | each fix of the Rust code or of a test: a divergence, a missing entry of `SYMBOLS.md`, or a test that does not build |
 | reviewer | `inputs/prompts/verify/reviewer.md` | the completion gate: the final review |
 
 ## Step 0: Read PLAN.md FIRST
@@ -120,7 +120,7 @@ are only in the prompt files.
    ```
    Read inputs/prompts/verify/fixer.md and do the task in it.
    Checkout: <wt/<name> (branch <name>), or the current directory>.
-   Problem: <the hypothesis H<N>, the test or the inputs that show it, the C result and the Rust result>.
+   Problem: <the hypothesis H<N> or the build error, the test or the inputs that show it, the C result and the Rust result>.
    Suspected files and functions: <list, or "not known">.
    More prompt files: <the method prompt files of this run, when the fixer must build or run tests>.
    ```
@@ -146,10 +146,11 @@ After the first actions of `inputs/prompts/main_agent.md`:
 
 Before you write any test, produce two files in the working directory.
 `SYMBOLS.md` is the test plan: the tests cover its entry points, and the
-completion gate checks them. Build the C reference and the Rust artifacts first: the
-library `.so` and the executable, for each kind the program has. Run the two
-executables on the same few inputs: such a smoke test finds gross divergences
-before any test exists. Generate
+completion gate checks them. Build the C reference, the Rust artifacts and the test binary
+first: the library `.so` and the executable, for each kind the program has, and the test binary
+that the method prompt file names, so that the testers can build and run their tests. Run
+the two executables on the same few inputs: such a smoke test finds gross divergences before any
+test exists. Generate
 each file with a separate sub-agent. Each sub-agent reads `inputs/c_src` and the
 built artifacts, and writes exactly one file. Its prompt has this form:
 
@@ -181,10 +182,9 @@ cannot be tested are yours: write them in `SYMBOLS.md` from the replies of the t
 
 ## Step 3: Test and fix
 
-The method prompt file of this run tells how you build both sides, where you write the tests, and
-how you run them. `inputs/prompts/run.md` lists it with the additional prompt files for the main
-agent. Do what it tells. Name the method prompt files of this run in the prompt of each sub-agent
-that builds or runs tests.
+The method prompt file of this run tells how you build both sides, where the tests are, and how
+you run them. `inputs/prompts/run.md` lists it with the additional prompt files for the main
+agent. Do what it tells.
 
 Give the writing of the tests to tester sub-agents. Split the entry points of `SYMBOLS.md` into
 groups of related entry points, for example an area of the API or a family of commands, and send
@@ -199,8 +199,9 @@ Test file: <a new file name for the tests of this part>.
 More prompt files: <the method prompt files of this run>.
 ```
 
-Merge the branch of each tester. Log each divergence that a surface sub-agent, a tester or a
-fixer reports as a hypothesis, and send it to a fixer.
+For each tester and each fixer that returns, merge its branch, build the tests, and run the
+tests of its group. Send each build error to a fixer. Log each failing test, and each divergence
+that a surface sub-agent, a tester or a fixer reports, as a hypothesis, and send it to a fixer.
 
 ## Completion gate
 

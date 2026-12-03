@@ -21,11 +21,14 @@ memory_scope_launcher() {
     echo "${0##*/}: systemd-run is unavailable; use an external cgroup/container and explicitly set $switch_name=0 (see README.md)" >&2
     return 2
   fi
-  # Inside an agent command, stay in harvest.slice, under the memory limit all
-  # harvest agent commands share (agent_runner's agent_env).
-  local slice=()
-  if [[ $(cut -d: -f3 /proc/self/cgroup) == */harvest.slice/* ]]; then
-    slice=(--slice=harvest.slice)
+  # Stay in the slice of the user manager that holds the current command. For an
+  # agent command, that is the slice of its run, under the memory limit that all
+  # agent commands of the run share (agent_runner's agent_env).
+  local parent slice=()
+  parent="$(cut -d: -f3 /proc/self/cgroup)"
+  parent="${parent%/*}"
+  if [[ $parent == */user@*.service/*.slice ]]; then
+    slice=(--slice="${parent##*/}")
   fi
   # Failure to create the scope stops the run; never retry the binary unbounded.
   # A user manager can exist on systems without a delegated memory controller;

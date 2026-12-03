@@ -103,6 +103,7 @@ impl Tool for QualityAgentic {
             timeout_secs: config.timeout_secs,
             model: config.model.as_deref(),
             subagent_model: config.subagent_model.as_deref(),
+            effort: &config.effort,
             teamclaude: context.config.teamclaude,
             extra_env: &config.env,
             output_log_path: config.output_log_path.as_deref(),
@@ -334,6 +335,13 @@ pub struct Config {
     /// same format as `model`. If absent, the sub-agents use the main model.
     pub subagent_model: Option<String>,
 
+    /// Reasoning effort of the main agent and of every sub-agent: `low`, `medium`, `high`,
+    /// `xhigh` or `max`. On Claude Code it replaces the effort in the settings of the user. On
+    /// OpenCode it selects the variant of each model with this level, else the nearest higher
+    /// one, else the nearest lower one.
+    #[serde(default = "agent_runner::default_effort")]
+    pub effort: String,
+
     /// Extra environment variables to inject into the agent process.
     #[serde(default, skip_serializing)]
     pub env: HashMap<String, String>,
@@ -467,6 +475,7 @@ mod tests {
             timeout_secs: 1,
             model: None,
             subagent_model: None,
+            effort: agent_runner::DEFAULT_EFFORT,
             teamclaude: true,
             extra_env: &env,
             output_log_path: None,

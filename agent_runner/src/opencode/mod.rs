@@ -14,13 +14,15 @@ use crate::{
 };
 
 mod config;
+mod effort;
 mod export;
 mod registry;
 mod routing;
 
 pub(crate) use config::{MASKED, PROJECT_DIR, write_project};
+pub(crate) use effort::ModelEffort;
 pub(crate) use export::export_opencode_sessions;
-pub(crate) use registry::{load_registry_limits, output_cap};
+pub(crate) use registry::{load_registry, output_cap};
 pub(crate) use routing::{Route, take_routes};
 
 impl AgentPhase {
@@ -50,11 +52,12 @@ pub(crate) fn invoke_opencode(
     env: &[EnvVar],
 ) -> Result<ExitStatus, Box<dyn std::error::Error>> {
     info!(
-        "Invoking OpenCode {} agent (profile={}, model={}, subagent_model={}, timeout={}s, extra_env={} vars)",
+        "Invoking OpenCode {} agent (profile={}, model={}, subagent_model={}, effort={}, timeout={}s, extra_env={} vars)",
         invocation.phase.label(),
         invocation.arm.profile(),
         invocation.model.unwrap_or("(cli default)"),
         invocation.subagent_model.unwrap_or("(main model)"),
+        invocation.effort,
         invocation.timeout_secs,
         invocation.extra_env.len()
     );

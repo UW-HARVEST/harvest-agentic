@@ -4,6 +4,7 @@ use std::fs;
 use std::path::Path;
 use tracing::warn;
 
+use super::effort::ModelEffort;
 use super::registry::{parse_opencode_model, run_opencode_models};
 use super::routing::{self, Route};
 use crate::{AgentInvocation, Arm, CaseDir, command_stdout};
@@ -82,6 +83,8 @@ struct OpenCodeProjectOptions<'a> {
     subagent_model: Option<&'a str>,
     /// The OpenRouter routes of the run's models (see `routing`).
     routes: &'a [Route<'a>],
+    /// The effort of the run for each model (see `effort`).
+    efforts: &'a [ModelEffort],
     /// The custom-provider definitions of the run's models (see
     /// `custom_provider_stages`).
     staged_providers: &'a [(String, serde_json::Value)],
@@ -93,6 +96,7 @@ struct OpenCodeProjectOptions<'a> {
 pub(crate) fn write_project(
     invocation: &AgentInvocation<'_>,
     routes: &[Route<'_>],
+    efforts: &[ModelEffort],
     shell: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     write_opencode_agent(
@@ -108,6 +112,7 @@ pub(crate) fn write_project(
         invocation.model,
         invocation.subagent_model,
         routes,
+        efforts,
         shell,
     )
 }
@@ -126,6 +131,7 @@ fn write_opencode_agent(
     model: Option<&str>,
     subagent_model: Option<&str>,
     routes: &[Route<'_>],
+    efforts: &[ModelEffort],
     shell: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let work_dir = case.workspace();
@@ -149,6 +155,7 @@ fn write_opencode_agent(
             &OpenCodeProjectOptions {
                 subagent_model,
                 routes,
+                efforts,
                 staged_providers: &staged,
                 shell,
             },
@@ -220,14 +227,13 @@ fn write_opencode_agent(
 fn opencode_project_config(case_root: &Path, options: &OpenCodeProjectOptions<'_>) -> String {
     let tempdir_pattern = format!("{}/**", case_root.display());
     let session_id = routing::session_id(case_root);
-    let provider_block =
-        match opencode_provider_config(options.routes, &session_id, options.staged_providers) {
-            Some(value) => format!(
-                ",\n  \"provider\": {}",
-                serde_json::to_string(&value).expect("provider block serializes to JSON"),
-            ),
-            None => String::new(),
-        };
+    let provider_block = match opencode_provider_config(options, &session_id) {
+        Some(value) => format!(
+            ",\n  \"provider\": {}",
+            serde_json::to_string(&value).expect("provider block serializes to JSON"),
+        ),
+        None => String::new(),
+    };
     let agent_block = options
         .subagent_model
         .map(|sub| {
@@ -271,24 +277,35 @@ fn opencode_project_config(case_root: &Path, options: &OpenCodeProjectOptions<'_
 }
 
 /// The `provider` section for the run's models: the staged custom providers,
-/// then the OpenRouter routes, with `session_id` as their sticky routing key.
-/// A route goes into the model options of a staged `openrouter` entry, so a
-/// user definition of the built-in provider stays in effect.
+/// then the OpenRouter routes, with `session_id` as their sticky routing key,
+/// then the options of the effort of each model.
+/// A route or an effort goes into the model options of a staged entry, so a
+/// user definition of the provider stays in effect.
 fn opencode_provider_config(
-    routes: &[Route<'_>],
+    options: &OpenCodeProjectOptions<'_>,
     session_id: &str,
-    staged_providers: &[(String, serde_json::Value)],
 ) -> Option<serde_json::Value> {
     let mut providers: serde_json::Map<String, serde_json::Value> =
-        staged_providers.iter().cloned().collect();
-    for route in routes {
-        let openrouter = providers
-            .entry("openrouter")
+        options.staged_providers.iter().cloned().collect();
+    let route_options = options
+        .routes
+        .iter()
+        .map(|route| ("openrouter", route.model_id, route.options(session_id)));
+    let effort_options = options.efforts.iter().map(|effort| {
+        (
+            effort.provider.as_str(),
+            effort.model_id.as_str(),
+            effort.options.clone(),
+        )
+    });
+    for (provider, model_id, values) in route_options.chain(effort_options) {
+        let provider = providers
+            .entry(provider)
             .or_insert_with(|| serde_json::json!({}));
         // Indexing a missing key adds it, as an object.
-        let options = &mut openrouter["models"][route.model_id]["options"];
-        for (key, value) in route.options(session_id) {
-            options[key.as_str()] = value;
+        let model_options = &mut provider["models"][model_id]["options"];
+        for (key, value) in values {
+            model_options[key.as_str()] = value;
         }
     }
     (!providers.is_empty()).then_some(serde_json::Value::Object(providers))
@@ -595,6 +612,56 @@ mod tests {
     }
 
     #[test]
+    fn opencode_project_config_adds_effort_next_to_route() {
+        let routes = [Route {
+            model_id: "deepseek/deepseek-v4.1-flash-1017",
+            only: Some(vec!["alibaba"]),
+        }];
+        let effort = |provider: &str, model_id: &str, options: serde_json::Value| ModelEffort {
+            provider: provider.to_string(),
+            model_id: model_id.to_string(),
+            variant: "high".to_string(),
+            options: options.as_object().unwrap().clone(),
+        };
+        let efforts = [
+            effort(
+                "openrouter",
+                "deepseek/deepseek-v4.1-flash-1017",
+                serde_json::json!({ "reasoning": { "effort": "high" } }),
+            ),
+            effort(
+                "opencode-go",
+                "glm-5.3",
+                serde_json::json!({ "reasoningEffort": "high" }),
+            ),
+        ];
+        let raw = opencode_project_config(
+            Path::new("/tmp/.tmpAbc123"),
+            &OpenCodeProjectOptions {
+                routes: &routes,
+                efforts: &efforts,
+                ..Default::default()
+            },
+        );
+        let config: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            config
+                .pointer("/provider/openrouter/models/deepseek~1deepseek-v4.1-flash-1017/options"),
+            Some(&serde_json::json!({
+                "session_id": "harvest-tmpAbc123",
+                "provider": { "only": ["alibaba"] },
+                "reasoning": { "effort": "high" }
+            }))
+        );
+        assert_eq!(
+            config.pointer("/provider/opencode-go"),
+            Some(&serde_json::json!({
+                "models": { "glm-5.3": { "options": { "reasoningEffort": "high" } } }
+            }))
+        );
+    }
+
+    #[test]
     fn opencode_project_config_sets_subagent_model() {
         let case_root = Path::new("/tmp/.tmpAbc123");
         let raw = opencode_project_config(
@@ -720,6 +787,7 @@ mod tests {
             None,
             None,
             &[],
+            &[],
             None,
         )
         .unwrap();
@@ -774,6 +842,7 @@ mod tests {
             },
             None,
             None,
+            &[],
             &[],
             None,
         )

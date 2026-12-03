@@ -224,6 +224,7 @@ impl Kit {
             timeout_secs: config.timeout_secs,
             model: config.model.as_deref(),
             subagent_model: config.subagent_model.as_deref(),
+            effort: &config.effort,
             teamclaude,
             extra_env: &config.env,
             output_log_path: config.output_log_path.as_deref(),
@@ -366,6 +367,13 @@ pub struct Config {
     /// Default model of the sub-agents that the main agent dispatches, in the
     /// same format as `model`. If absent, the sub-agents use the main model.
     pub subagent_model: Option<String>,
+
+    /// Reasoning effort of the main agent and of every sub-agent: `low`, `medium`, `high`,
+    /// `xhigh` or `max`. On Claude Code it replaces the effort in the settings of the user. On
+    /// OpenCode it selects the variant of each model with this level, else the nearest higher
+    /// one, else the nearest lower one.
+    #[serde(default = "agent_runner::default_effort")]
+    pub effort: String,
 
     /// Give the scouts and the translation sub-agents the tab2rust skill
     /// (`agent_skills/tab2rust/`): scout 1 finds the C data tables, and the sub-agents generate

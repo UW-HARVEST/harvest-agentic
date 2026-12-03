@@ -4,6 +4,9 @@ project(harvest_verify_env C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 99)
+# compile_commands.json in the build directory: check_compile.py takes the
+# compile command of the test files from it.
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # Use ccache when present.
 find_program(CCACHE_PROGRAM ccache)

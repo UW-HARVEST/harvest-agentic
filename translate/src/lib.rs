@@ -193,7 +193,7 @@ mod tests {
         config.stages = vec![Stage::Translate, Stage::Verify];
         config.tools.insert(
             "verify_fix_agentic".to_owned(),
-            serde_json::json!({"fuzz": false, "env": {"KEY": "secret"}}),
+            serde_json::json!({"fuzz": false, "effort": "high", "env": {"KEY": "secret"}}),
         );
         let value = effective_config(&config).unwrap();
         let tools = value["tools"].as_object().unwrap();
@@ -204,6 +204,8 @@ mod tests {
         // Defaults filled in, overrides kept, secrets left out.
         assert_eq!(tools["translate_agentic"]["tab2rust"], true);
         assert_eq!(tools["verify_fix_agentic"]["fuzz"], false);
+        assert_eq!(tools["translate_agentic"]["effort"], "medium");
+        assert_eq!(tools["verify_fix_agentic"]["effort"], "high");
         assert!(tools["verify_fix_agentic"].get("env").is_none());
         assert_eq!(value["agentic_agent"], "opencode");
         assert_eq!(value["teamclaude"], true);

@@ -53,14 +53,11 @@ without the hard limit.
 When running inside an already memory-limited container/cgroup without a user
 manager, explicitly set `FUZZ_HARD_LIMIT_MB=0` to use that external protection.
 This prints a warning and retains the FuzzTest RSS limit and timeouts. Do not
-use this override on an unbounded host. Do not substitute `ulimit -v`: it limits
-virtual address space and conflicts with ASan shadow mappings. The campaign
-binary uses ASan. The unit-test binary does not, so `run_tests.sh` can use
-`ulimit -v`.
+use this override on an unbounded host.
 
-Record budget increases and their reasons in `HYPOTHESES.md`. Investigate
-unexpected growth before raising limits: small inputs can expand into large
-outputs, and contexts or retained state can accumulate across iterations.
+Record budget increases and their reasons in `HYPOTHESES.md`. Before you raise
+a limit, make the inputs of the property smaller: small inputs can expand into
+large outputs, and contexts or retained state can accumulate across iterations.
 
 Each run creates a unique `verify_env/fuzz-artifacts/Suite.Property.*/` directory:
 

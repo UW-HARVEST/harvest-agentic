@@ -1,26 +1,34 @@
-//! Model limits from the OpenCode model registry (`opencode models --verbose`).
+//! Model limits and reasoning variants from the OpenCode model registry
+//! (`opencode models --verbose`).
 
 use std::process::Command;
-use tracing::info;
+use tracing::{info, warn};
 
+use super::effort::{ModelEffort, model_effort};
 use crate::AgentInvocation;
 use crate::prompt::{ModelLimits, RegistryLimits};
 
-/// The registry limits of the run's models: one lookup per model, read once
-/// per stage. A model left to the CLI default has no entry.
-pub(crate) fn load_registry_limits(
+/// The registry limits of the run's models, and the effort of the run for each model (see
+/// `effort`): one lookup per model, read once per stage. A model left to the CLI default has no
+/// entry, and no effort.
+pub(crate) fn load_registry(
     invocation: &AgentInvocation<'_>,
-) -> Result<RegistryLimits, Box<dyn std::error::Error>> {
-    Ok(RegistryLimits {
-        main: invocation
-            .model
-            .map(load_opencode_model_limits)
-            .transpose()?,
-        subagent: invocation
-            .subagent_model
-            .map(load_opencode_model_limits)
-            .transpose()?,
-    })
+) -> Result<(RegistryLimits, Vec<ModelEffort>), Box<dyn std::error::Error>> {
+    let mut efforts = Vec::new();
+    let mut load = |model: &str| -> Result<ModelLimits, Box<dyn std::error::Error>> {
+        let (limits, entry) = load_opencode_model(model)?;
+        efforts.extend(model_effort(model, &entry, invocation.effort));
+        Ok(limits)
+    };
+    if invocation.model.is_none() {
+        warn!(
+            "OpenCode runs on the model of its configuration: the effort {} is not applied to it",
+            invocation.effort
+        );
+    }
+    let main = invocation.model.map(&mut load).transpose()?;
+    let subagent = invocation.subagent_model.map(&mut load).transpose()?;
+    Ok((RegistryLimits { main, subagent }, efforts))
 }
 
 /// OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX (opencode#29363 workaround).
@@ -35,26 +43,27 @@ pub(crate) fn output_cap(limits: &RegistryLimits) -> Option<u64> {
     }
 }
 
-fn load_opencode_model_limits(model: &str) -> Result<ModelLimits, Box<dyn std::error::Error>> {
+/// The limits of `model` and its registry entry.
+fn load_opencode_model(
+    model: &str,
+) -> Result<(ModelLimits, serde_json::Value), Box<dyn std::error::Error>> {
     let (provider, metadata_id) = parse_opencode_model(model)?;
     let provider_output = run_opencode_models(Some(&provider))?;
-    if let Some(limits) =
-        extract_model_limits_from_output(&provider_output, &provider, &metadata_id)
-    {
+    if let Some(found) = extract_model_from_output(&provider_output, &provider, &metadata_id) {
         info!(
             "Resolved OpenCode model limits from provider listing (provider={provider}, id={metadata_id}): context={}, output={:?}",
-            limits.context, limits.output,
+            found.0.context, found.0.output,
         );
-        return Ok(limits);
+        return Ok(found);
     }
 
     let all_output = run_opencode_models(None)?;
-    if let Some(limits) = extract_model_limits_from_output(&all_output, &provider, &metadata_id) {
+    if let Some(found) = extract_model_from_output(&all_output, &provider, &metadata_id) {
         info!(
             "Resolved OpenCode model limits from global listing (provider={provider}, id={metadata_id}): context={}, output={:?}",
-            limits.context, limits.output,
+            found.0.context, found.0.output,
         );
-        return Ok(limits);
+        return Ok(found);
     }
 
     Err(format!(
@@ -100,11 +109,13 @@ pub(super) fn run_opencode_models(
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-fn extract_model_limits_from_output(
+/// The limits and the entry of the model `expected_provider`/`expected_id` in the output of
+/// `opencode models --verbose`.
+fn extract_model_from_output(
     output: &str,
     expected_provider: &str,
     expected_id: &str,
-) -> Option<ModelLimits> {
+) -> Option<(ModelLimits, serde_json::Value)> {
     let mut buf: Vec<String> = Vec::new();
     let mut collecting = false;
     let mut brace_depth: i32 = 0;
@@ -136,7 +147,7 @@ fn extract_model_limits_from_output(
                                 continue;
                             };
                             let output = registry_output_limit(limit);
-                            return Some(ModelLimits { context, output });
+                            return Some((ModelLimits { context, output }, value));
                         }
                     }
                 }
@@ -172,7 +183,7 @@ fn extract_model_limits_from_output(
                 continue;
             };
             let output = registry_output_limit(limit);
-            return Some(ModelLimits { context, output });
+            return Some((ModelLimits { context, output }, value));
         }
     }
 
@@ -194,6 +205,14 @@ mod tests {
 
     fn limits(context: u64, output: Option<u64>) -> ModelLimits {
         ModelLimits { context, output }
+    }
+
+    fn extract_model_limits_from_output(
+        output: &str,
+        provider: &str,
+        id: &str,
+    ) -> Option<ModelLimits> {
+        extract_model_from_output(output, provider, id).map(|(limits, _)| limits)
     }
 
     #[test]

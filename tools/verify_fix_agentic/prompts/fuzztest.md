@@ -1,10 +1,9 @@
 # Property-based fuzzing with FuzzTest
 
-This file adds to `inputs/prompts/verify/method_gtest.md`. Name it in the prompt of each sub-agent
-that writes or runs tests, and in the prompt of the reviewer. The item that this file adds to the
-completion gate is a duty of the main agent. A sub-agent does only the part of this file that its
-task message gives. A tester writes the `FUZZ_TEST`s of its part, and
-runs a campaign of each of them.
+This file adds to `inputs/prompts/verify/method_gtest.md`. Name it in the prompt of each tester,
+fixer and reviewer. A tester writes the `FUZZ_TEST`s of its part. Only the main agent runs
+campaigns, and the item that this file adds to the completion gate is its duty. A sub-agent does
+only the part of this file that its task message gives.
 
 `verify_env/` is also set up for FuzzTest,
 a property-based, coverage-guided fuzzing layer that runs on top of GoogleTest.
@@ -84,6 +83,9 @@ Choosing domains — describe *what inputs are legal*, do not filter after the f
 - Dependent parameters (the legal range of one parameter depends on the value
   of another): wrap them in a
   struct and build it with `fuzztest::StructOf` / `fuzztest::FlatMap`.
+- Sizes: bound the input size, the output expansion and the work for each input, so that an
+  input stays far below the time and memory limits of a campaign. Free the contexts of both
+  sides on every iteration, also on the error paths.
 - Avoid `fuzztest::Filter` over a low-acceptance predicate — most inputs get
   discarded and the campaign wastes its budget. Generate structured values directly.
 - Seeds: a domain alone rarely produces the inputs that the code treats
@@ -117,49 +119,45 @@ Two build modes (use separate build directories — do not toggle the flag in pl
   Run this from the project directory. `verify_env/README_fuzz.md` describes budgets,
   environment overrides, system prerequisites, and saved artifacts.
 
-Running discipline — a `FUZZ_TEST` is not exercised until you run a real
+Running discipline of the main agent — a `FUZZ_TEST` is not exercised until you run a real
 campaign:
 
-- Run one campaign with `verify_env/run_fuzz.sh Suite.Property`. Run two or more with
-  `verify_env/run_fuzz_all.py` (see its `--help`), which runs them at the same time. Do not
-  write your own loop of `run_fuzz.sh` calls.
+- When the tests of a group pass, build with `verify_env/build_fuzz.sh`, and run the campaigns
+  of the properties of the groups whose tests pass with `verify_env/run_fuzz_all.py` (see its
+  `--help`). Do not write your own loop of `run_fuzz.sh` calls.
 - `run_fuzz_all.py` chooses how many campaigns run at once. Start it without `--jobs`. When
-  that goes wrong (campaigns
-  killed for memory, a very slow machine, or too few campaigns for the machine), set the number
-  with `--jobs N` from the resources in `inputs/prompts/run.md` and in its output. Record N and
-  the reason in HYPOTHESES.md.
-- Adjust budgets in the configuration block at the top of `run_fuzz.sh`
-  or through its environment variables. The main agent records the effective budgets, the
-  changes and the reasons in HYPOTHESES.md. A sub-agent reports them in its reply. Do not bypass
-  resource limits to make an OOM disappear. Set `FUZZ_HARD_LIMIT_MB=0` only in the case that
-  `verify_env/README_fuzz.md` gives: an outside container or cgroup already limits the memory.
-- OOM, timeout, signal termination, or a failed launcher is an incomplete
-  campaign. Keep the log and file reproducer under
-  `verify_env/fuzz-artifacts/`. See `verify_env/README_fuzz.md` for execution details.
+  that goes wrong (campaigns killed for memory, a very slow machine, or too few campaigns for
+  the machine), set the number with `--jobs N` from the resources in `inputs/prompts/run.md` and
+  in its output. Record N and the reason in HYPOTHESES.md.
+- Adjust budgets in the configuration block at the top of `run_fuzz.sh` or through its
+  environment variables. Record the effective budgets, the changes and the reasons in
+  HYPOTHESES.md. Do not bypass resource limits to make an OOM disappear. Set
+  `FUZZ_HARD_LIMIT_MB=0` only in the case that `verify_env/README_fuzz.md` gives: an outside
+  container or cgroup already limits the memory.
+- OOM, timeout, signal termination, or a failed launcher is an incomplete campaign (see
+  "Failures that are not divergences" of `inputs/prompts/verify/verify_rules.md`). Keep the log
+  and file reproducer under `verify_env/fuzz-artifacts/`. See `verify_env/README_fuzz.md` for execution details.
 - A unit-test run (`verify_env/run_tests.sh`) only samples each
   `FUZZ_TEST` for about a second with no coverage feedback — a smoke check, not
   fuzzing. It will catch shallow divergences but never the ones that need a
   structured or rare-shaped input. Do not treat "the test binary passed" as
   "the property was fuzzed".
-- For each property worth fuzzing, run at least one fuzzing-mode campaign
-  (`build_fuzz.sh`, then `run_fuzz.sh Suite.Prop` or `run_fuzz_all.py`).
-  Confirm it is a real campaign: the output must show `Corpus size` / `Edges covered` /
+- Confirm that each campaign is real: the output must show `Corpus size` / `Edges covered` /
   `Total runs` climbing. If edges stay flat at the first value, the campaign is
   not making progress.
-- The standard duration of a campaign is the default of `run_fuzz.sh`. Give a property more
-  time when its edges still climb at the end, and record a shorter duration and its reason in
-  HYPOTHESES.md.
-- When a campaign finds a mismatch, save the printed reproducer as a fixed
-  regression `TEST` when possible, and retain the file reproducer (printed
-  values can be truncated). Fix the Rust. Then run that regression test, all unit tests, and
-  the campaign of that property again. Do not run all campaigns again after each fix.
+- The standard duration of a campaign is the default of `run_fuzz.sh`.
+- When a campaign finds a mismatch, retain the file reproducer (printed values can be
+  truncated), log the mismatch as a hypothesis, and send it to a fixer. The fixer saves the
+  printed reproducer as a fixed regression `TEST` when possible, fixes the Rust, and runs that
+  test and all unit tests. Then run the campaign of that property again. Do not run all
+  campaigns again after each fix.
 - A new or changed `FUZZ_TEST` (its property, domains or seeds) needs a campaign of its own. A
   change that adds only a fixed `TEST` or a note does not need a campaign.
 
 In fuzzing mode, the completion gate has one more item:
 
-- [ ] Each `FUZZ_TEST` ran a fuzzing-mode campaign after its last change, and that campaign
-      passed.
+- [ ] Each `FUZZ_TEST` ran a fuzzing-mode campaign after its last change. The campaign passed,
+      or `HYPOTHESES.md` records its failure that is not a divergence.
 
 Coverage guidance comes from the C reference (it is the instrumented side); the
 Rust translation is executed as a black box on every input, so any normalized
@@ -170,12 +168,9 @@ of failing inputs that are really the oracle's fault, not the translation's.
 Build the fuzzing binary with the same `HARVEST_C_OPTIONS` as the configuration
 that you test.
 
-Crash handling: fuzzing runs in-process, so a segfault or abort on either side
-ends the run. Treat the cases distinctly — if the **C reference** itself crashes
-or trips a sanitizer on an input, that is a reference-side issue (record it, do
-not conclude the Rust is wrong); if C completes (returning success or a normal
-error) and Rust diverges or crashes, that is a translation bug.
-
-Bound input sizes, output expansion, and work per input. Free both sides' contexts
-on every iteration, including error paths. An OOM can reflect cumulative growth,
-so check retained state as well as the last input.
+Fuzzing runs in-process, so a crash, an abort or a limit on either side ends the campaign. For a
+campaign failure that is not a divergence ("Failures that are not divergences" of
+`inputs/prompts/verify/verify_rules.md`), send a fixer to make the domain smaller, or to keep the
+input out of the domain, and run the campaign again one time. When the campaign fails again in
+such a way, stop the work on this property, and write the property and the failure in one line in
+`HYPOTHESES.md`.

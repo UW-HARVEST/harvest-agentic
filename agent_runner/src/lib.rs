@@ -107,6 +107,10 @@ pub struct AgentInvocation<'a> {
     pub timeout_secs: u64,
     pub model: Option<&'a str>,
     pub subagent_model: Option<&'a str>,
+    /// The reasoning effort of the main agent and of every sub-agent: one of
+    /// [`EFFORT_LEVELS`]. OpenCode applies it through the variants of each model (see
+    /// `opencode::effort`).
+    pub effort: &'a str,
     pub teamclaude: bool,
     pub extra_env: &'a HashMap<String, String>,
     pub output_log_path: Option<&'a Path>,
@@ -140,6 +144,28 @@ pub fn effective_subagent_model<'a>(
     Ok(Some(sub))
 }
 
+/// The reasoning efforts that a run can give its agents, from low to high.
+pub const EFFORT_LEVELS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+
+/// The reasoning effort of a run that sets none.
+pub const DEFAULT_EFFORT: &str = "medium";
+
+/// [`DEFAULT_EFFORT`], for the `effort` of a tool config.
+pub fn default_effort() -> String {
+    DEFAULT_EFFORT.to_owned()
+}
+
+/// Errors when `effort` is not one of [`EFFORT_LEVELS`].
+pub fn check_effort(effort: &str) -> Result<(), String> {
+    if !EFFORT_LEVELS.contains(&effort) {
+        return Err(format!(
+            "effort = {effort} is not a reasoning effort (one of: {})",
+            EFFORT_LEVELS.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 /// An agent that is ready to run: its models are resolved and the files of its arm are written.
 /// Before [`PreparedAgent::run`], the tool of a HARVEST stage writes the prompt files of its
 /// stage ([`CaseDir::write_prompts`]), and every tool locks the inputs
@@ -150,10 +176,13 @@ pub struct PreparedAgent<'a> {
     /// earlier stage (see `given::earlier_stage`).
     earlier: BTreeMap<String, String>,
     limits: RegistryLimits,
-    /// The host can set the shared memory limit of the agent commands (see `agent_env`).
+    /// The host can set the memory limit that the agent commands of the run share (see
+    /// `agent_env`).
     shared_limit: bool,
     /// The OpenRouter routes of the models (OpenCode only).
     routes: Vec<opencode::Route<'a>>,
+    /// The effort of the run for each model (OpenCode only).
+    efforts: Vec<opencode::ModelEffort>,
 }
 
 /// Resolves the models of the stage and their registry limits, and writes what the arm gives
@@ -172,6 +201,7 @@ pub fn prepare_agent(
         )
         .into());
     }
+    check_effort(invocation.effort)?;
     invocation.subagent_model = effective_subagent_model(
         invocation.agent,
         invocation.model,
@@ -193,9 +223,9 @@ pub fn prepare_agent(
             None => info!("OpenRouter route of {}: default routing", route.model_id),
         }
     }
-    let limits = match invocation.agent {
-        AgentKind::OpenCode => opencode::load_registry_limits(&invocation)?,
-        AgentKind::Claude => RegistryLimits::default(),
+    let (limits, efforts) = match invocation.agent {
+        AgentKind::OpenCode => opencode::load_registry(&invocation)?,
+        AgentKind::Claude => (RegistryLimits::default(), Vec::new()),
     };
     // Only a check here: the run sets the limit (`agent_env::install`), and a test of the
     // prepared files must not change the host.
@@ -208,6 +238,7 @@ pub fn prepare_agent(
         limits,
         shared_limit,
         routes,
+        efforts,
     })
 }
 
@@ -219,16 +250,23 @@ impl PreparedAgent<'_> {
     pub fn run(self) -> Result<Option<DryRun>, Box<dyn std::error::Error>> {
         let (invocation, limits) = (&self.invocation, &self.limits);
         let dry_run = invocation.case.dry_run();
-        // The shell that runs the agent commands under the shared memory limit. A dry-run does
-        // not set the limit on the host.
+        // The shell that runs the agent commands under the memory limit of the run. A dry-run
+        // does not set the limit on the host. The limit ends at the end of this function.
         let limit = match dry_run {
             None => agent_env::Limits::Set,
             Some(_) => agent_env::Limits::Available(self.shared_limit),
         };
-        let shell = agent_env::install(invocation.case.root(), limit);
-        let shell = shell.as_deref();
+        let installed = agent_env::install(invocation.case.root(), limit);
+        let shell = installed.as_ref().map(|shell| shell.path.as_path());
         let env = invocation.environment(shell, limits)?;
-        let started = start_stage(invocation, &self.routes, shell, &self.earlier, &env)?;
+        let started = start_stage(
+            invocation,
+            &self.routes,
+            &self.efforts,
+            shell,
+            &self.earlier,
+            &env,
+        )?;
         if let Some(dir) = dry_run {
             return Ok(Some(DryRun::keep(invocation, &started.prompt, &env, dir)?));
         }
@@ -261,11 +299,12 @@ struct StartedStage {
 fn start_stage(
     invocation: &AgentInvocation<'_>,
     routes: &[opencode::Route<'_>],
+    efforts: &[opencode::ModelEffort],
     shell: Option<&Path>,
     earlier: &BTreeMap<String, String>,
     env: &[EnvVar],
 ) -> Result<StartedStage, Box<dyn std::error::Error>> {
-    set_up_workspace(invocation, routes, shell)?;
+    set_up_workspace(invocation, routes, efforts, shell)?;
     let prompt = invocation.prompt();
     let baseline = invocation.arm.baseline();
     let kept = |result: Result<(), Box<dyn std::error::Error>>, record: &Path| match result {
@@ -406,13 +445,14 @@ impl AgentInvocation<'_> {
 fn set_up_workspace(
     invocation: &AgentInvocation<'_>,
     routes: &[opencode::Route<'_>],
+    efforts: &[opencode::ModelEffort],
     shell: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     ensure_workdir_git(&invocation.case.workspace(), invocation.arm.profile());
     invocation.case.commit_links();
     match invocation.agent {
         AgentKind::Claude => claude::write_claude_sandbox(invocation.case.root()),
-        AgentKind::OpenCode => opencode::write_project(invocation, routes, shell),
+        AgentKind::OpenCode => opencode::write_project(invocation, routes, efforts, shell),
     }
 }
 
@@ -840,6 +880,15 @@ mod tests {
         assert!(eff(AgentKind::Claude, Some("sonnet"), Some("openrouter,a/b")).is_err());
     }
 
+    #[test]
+    fn effort_is_one_of_the_levels() {
+        for level in EFFORT_LEVELS {
+            assert_eq!(check_effort(level), Ok(()));
+        }
+        let err = check_effort("ultracode").unwrap_err();
+        assert!(err.contains("low, medium, high, xhigh, max"), "{err}");
+    }
+
     /// The list has each name once with its final value: a value of the run config replaces a
     /// default of the framework, and an override of the backend replaces a value of the run
     /// config.
@@ -852,6 +901,7 @@ mod tests {
             ("TMPDIR", "/elsewhere"),
             ("B_API_KEY", "secret"),
             ("ANTHROPIC_BASE_URL", "https://example.invalid"),
+            ("CLAUDE_CODE_EFFORT_LEVEL", "high"),
             ("A", "1"),
         ]
         .into_iter()
@@ -869,6 +919,7 @@ mod tests {
             // A CCR model: the backend sends the run to its proxy.
             model: Some("openrouter,a/b"),
             subagent_model: Some("openrouter,c/d"),
+            effort: "low",
             teamclaude: false,
             extra_env: &env,
             output_log_path: None,
@@ -891,6 +942,7 @@ mod tests {
             ("A", "1", true),
             ("B_API_KEY", "secret", true),
             ("TMPDIR", "/elsewhere", true),
+            ("CLAUDE_CODE_EFFORT_LEVEL", "low", false),
             ("ANTHROPIC_BASE_URL", "http://127.0.0.1:3456", false),
         ]
         .map(|(name, value, from_config)| EnvVar {
@@ -910,7 +962,7 @@ mod tests {
         earlier: &BTreeMap<String, String>,
         agent: impl FnOnce(&str, &Path) -> Result<ExitStatus, Box<dyn std::error::Error>>,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let started = start_stage(invocation, routes, shell, earlier, &[])?;
+        let started = start_stage(invocation, routes, &[], shell, earlier, &[])?;
         end_stage(invocation, &started, agent)
     }
 
@@ -971,6 +1023,7 @@ mod tests {
                 timeout_secs: 1,
                 model: None,
                 subagent_model: None,
+                effort: DEFAULT_EFFORT,
                 teamclaude: false,
                 extra_env: &env,
                 output_log_path: None,
@@ -1069,6 +1122,7 @@ mod tests {
                 timeout_secs: 1,
                 model: None,
                 subagent_model: None,
+                effort: DEFAULT_EFFORT,
                 teamclaude: false,
                 extra_env: &env,
                 output_log_path: None,
@@ -1122,6 +1176,7 @@ mod tests {
             timeout_secs: 1,
             model: Some("sonnet"),
             subagent_model: Some("haiku"),
+            effort: DEFAULT_EFFORT,
             teamclaude: false,
             extra_env: &env,
             output_log_path: None,

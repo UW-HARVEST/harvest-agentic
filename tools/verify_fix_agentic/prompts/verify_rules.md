@@ -1,14 +1,16 @@
 # Rules of the verification
 
-The sections "Ground truth", "Tests", "Generic boundaries", "Evidence" and "Operational"
-apply to every reader. The section "Duties of the main agent" is for the main agent only. A sub-agent does only
-the task that its task message gives.
+The sections "Ground truth", "Tests", "Generic boundaries", "Failures that are not divergences",
+"Evidence" and "Operational" apply to every reader. The section "Duties of the main agent" is for
+the main agent only. A sub-agent does only the task that its task message gives.
 
 ## Ground truth
 - The C code is the authoritative reference. Rust outputs must match C
   byte-for-byte on the whole public surface: every library call result, and
   every executable run result (stdout, stderr, exit status, written files).
 - If C and Rust diverge, fix Rust. NEVER modify C.
+- The C reference of a test is the C build that the test calls. Whether C crashes, hangs or
+  returns on an input is judged only by that build, never by another build of the C code.
 
 ## Tests
 - `SYMBOLS.md` is the test plan. Every entry point gets differential tests of
@@ -20,10 +22,28 @@ the task that its task message gives.
 
 ## Generic boundaries
 The tests of the verification cover the generic boundaries: null pointers, zero and oversized
-lengths, values one step past a valid range, and enum arguments with no valid variant. The C code takes any int where an API declares an enum, and answers such calls through
-its default or error branch. Rust must answer the same way. For the executable, the generic
-boundaries are no arguments, unknown options, missing and extra option values, empty stdin, and
-input without a final newline.
+lengths, the extreme and special values that the API contract allows, values one step past a
+valid range, and enum arguments with no valid variant. Where the API does not restrict a
+parameter, its extreme values are those of its type. The C code takes any int where an API
+declares an enum, and answers such calls through its default or error branch. Rust must answer
+the same way. Where the API exposes state (a context, a stream, or a table that a later call or
+an accessor shows), a test compares the state that a call leaves, not only its result. For the
+executable, the generic boundaries are no arguments, unknown options, missing and extra option
+values, empty stdin, and input without a final newline.
+
+## Failures that are not divergences
+A test can fail when C and Rust do not differ:
+
+- an input goes over a time, memory or stack limit,
+- other work loads the machine,
+- the C reference itself crashes, hangs or reports a memory error on the input,
+- an instrumented build changes a result that the normal build does not change.
+
+A failure is a divergence only when the C side completed (with success or with a normal error)
+and the Rust side gave a different result, crashed, or did not end. Investigate and fix only these
+failures. Do not look for the cause of a failure that is not a divergence, and do not send a
+sub-agent to study it. Keep the input out of the test, and write the test and the failure in one
+line in `HYPOTHESES.md` (a sub-agent reports the line to the main agent).
 
 ## Evidence
 - A note of an untested entry point or an inactive-branch judgment carries

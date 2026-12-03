@@ -242,7 +242,7 @@ mod tests {
             fs::write(case.c_src().join("a.c"), "int a;").unwrap();
             fs::write(workspace.join("PLAN.md"), "# Plan\n").unwrap();
             let inputs = case.lock_inputs().unwrap();
-            crate::set_up_workspace(invocation, &[], None).unwrap();
+            crate::set_up_workspace(invocation, &[], &[], None).unwrap();
             // The project of OpenCode, as its backend writes it.
             let project = workspace.join(opencode::PROJECT_DIR);
             fs::create_dir_all(project.join("plugin")).unwrap();
@@ -313,6 +313,7 @@ mod tests {
                     .any(|pair| pair == ["--model", "provider/main"])
             );
             assert!(argv.windows(2).any(|pair| pair == ["--max-turns", "10000"]));
+            assert!(argv.windows(2).any(|pair| pair == ["--effort", "medium"]));
             assert!(!argv.contains(&"the prompt\n"));
             let hint = list["claude_append_system_prompt"].as_str().unwrap();
             assert!(hint.contains("After any context compaction"), "{hint}");
@@ -326,7 +327,8 @@ mod tests {
                     "RUSTUP_TOOLCHAIN",
                     "TMPDIR",
                     "CLAUDE_CODE_TMPDIR",
-                    "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"
+                    "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
+                    "CLAUDE_CODE_EFFORT_LEVEL"
                 ])
             );
             // What the run can take from the configuration of the user: hashes and names only.

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs one agent command inside its scope, under the file-system allowlist of
-# harvest-sandbox, and tells the agent when the shared memory limit stopped or
-# slowed it. Stays small, so the OOM killer picks the command.
+# harvest-sandbox, and tells the agent when the memory limit of its run stopped
+# or slowed it. Stays small, so the OOM killer picks the command.
 set -uo pipefail
 
 here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
@@ -26,11 +26,11 @@ done
 
 mem_mb=$(( $(< "$slice/memory.max") >> 20 ))
 if (( $(awk '$1 == "oom_kill" { print $2 }' "$cg/memory.events.local") > 0 )); then
-  echo "[harvest] killed: the harvest agent commands on this machine together used up their" \
+  echo "[harvest] killed: the agent commands of this run together used up their" \
     "$mem_mb MiB of memory and $(( $(< "$slice/memory.swap.max") >> 20 )) MiB of swap, and the OOM" \
     "killer chose this one. Use less memory, or run fewer memory-heavy commands at once." >&2
 elif (( (swap_mb = $(< "$cg/memory.swap.peak") >> 20) >= 64 )); then
   echo "[harvest] note: this command had up to $swap_mb MiB swapped out because the memory" \
-    "shared by harvest agent commands ($mem_mb MiB) was full; that made it slower." >&2
+    "of the agent commands of this run ($mem_mb MiB) was full; that made it slower." >&2
 fi
 exit "$rc"

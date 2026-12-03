@@ -75,6 +75,7 @@ const VE_RUN_FUZZ_ALL_PY: &str = include_str!("verify_env_template/run_fuzz_all.
 const VE_RUN_TESTS_SH: &str = include_str!("verify_env_template/run_tests.sh");
 const VE_MEMORY_SCOPE_SH: &str = include_str!("verify_env_template/memory_scope.sh");
 const VE_SHARED_BUILD_SH: &str = include_str!("verify_env_template/shared_build.sh");
+const VE_TEST_FILE_PY: &str = include_str!("verify_env_template/test_file.py");
 const VE_IMPORT_C_BUILD_PY: &str = include_str!("verify_env_template/import_c_build.py");
 const VE_README: &str = include_str!("verify_env_template/README.md");
 
@@ -242,6 +243,7 @@ impl Kit {
             timeout_secs: config.timeout_secs,
             model: config.model.as_deref(),
             subagent_model: config.subagent_model.as_deref(),
+            effort: &config.effort,
             teamclaude,
             extra_env: &config.env,
             output_log_path: config.output_log_path.as_deref(),
@@ -314,10 +316,10 @@ fn materialize_verify_env(case: &CaseDir, fuzz: bool) -> Result<(), Box<dyn std:
     let (declare, makeavail, setup_flags, test_link) = if fuzz {
         (
             format!(
-                "FetchContent_Declare(\n  fuzztest\n  GIT_REPOSITORY https://github.com/google/fuzztest.git\n  GIT_TAG        {FUZZTEST_GIT_TAG}\n)\n"
+                "FetchContent_Declare(\n  fuzztest\n  GIT_REPOSITORY https://github.com/google/fuzztest.git\n  GIT_TAG        {FUZZTEST_GIT_TAG}\n)\n# FUZZTEST_FUZZING_MODE (set by build_fuzz.sh) selects the instrumentation below. FuzzTest\n# itself builds without it: in fuzzing mode its own CMake would add AddressSanitizer.\nset(HARVEST_FUZZING_MODE \"${{FUZZTEST_FUZZING_MODE}}\")\nset(FUZZTEST_FUZZING_MODE OFF)\n"
             ),
             " fuzztest".to_string(),
-            "\n# Enable fuzzing instrumentation AFTER the frameworks are configured, so\n# gtest/fuzztest/abseil are not themselves instrumented — only what follows.\nfuzztest_setup_fuzzing_flags()\n# The call above also defines FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION, which\n# libraries use to skip checks (checksums, magic numbers) in fuzz builds. The\n# Rust must match the production C, so undo it. Compile options come after\n# CMAKE_C_FLAGS on the compile line, so this -U wins.\nadd_compile_options(-UFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION)\n".to_string(),
+            "\n# Coverage instrumentation for coverage-guided fuzzing, set AFTER the frameworks are\n# configured, so gtest/fuzztest/abseil are not instrumented, only what follows. These are\n# the flags of FuzzTest's fuzztest_setup_fuzzing_flags() without its optional\n# AddressSanitizer: a sanitizer on the C reference reports C-side errors and changes C\n# results (allocation sizes, time, memory), and neither is a Rust divergence. The macro's\n# FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION is left out too: libraries use it to skip\n# checks (checksums, magic numbers), and the Rust must match the production C.\nif(HARVEST_FUZZING_MODE)\n  set(HARVEST_FUZZING_FLAGS \"-g -UNDEBUG -fsanitize-coverage=inline-8bit-counters -fsanitize-coverage=trace-cmp\")\n  string(APPEND CMAKE_C_FLAGS \" ${HARVEST_FUZZING_FLAGS}\")\n  string(APPEND CMAKE_CXX_FLAGS \" ${HARVEST_FUZZING_FLAGS}\")\nendif()\n".to_string(),
             "link_fuzztest(verification_tests)".to_string(),
         )
     } else {
@@ -343,6 +345,7 @@ fn materialize_verify_env(case: &CaseDir, fuzz: bool) -> Result<(), Box<dyn std:
         ("rust_lib.h", VE_RUST_LIB_H, false),
         ("README.md", VE_README, false),
         ("build.sh", VE_BUILD_SH, true),
+        ("test_file.py", VE_TEST_FILE_PY, true),
         ("run_tests.sh", VE_RUN_TESTS_SH, true),
         ("memory_scope.sh", VE_MEMORY_SCOPE_SH, false),
         ("shared_build.sh", VE_SHARED_BUILD_SH, false),
@@ -431,6 +434,13 @@ pub struct Config {
     /// Default model of the sub-agents that the main agent dispatches, in the
     /// same format as `model`. If absent, the sub-agents use the main model.
     pub subagent_model: Option<String>,
+
+    /// Reasoning effort of the main agent and of every sub-agent: `low`, `medium`, `high`,
+    /// `xhigh` or `max`. On Claude Code it replaces the effort in the settings of the user. On
+    /// OpenCode it selects the variant of each model with this level, else the nearest higher
+    /// one, else the nearest lower one.
+    #[serde(default = "agent_runner::default_effort")]
+    pub effort: String,
 
     /// Which comparison mechanism the verification prompt describes.
     #[serde(default)]
@@ -842,6 +852,8 @@ exit 86
         assert!(!workspace.join("verify_env/run_fuzz.sh").exists());
         assert!(workspace.join("verify_env/run_tests.sh").exists());
         assert!(workspace.join("verify_env/memory_scope.sh").exists());
+        assert!(workspace.join("verify_env/test_file.py").exists());
+        assert!(cml.contains("set(CMAKE_EXPORT_COMPILE_COMMANDS ON)"));
         // Inspect every delivered file, not only CMake: comments and README
         // text must not reveal the optional mechanism to the control agent.
         for entry in fs::read_dir(workspace.join("verify_env")).unwrap() {
@@ -912,8 +924,13 @@ exit 86
         materialize_verify_env(&case, true).unwrap();
         let cml = fs::read_to_string(workspace.join("verify_env/CMakeLists.txt")).unwrap();
         assert!(cml.contains("link_fuzztest(verification_tests)"));
-        assert!(cml.contains("fuzztest_setup_fuzzing_flags()"));
-        assert!(cml.contains("-UFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION"));
+        // Coverage instrumentation of the C reference and the tests, without AddressSanitizer
+        // (also not in FuzzTest itself, which builds outside fuzzing mode).
+        assert!(cml.contains("-fsanitize-coverage=inline-8bit-counters"));
+        assert!(cml.contains("set(FUZZTEST_FUZZING_MODE OFF)"));
+        assert!(!cml.contains("fsanitize=address"));
+        assert!(!cml.lines().any(|line| line.trim() == "fuzztest_setup_fuzzing_flags()"));
+        assert!(!cml.contains("-DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION"));
         assert!(cml.contains(FUZZTEST_GIT_TAG));
         assert!(!cml.contains("GTest::gtest_main"));
         assert!(workspace.join("verify_env/build_fuzz.sh").exists());

@@ -27,6 +27,10 @@ against the translated Rust, for each kind of public surface the program has:
   `RTLD_LOCAL` and resolves symbols.
 - `build.sh` — build in unit-test mode, into `build-test/`. A git worktree
   builds with the `CMakeLists.txt` of the main checkout (see `shared_build.sh`).
+- `test_file.py` — build and run the tests of one test file: it compiles and
+  links the file with the compile and link commands of the built unit-test
+  build, and runs the program with `run_tests.sh`. It takes no lock and writes
+  nothing into the build.
 - `run_tests.sh` — run the test binary with memory and time limits. Use it for
   every test run.
 - `memory_scope.sh` — the memory cgroup launcher that the run scripts share.

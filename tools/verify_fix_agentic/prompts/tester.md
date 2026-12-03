@@ -24,8 +24,7 @@ Your task message gives:
 - your checkout,
 - your part: a group of entry points of `SYMBOLS.md`,
 - the name of your test file,
-- the method prompt files of this run. Read them: they tell how to build both sides, and how to
-  write and run the tests.
+- the method prompt files of this run. Read them for how to write, build and run the tests.
 
 ## Steps
 
@@ -38,9 +37,15 @@ Your task message gives:
    other tests that the method prompt files ask for, in your test file only. Start the file with
    a comment that lists the features. Give each feature many inputs, in a table or a loop. Where
    the result depends on the size of the data or on a combination of options, use large data and
-   combinations. One small input for each feature finds few differences.
-3. Build and run your tests. A test that fails because C and Rust differ is a result: keep it.
-   Do not change the Rust code, and do not weaken a test so that it passes.
+   combinations. One small input for each feature finds few differences. Do not multiply all
+   options with large data: a test runs in seconds, not in minutes. Size the data of each test,
+   also the range of its generated inputs, from the machine resources in
+   `inputs/prompts/run.md`, so that one test stays far below the memory limits of a test run. Do
+   not write a test that clearly needs more memory than that.
+3. Build and run the tests of your test file as the method prompt files tell. Fix each test
+   that is wrong: the C code is the ground truth, and a fix never weakens a test. "Failures that
+   are not divergences" of `inputs/prompts/verify/verify_rules.md` applies. A test that fails
+   because C and Rust differ is a result: keep it, and do not change the Rust code.
 4. Do not edit the surface files. Report the entry points that you cannot test, with their
    evidence: the main agent writes the notes.
 5. Commit your test file on the branch of your checkout.
@@ -50,5 +55,5 @@ Your task message gives:
 Reply with only these items:
 
 - the number of tests that you wrote, and the features that they cover,
-- each test that fails: its name, the inputs, the C result and the Rust result,
+- each test that still fails: its name, the inputs, the C result and the Rust result,
 - the entry points that you could not test, each with its evidence ("none" when you tested all).

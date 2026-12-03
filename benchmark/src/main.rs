@@ -149,6 +149,7 @@ pub struct RunOptions {
     pub agent: Option<AgentKind>,
     pub model: Option<String>,
     pub subagent_model: Option<String>,
+    pub effort: Option<String>,
     /// The baseline arm that the agentic stages run as. `None`: the HARVEST pipeline.
     pub baseline: Option<Profile>,
     pub no_teamclaude: bool,
@@ -555,6 +556,9 @@ fn pipeline_overrides(
         }
         if let Some(m) = &opts.subagent_model {
             overrides.push(format!("tools.{tool}.subagent_model={m}"));
+        }
+        if let Some(effort) = &opts.effort {
+            overrides.push(format!("tools.{tool}.effort={effort}"));
         }
     };
     // The suite is loaded on every run, whichever translator produces the
@@ -1364,6 +1368,7 @@ fn run(args: Args) -> HarvestResult<()> {
             .subagent_model
             .clone()
             .filter(|sub| Some(sub) != args.model.as_ref()),
+        effort: args.effort.clone(),
         baseline: args.baseline,
         no_teamclaude: args.no_teamclaude,
         test_harness: args.test_harness,

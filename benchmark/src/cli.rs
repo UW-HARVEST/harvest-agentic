@@ -92,6 +92,7 @@ pub struct Args {
             "agent",
             "model",
             "subagent_model",
+            "effort",
             "baseline",
             "dry_run",
             "config",
@@ -140,6 +141,19 @@ pub struct Args {
     /// Applies to every agentic stage of the run.
     #[arg(long, requires = "agentic")]
     pub subagent_model: Option<String>,
+
+    /// Reasoning effort of the main agent and of every sub-agent, for every
+    /// agentic stage of the run (default: medium). On Claude Code it replaces
+    /// the effort in the settings of the user. On OpenCode it selects the
+    /// variant of each model with this level, else the nearest higher one,
+    /// else the nearest lower one.
+    #[arg(
+        long,
+        requires = "agentic",
+        value_name = "LEVEL",
+        value_parser = clap::builder::PossibleValuesParser::new(agent_runner::EFFORT_LEVELS)
+    )]
+    pub effort: Option<String>,
 
     /// Run a baseline arm of the ablation study in place of the HARVEST
     /// pipeline: `vanilla` (the agent alone; translate stage), `actor` (the
@@ -449,6 +463,16 @@ mod tests {
         .unwrap();
         assert!(args.validate_stages(&args.stages()).is_err());
         assert!(parse(&["bench", "--subagent-model", "x", "in", "out"]).is_err());
+    }
+
+    #[test]
+    fn effort_is_a_level_for_both_agents() {
+        let parses =
+            |argv: &[&str]| parse(&[&["bench", "--agentic=t"], argv, &["in", "out"]].concat());
+        assert!(parses(&["--agent", "claude", "--effort", "high"]).is_ok());
+        assert!(parses(&["--agent", "opencode", "--effort", "low"]).is_ok());
+        assert!(parses(&["--agent", "claude", "--effort", "ultracode"]).is_err());
+        assert!(parse(&["bench", "--effort", "low", "in", "out"]).is_err());
     }
 
     #[test]

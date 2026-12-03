@@ -2,6 +2,8 @@
 # Run the unit-test binary (build-test/verification_tests) with two memory
 # limits and a time limit. Arguments go to the binary unchanged, for example:
 #   RUST_LIB_PATH=<abs path to .so> ./verify_env/run_tests.sh --gtest_filter='Suite.*'
+# TEST_BINARY runs another test program under the same limits (test_file.py
+# sets it to the program of one test file).
 # Preserve the caller's working directory: some differential tests use
 # project-relative paths.
 set -euo pipefail
@@ -28,8 +30,12 @@ if (( TEST_HARD_LIMIT_MB > 0 && TEST_HARD_LIMIT_MB <= TEST_AS_LIMIT_MB )); then
 fi
 [[ ${RUST_LIB_PATH:-} == /* && -f ${RUST_LIB_PATH:-} ]] ||
   fail "RUST_LIB_PATH must name an existing absolute path to the Rust cdylib"
-binary="$here/build-test/verification_tests"
-[[ -x $binary ]] || fail "build the test binary with $here/build.sh first"
+binary="${TEST_BINARY:-$here/build-test/verification_tests}"
+if [[ -n ${TEST_BINARY:-} ]]; then
+  [[ -x $binary ]] || fail "TEST_BINARY is not an executable file: $binary"
+else
+  [[ -x $binary ]] || fail "build the test binary with $here/build.sh first"
+fi
 command -v timeout >/dev/null || fail "required command is missing: timeout"
 
 [[ -r $here/memory_scope.sh ]] || fail "missing $here/memory_scope.sh"

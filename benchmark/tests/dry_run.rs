@@ -79,8 +79,7 @@ impl Fixture {
             "options": {"baseURL": "https://example.invalid/v1", "apiKey": SECRETS[0]},
             "models": {"m1": {}}
         }}});
-        let registry =
-            r#"{"providerID":"myprov","id":"m1","limit":{"context":100000,"output":8000}}"#;
+        let registry = r#"{"providerID":"myprov","id":"m1","limit":{"context":100000,"output":8000},"variants":{"low":{"reasoningEffort":"low"},"high":{"reasoningEffort":"high"}}}"#;
         let opencode = format!(
             "case \"$1\" in\n  debug) echo '{provider}';;\n  models) echo '{registry}';;\n  \
              *) {};;\nesac",
@@ -173,6 +172,10 @@ fn a_harvest_translate_stage_is_rendered_and_no_agent_starts() {
     let argv = read(&program.join("ARGV.txt"));
     assert!(argv.starts_with("teamclaude\nrun\n--\n-p\n"), "{argv}");
     assert!(argv.contains(&format!("--append-system-prompt\n{hint}\n")));
+    // The default effort, whatever the settings of the user say.
+    assert!(argv.contains("\n--effort\nmedium\n"), "{argv}");
+    let env = read(&program.join("ENV.txt"));
+    assert!(env.contains("\nCLAUDE_CODE_EFFORT_LEVEL=medium\n"), "{env}");
     assert!(!program.join("RESUME_PROMPT.md").exists());
 
     // The run directory, as the agent would find it.
@@ -251,8 +254,17 @@ fn a_baseline_stage_is_rendered_with_only_the_files_of_its_arm() {
 #[test]
 fn a_later_stage_is_rendered_from_a_snapshot() {
     let fixture = Fixture::new();
-    let stage = ["--agentic=v", "--agent", "claude", "snapshot"];
+    let stage = [
+        "--agentic=v",
+        "--agent",
+        "claude",
+        "--effort",
+        "high",
+        "snapshot",
+    ];
     let program = fixture.dry_run(&stage, "out");
+    assert!(read(&program.join("ARGV.txt")).contains("\n--effort\nhigh\n"));
+    assert!(read(&program.join("ENV.txt")).contains("\nCLAUDE_CODE_EFFORT_LEVEL=high\n"));
     assert!(read(&program.join("DRY_RUN.md")).starts_with("# Dry-run of the verify stage\n"));
     assert!(read(&program.join("PROMPT.md")).contains("inputs/prompts/verify/main.md"));
     let run_dir = program.join("run_dir");
@@ -326,6 +338,11 @@ fn an_opencode_stage_with_a_model_is_rendered_without_a_secret() {
     assert_eq!(
         project["provider"]["myprov"]["options"],
         serde_json::json!({"baseURL": "https://example.invalid/v1", "apiKey": "<masked>"})
+    );
+    // The default effort, medium, is the next higher variant of the model.
+    assert_eq!(
+        project["provider"]["myprov"]["models"]["m1"],
+        serde_json::json!({"options": {"reasoningEffort": "high"}})
     );
     // The variables of the agent process: the values of the framework, and only the name of
     // the one of the run config.

@@ -13,7 +13,7 @@
 - `/tmp` is not writable: `TMPDIR` is a directory of this run. `HOME` is an empty directory.
 - Cargo downloads the crates that `Cargo.toml` names.
 - The environment sets `RUSTUP_TOOLCHAIN` to the required Rust toolchain.
-- All agent commands on this machine share one memory limit. A line `[harvest] killed` in the
+- The agent commands of this run share one memory limit. A line `[harvest] killed` in the
   output of a command tells that the system stopped the command because the memory was full.
 - A shell tool usually stops a command after 2 minutes when you give no timeout. It takes a
   timeout of at most 10 minutes.

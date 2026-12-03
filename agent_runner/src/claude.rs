@@ -20,11 +20,12 @@ pub(crate) fn invoke_claude(
 ) -> Result<ExitStatus, Box<dyn std::error::Error>> {
     let argv = argv(invocation)?;
     info!(
-        "Invoking Claude Code {} agent (profile={}, model={}, subagent_model={}, timeout={}s, ccr={}, teamclaude={}, extra_env={} vars)",
+        "Invoking Claude Code {} agent (profile={}, model={}, subagent_model={}, effort={}, timeout={}s, ccr={}, teamclaude={}, extra_env={} vars)",
         invocation.phase.label(),
         invocation.arm.profile(),
         invocation.model.unwrap_or("(cli default)"),
         invocation.subagent_model.unwrap_or("(main model)"),
+        invocation.effort,
         invocation.timeout_secs,
         claude_uses_ccr(invocation.model),
         argv[0] == TEAMCLAUDE,
@@ -80,6 +81,14 @@ pub(crate) fn backend_env(invocation: &AgentInvocation<'_>, shell: Option<&Path>
             format!("{} -c", shell.display()),
         ));
     }
+    // CLAUDE_CODE_EFFORT_LEVEL outranks every other source of the effort: the
+    // `--effort` flag, the effort in the user settings (`effortLevel` and
+    // `modelSettings`), the `effort` of a sub-agent definition and the
+    // per-call `effort` of the Agent tool. So the main agent and every
+    // sub-agent run at the effort of the run; a run-config value must not
+    // change it.
+    env.overrides
+        .push(("CLAUDE_CODE_EFFORT_LEVEL", invocation.effort.to_string()));
     // CCR routes the run through its local proxy; a run-config value must
     // not redirect it.
     if claude_uses_ccr(invocation.model) {
@@ -114,6 +123,9 @@ pub(crate) fn argv(invocation: &AgentInvocation<'_>) -> Result<Vec<String>, Stri
     if let Some(model) = invocation.model {
         argv.extend(["--model", model]);
     }
+    // The same effort as CLAUDE_CODE_EFFORT_LEVEL (see `backend_env`), which
+    // decides it: here it shows in the command line of the record.
+    argv.extend(["--effort", invocation.effort]);
     argv.extend(["--allowed-tools", "Bash(*)", "Write", "Edit"]);
     argv.extend(["--disallowed-tools", "WebFetch", "WebSearch"]);
     // ScheduleWakeup and the Cron tools: a pending wakeup keeps `claude -p`
@@ -454,6 +466,32 @@ mod tests {
                     "disableBundledSkills": true,
                     "disableClaudeAiConnectors": true
                 })
+            );
+        });
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn argv_and_env_set_the_effort_of_the_run() {
+        let kind = harvest_core::config::AgentKind::Claude;
+        crate::prompt::tests::with_invocation(kind, None, false, |invocation| {
+            for teamclaude in [true, false] {
+                let invocation = AgentInvocation {
+                    teamclaude,
+                    ..*invocation
+                };
+                let argv = argv(&invocation).expect("argv");
+                // After `--` of `teamclaude run`, which passes it on to `claude` as it is.
+                let claude = argv.iter().position(|arg| arg == "-p").expect("-p");
+                assert!(
+                    (argv[claude..].windows(2)).any(|pair| pair == ["--effort", "medium"]),
+                    "{argv:?}"
+                );
+            }
+            let env = backend_env(invocation, None);
+            assert!(
+                (env.overrides.iter())
+                    .any(|(name, value)| *name == "CLAUDE_CODE_EFFORT_LEVEL" && value == "medium")
             );
         });
     }

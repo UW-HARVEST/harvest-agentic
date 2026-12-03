@@ -173,6 +173,7 @@ harness build would otherwise report every test as a failure.
 | `--agent <A>` | `opencode`/`oc` or `claude` |
 | `--model <M>` | Model for the agent CLI (see formats above); omit to use the CLI's default. Applies to every agentic stage of the run; use `-c tools.<tool>.model=...` for per-stage overrides. |
 | `--subagent-model <M>` | Default model of the sub-agents, same format as `--model`; omit to let the sub-agents use the main model. The main agent cannot pick another model per sub-agent. On Claude Code both models must use CCR or neither. |
+| `--effort <LEVEL>` | Reasoning effort of the main agent and of every sub-agent, `low`, `medium` (default), `high`, `xhigh` or `max`. |
 | `--baseline <ARM>` | Run a baseline arm in place of the HARVEST pipeline: `vanilla`, `actor` or `c2rust`. See "Baseline arms" above |
 | `--no-teamclaude` | Claude only: start `claude` directly (or through CCR) also when `teamclaude` is on PATH. See "Claude Code" above |
 | `--test-case <DIR>` | When the run starts at verify: override the bench test-case location instead of trusting the snapshot manifest |

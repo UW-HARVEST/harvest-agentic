@@ -17,9 +17,9 @@ Read each of these files completely, before you start your task. Do not cut
 a file with `head`, and do not skip a file.
 
 You fix one problem of a C-to-Rust translation that the main agent found: a divergence between
-the C code and the Rust code, or entries that `SYMBOLS.md` marks as missing. The C code is in
-`inputs/c_src`. The Rust translation is in `src/`. The main agent keeps the hypothesis log and
-decides, from its tests, whether the problem is fixed.
+the C code and the Rust code, entries that `SYMBOLS.md` marks as missing, or a test that does not
+build or is wrong. The C code is in `inputs/c_src`. The Rust translation is in `src/`. The main
+agent keeps the hypothesis log and decides, from its tests, whether the problem is fixed.
 
 Your task message gives:
 
@@ -34,15 +34,17 @@ Your task message gives:
 1. Read the C code of the problem. Read only the functions that you need.
 2. Find the matching Rust code in `src/`, and find where it does not do what the C code does.
 3. Fix the Rust code. The C code is the ground truth: the Rust result must match the C result
-   byte-for-byte. Never change the C code.
+   byte-for-byte. Never change the C code. When the test is wrong, fix the test. Do not weaken a
+   test so that it passes.
 4. For a missing entry of `SYMBOLS.md`: when the implementation exists in Rust, add the export or
    the wiring. When the C source was never translated, translate it. Never add a stub. A stub
    that claims behavior is worse than a missing entry.
 5. Build the crate (`cargo build --release`). When your task names the method prompt files, run
    the test that shows the problem, in the way that they tell, until it passes.
-6. Compare C and Rust on more inputs of the same feature, not only the input of the problem:
-   other modes, options and edge values of the functions that you changed. A bug often has
-   neighbors. Fix the divergences that you find in the same way, and report them.
+6. After a fix of the Rust code, compare C and Rust on more inputs of the same feature, not only
+   the input of the problem: other modes, options and edge values of the functions that you
+   changed. A bug often has neighbors. Fix the divergences that you find in the same way, and
+   report them.
 7. When your task gives you a git worktree, commit your work on its branch.
 
 ## Reply

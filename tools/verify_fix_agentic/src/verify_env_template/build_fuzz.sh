@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Configure and build the verification test binary in fuzzing mode: Clang with
-# coverage instrumentation and sanitizers, for a coverage-guided FUZZ_TEST
-# campaign. Uses a separate build directory (build-fuzz) — never toggle the
+# coverage instrumentation, for a coverage-guided FUZZ_TEST campaign. Uses a separate build directory (build-fuzz) — never toggle the
 # fuzzing flag inside an existing build dir.
 #
 # Requires the translated Rust cdylib to exist. Then run a campaign with:

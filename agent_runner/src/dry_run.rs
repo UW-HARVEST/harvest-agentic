@@ -162,7 +162,7 @@ fn differences(invocation: &AgentInvocation<'_>, dir: &Path) -> String {
          writable again, so that the directory can be removed.\n\
          - When the agent command starts, a run writes `{DRY_RUN_CASE}/logs/{}` (the text of \
          `PROMPT.md`), and the output of the agent goes to `{DRY_RUN_CASE}/logs/{log}`.\n\
-         - A run sets the shared memory limit of the agent commands on the host. A dry-run only \
+         - A run sets the memory limit of its agent commands on the host. A dry-run only \
          asks whether the host can set it. When the host can, and the setting then fails, a run \
          gives its agent no shell for its commands ({shell}), and a dry-run shows one.\n",
         dir.join(DRY_RUN_CASE).display(),

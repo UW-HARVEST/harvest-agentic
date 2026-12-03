@@ -165,7 +165,7 @@ impl AgentInvocation<'_> {
     /// The text of `run.md`, which a HARVEST stage gets: the stage, the agent runtime, the models
     /// and their limits, the Rust toolchain, the machine resources, the additional prompt files
     /// of the run, and the facts of the stage. Facts only: the prompt files say how to use them.
-    /// `shared_limit`: the agent commands run under the shared memory limit of `agent_env`.
+    /// `shared_limit`: the agent commands of the run share a memory limit (`agent_env`).
     pub(crate) fn run_file(&self, limits: &RegistryLimits, shared_limit: bool) -> String {
         let runtime = match self.agent {
             AgentKind::Claude => "Claude Code",
@@ -285,9 +285,9 @@ fn machine_resources(shared_limit: bool) -> String {
         gib("SwapTotal"),
         if shared_limit {
             format!(
-                "All harvest agent commands on this machine share one limit: {}. The commands \
-                 of other runs count against it too.",
-                crate::agent_env::shared_limits()
+                "The agent commands of this run share {}. Other runs on this machine have their \
+                 own limits.",
+                crate::agent_env::run_limits()
             )
         } else {
             "The agent commands run without a shared memory limit.".to_owned()
@@ -325,7 +325,7 @@ pub(crate) struct ModelLimits {
 
 /// The registry limits of the run's models, read once per stage: `run.md`
 /// and the backend both use them. Only OpenCode has a registry (see
-/// `opencode::load_registry_limits`); Claude Code leaves this empty.
+/// `opencode::load_registry`); Claude Code leaves this empty.
 #[derive(Debug, Default)]
 pub(crate) struct RegistryLimits {
     pub(crate) main: Option<ModelLimits>,
@@ -374,6 +374,7 @@ pub(crate) mod tests {
             timeout_secs: 1,
             model: Some("provider/main"),
             subagent_model,
+            effort: crate::DEFAULT_EFFORT,
             teamclaude: true,
             extra_env: &env,
             output_log_path: None,
@@ -475,7 +476,8 @@ pub(crate) mod tests {
                 "\n## Machine resources\n\n",
                 "- CPUs available to the agent commands: ",
                 " in total, ",
-                "share one limit: 5 GiB of memory and 10 GiB of swap (`harvest.slice`).",
+                "- The agent commands of this run share 5 GiB of memory and 5 GiB of swap. Other \
+                 runs on this machine have their own limits.\n",
                 "- `inputs/prompts/verify/method.md`: the test method\n",
                 "- `inputs/prompts/tool_wishlist.md`: ",
                 "\n## External test suite\n\n- `inputs/suite/`\n",
@@ -486,7 +488,7 @@ pub(crate) mod tests {
             // Without the shared limit, run.md does not claim one.
             let unlimited = invocation.run_file(&RegistryLimits::default(), false);
             assert!(unlimited.contains("- The agent commands run without a shared memory limit."));
-            assert!(!unlimited.contains("harvest.slice"));
+            assert!(!unlimited.contains("share 5 GiB"));
             assert_eq!(placeholders(&run), [""; 0]);
         });
         // OpenCode, both models with a registry output limit: the registry values hold.
