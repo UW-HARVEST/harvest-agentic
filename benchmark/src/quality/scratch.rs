@@ -15,7 +15,7 @@ use super::MeasureError;
 use cargo_metadata::{CompilerMessage, Message, PackageId, Target, TargetKind};
 use harvest_core::cargo_utils::{copy_directory_recursive, CargoToml};
 use harvest_core::stage_manifest::{is_reserved_toplevel, BUILD_DIR};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -149,12 +149,21 @@ impl Package {
                 )
             })
         };
+        // Cargo skips a binary whose `required-features` the default
+        // features do not enable, and `cargo rustc --bin` refuses it, so
+        // only the binaries of the default build are measured.
+        let enabled = default_features(&package.features);
         Ok(Self {
             lib: package.targets.iter().find(|t| is_lib(t)).cloned(),
             bins: package
                 .targets
                 .iter()
                 .filter(|t| t.kind.contains(&TargetKind::Bin))
+                .filter(|t| {
+                    t.required_features
+                        .iter()
+                        .all(|f| enabled.contains(f.as_str()))
+                })
                 .cloned()
                 .collect(),
             build_script: package
@@ -356,6 +365,28 @@ pub fn crate_name(target: &Target) -> String {
     target.name.replace('-', "_")
 }
 
+/// The package's own features that `default` enables, directly or through
+/// other features. Entries that name a dependency (`dep:x`, `x/f`, `x?/f`)
+/// enable no feature of this package.
+fn default_features(features: &BTreeMap<String, Vec<String>>) -> HashSet<&str> {
+    let mut enabled = HashSet::new();
+    let mut pending = vec!["default"];
+    while let Some(name) = pending.pop() {
+        let Some(entries) = features.get(name) else {
+            continue;
+        };
+        if enabled.insert(name) {
+            pending.extend(
+                entries
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|e| !e.starts_with("dep:") && !e.contains('/')),
+            );
+        }
+    }
+    enabled
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -366,5 +397,21 @@ mod tests {
                     /t/deps/libx-1.rmeta: src/lib.rs src/a\\ b.rs\n\n\
                     src/lib.rs:\nsrc/a\\ b.rs:\n";
         assert_eq!(dep_info_sources(text), ["src/lib.rs", "src/a b.rs"]);
+    }
+
+    #[test]
+    fn default_features_follow_feature_entries_only() {
+        let features: BTreeMap<String, Vec<String>> = [
+            ("default", vec!["cli", "dep:zlib", "serde/std"]),
+            ("cli", vec!["color"]),
+            ("color", vec![]),
+            ("tcltest", vec![]),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.into_iter().map(str::to_owned).collect()))
+        .collect();
+        let enabled = default_features(&features);
+        assert_eq!(enabled, HashSet::from(["default", "cli", "color"]));
+        assert!(default_features(&BTreeMap::new()).is_empty());
     }
 }
