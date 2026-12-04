@@ -677,7 +677,7 @@ fn benchmark_single_program(
         return result;
     }
 
-    // The agents' reports (PLAN.md, HYPOTHESES.md, ...) stay in the crate. The framework's own
+    // The agents' reports (PLAN.md, VERIFY.md, ...) stay in the crate. The framework's own
     // records live under the snapshot's meta directory.
     std::fs::create_dir_all(stage_manifest::meta_dir(&output_dir)).ok();
     let effective_overrides = pipeline_overrides(program_run, output_root_dir, &output_dir, opts);

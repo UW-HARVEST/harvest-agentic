@@ -13,12 +13,26 @@ the main agent only. A sub-agent does only the task that its task message gives.
   returns on an input is judged only by that build, never by another build of the C code.
 
 ## Tests
-- `SYMBOLS.md` is the test plan. Every entry point gets differential tests of
-  its features on valid inputs, and of the inputs that it rejects. A rejection
-  test asserts that both sides return the same error code, sentinel value, or
-  exit status and message, not only that both sides fail.
-- An entry point that cannot be tested gets a note in `SYMBOLS.md` that carries
-  evidence (see "Evidence").
+- The goal of the tests is coverage of the C code: together, the tests execute the C code
+  broadly.
+- `ENTRY_POINTS.md` is the test plan. Every entry point gets differential tests of its features on
+  valid inputs, and of the inputs that it rejects. This is a necessary condition of the goal,
+  not the goal: an untested entry point has no coverage. A rejection test asserts that both
+  sides return the same error code, sentinel value, or exit status and message, not only that
+  both sides fail.
+- Where the input is a language, as for an interpreter or a compiler, no list gives the
+  features. Choose dimensions that divide the input space, for example its commands or its
+  constructs, and cover each dimension with inputs.
+- Coverage finds gaps. It has no target value. First, no whole feature that has a name (a
+  command, a module, a group of functions) stays without coverage. This is worth far more than
+  finer tests of a few features. Then look into coverage that is clearly lower than that of
+  similar files, entry points or tests of the same program.
+- Tests of error branches and rare combinations are good. Only one thing is forbidden: when no
+  gap is clear and no such case clearly needs a test, do not dig for such cases to raise the
+  coverage.
+- An entry point that cannot be tested, or a gap that tests cannot close, gets a note in
+  `ENTRY_POINTS.md` that carries evidence (see "Evidence"). Code that this build cannot reach is
+  such a gap.
 
 ## Generic boundaries
 The tests of the verification cover the generic boundaries: null pointers, zero and oversized
@@ -34,7 +48,7 @@ values, empty stdin, and input without a final newline.
 ## Failures that are not divergences
 A test can fail when C and Rust do not differ:
 
-- an input goes over a time, memory or stack limit,
+- an input goes over a time, memory, stack or file-size limit,
 - other work loads the machine,
 - the C reference itself crashes, hangs or reports a memory error on the input,
 - an instrumented build changes a result that the normal build does not change.
@@ -43,19 +57,19 @@ A failure is a divergence only when the C side completed (with success or with a
 and the Rust side gave a different result, crashed, or did not end. Investigate and fix only these
 failures. Do not look for the cause of a failure that is not a divergence, and do not send a
 sub-agent to study it. Keep the input out of the test, and write the test and the failure in one
-line in `HYPOTHESES.md` (a sub-agent reports the line to the main agent).
+line in `VERIFY.md` (a sub-agent reports the line to the main agent).
 
 ## Evidence
-- A note of an untested entry point or an inactive-branch judgment carries
-  evidence: an experiment, a definition-site grep, or a premise in `CONFIGS.md`.
-  Reading alone is not evidence.
+- A note of an untested entry point, a coverage gap or an inactive-branch judgment
+  carries evidence: an experiment, a definition-site grep, or a premise in
+  `CONFIGS.md`. Reading alone is not evidence.
 
 ## Duties of the main agent
 
 ### Configuration coverage
 - Test every configuration (see `inputs/prompts/cargo_features.md`): the grader
   can test any of them. When there are too many combinations, test every
-  value of each option at least once and record the choice in `HYPOTHESES.md`.
+  value of each option at least once and record the choice in `VERIFY.md`.
   For each configuration you test:
     1. Clean and rebuild C with the option values as cmake `-D` flags.
     2. Rebuild Rust with its Cargo features.
@@ -64,7 +78,7 @@ line in `HYPOTHESES.md` (a sub-agent reports the line to the main agent).
 ### Completion
 - Every region in `CONFIGS.md` is settled: conditional compilation in
   Rust, or a resolution to one branch with recorded evidence.
-- Verification is complete only when `SYMBOLS.md` has no open missing entry
+- Verification is complete only when `ENTRY_POINTS.md` has no open missing entry
   (for the library, the `nm -D` symbol diff is empty), the tests pass under
   every configuration you test, every
   `CONFIGS.md` region is settled, and the review rule of the completion

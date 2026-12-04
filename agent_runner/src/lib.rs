@@ -79,7 +79,7 @@ impl AgentPhase {
     fn recovery_files(self) -> Vec<String> {
         let state: &[&str] = match self {
             AgentPhase::Translate => &["PLAN.md"],
-            AgentPhase::Verify => &["PLAN.md", "HYPOTHESES.md"],
+            AgentPhase::Verify => &["PLAN.md", "VERIFY.md"],
             AgentPhase::Quality => &["QUALITY.md"],
             AgentPhase::Conform => &["CONFORM.md"],
         };
@@ -104,6 +104,9 @@ pub struct AgentInvocation<'a> {
     /// The arm of the study that the stage runs as. It decides the prompt of the main agent,
     /// the files that [`prepare_agent`] writes, and the extras of the agent runtime.
     pub arm: Arm<'a>,
+    /// The C executable target whose translation is the Rust executable `driver`, when the program
+    /// declaration names it. The agents get it in `program.md`.
+    pub driver_c_target: Option<&'a str>,
     pub timeout_secs: u64,
     pub model: Option<&'a str>,
     pub subagent_model: Option<&'a str>,
@@ -915,6 +918,7 @@ mod tests {
                 additional_prompts: &[],
                 stage_facts: &[],
             },
+            driver_c_target: None,
             timeout_secs: 1,
             // A CCR model: the backend sends the run to its proxy.
             model: Some("openrouter,a/b"),
@@ -1020,6 +1024,7 @@ mod tests {
                 agent: AgentKind::Claude,
                 case: &case,
                 arm: Arm::Baseline(&baseline),
+                driver_c_target: None,
                 timeout_secs: 1,
                 model: None,
                 subagent_model: None,
@@ -1119,6 +1124,7 @@ mod tests {
                         stage_facts: &[],
                     }
                 },
+                driver_c_target: None,
                 timeout_secs: 1,
                 model: None,
                 subagent_model: None,
@@ -1173,6 +1179,7 @@ mod tests {
             agent: AgentKind::Claude,
             case: &case,
             arm: Arm::Baseline(&baseline),
+            driver_c_target: None,
             timeout_secs: 1,
             model: Some("sonnet"),
             subagent_model: Some("haiku"),

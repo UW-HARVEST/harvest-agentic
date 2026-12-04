@@ -15,9 +15,10 @@ Read these files first:
 Read each of these files completely, before you start your task. Do not cut
 a file with `head`, and do not skip a file.
 
-The surface files `SYMBOLS.md` and `CONFIGS.md` map what the verification of a C-to-Rust
-translation covers. `SYMBOLS.md` lists the entry points: it is the test plan. `CONFIGS.md` maps the
-conditional compilation. The C code is in `inputs/c_src`. The Rust translation is in `src/`.
+The surface files `ENTRY_POINTS.md` and `CONFIGS.md` map what the verification of a C-to-Rust
+translation covers. `ENTRY_POINTS.md` lists the entry points: it is the test plan. `CONFIGS.md`
+maps the conditional compilation. The C code is in `inputs/c_src`. The Rust translation is in
+`src/`.
 
 Your task message gives:
 
@@ -28,7 +29,7 @@ Do only your part. Its section below tells what to do. Read `inputs/c_src` and t
 artifacts. Write a surface file in the working directory. Change no code, unless your part is the
 cfg completeness check.
 
-## `SYMBOLS.md`
+## `ENTRY_POINTS.md`
 
 The entry-point surface. For the library, run `nm -D` on
 both `.so` files, list every public symbol of the C `.so`, and mark every
@@ -88,7 +89,7 @@ dropped. When you find a dropped or mistranslated region, fix
 Reply with only these items:
 
 - your part, and the file that you wrote or the files that you changed,
-- for `SYMBOLS.md`: the number of entry points, each missing entry and its case, and each
+- for `ENTRY_POINTS.md`: the number of entry points, each missing entry and its case, and each
   difference between the two executables,
 - for `CONFIGS.md`: the numbers of macros and of regions,
 - for the cfg completeness check: each region that you corrected, and the result of the build,

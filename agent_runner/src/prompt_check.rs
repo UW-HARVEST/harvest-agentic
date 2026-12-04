@@ -447,7 +447,9 @@ fn file_problems(files: &PromptFiles, has_skill: &dyn Fn(&str) -> bool) -> Vec<S
             problems.push(format!("{name}: placeholder {placeholder}"));
         }
         for path in references(text) {
-            if !files.contains_key(path) {
+            // Only a run that knows the C build target of `driver` has the facts of the
+            // program, and `output_spec.md` names them for that case.
+            if !files.contains_key(path) && path != crate::shared::PROGRAM_FILE {
                 problems.push(format!("{name}: names the missing file {path}"));
             }
         }
@@ -518,6 +520,7 @@ mod tests {
                     stage_facts: &[],
                 },
             },
+            driver_c_target: None,
             timeout_secs: 1,
             model: None,
             subagent_model: None,
@@ -732,11 +735,13 @@ mod tests {
         );
     }
 
-    /// An arm cannot give its own text under the name of a shared file.
+    /// An arm cannot give its own text under the name of a shared file or of the facts of the
+    /// program.
     #[test]
     #[cfg_attr(miri, ignore)]
     fn an_arm_cannot_replace_a_shared_file() {
-        for (name, _) in crate::shared::FILES {
+        let names = crate::shared::FILES.map(|(name, _)| name);
+        for name in names.into_iter().chain([crate::shared::PROGRAM_FILE]) {
             let case = CaseDir::new().unwrap();
             let toolchain = RustToolchainContext::for_version("1.99.0");
             let env = HashMap::new();
@@ -749,6 +754,7 @@ mod tests {
                 agent: AgentKind::Claude,
                 case: &case,
                 arm: Arm::Baseline(&baseline),
+                driver_c_target: None,
                 timeout_secs: 1,
                 model: None,
                 subagent_model: None,

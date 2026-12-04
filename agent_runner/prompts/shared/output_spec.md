@@ -9,7 +9,9 @@ The framework builds the result and runs tests against it. For this, the result 
   linker name after all preprocessor renames, the C calling convention, and the exact C
   signature. A public type has the C memory layout.
 - Program: when the C build makes an executable, the package has a `[[bin]]` target with the name
-  `driver`. Tests run `driver` in place of the C executable.
+  `driver`. When `inputs/prompts/program.md` exists, it names a C build target: `driver` is the
+  translation of the executable that this target makes. Tests run `driver` in place of the C
+  executable.
 - Tests build the package with `cargo build --release` and the Rust toolchain that
   `RUSTUP_TOOLCHAIN` names. `Cargo.toml` sets `edition = "2021"`. The `default` features select the CMake default of each build
   option.

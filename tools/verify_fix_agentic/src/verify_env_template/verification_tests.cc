@@ -1,7 +1,8 @@
 // Differential verification: original C reference vs. translated Rust.
 //
-// Library: the C reference is linked statically into this binary; declare the
-// C functions you want to test in the extern "C" block and call them directly.
+// Library (when the C build makes a shared library): the C reference is linked
+// statically into this binary; declare the C functions you want to test in the
+// extern "C" block and call them directly.
 // The Rust translation is loaded as a black box via harvest::RustLib and called
 // through the same C-ABI symbol names.
 // Executable: harvest::RunBoth runs the C and the Rust executable on the same
@@ -58,10 +59,5 @@ namespace {
 //   auto [c, rust] = harvest::RunBoth(run);
 //   EXPECT_EQ(rust, c) << harvest::Explain(c, rust);
 // }
-
-TEST(VerifyEnv, RustLibraryLoads) {
-  EXPECT_TRUE(harvest::RustLib::Get().ok())
-      << "RUST_LIB_PATH not set or the translated .so failed to load";
-}
 
 }  // namespace

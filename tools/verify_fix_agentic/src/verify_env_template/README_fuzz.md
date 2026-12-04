@@ -9,7 +9,9 @@ FuzzTest reference docs (Apache-2.0).
 A unit-test run of the ordinary binary also runs each `FUZZ_TEST` for a short
 time. Use `run_tests.sh` for that run, as for all other unit tests.
 
-From the translated project directory, after building the Rust cdylib:
+Run the commands from the translated project directory, after building the Rust package. A
+campaign takes `RUST_LIB_PATH`, `C_BIN_PATH` and `RUST_BIN_PATH` as a test run does (see
+`README.md`). The examples show only the first one:
 
 ```bash
 ./verify_env/build_fuzz.sh
@@ -33,12 +35,17 @@ FUZZ_DURATION_SECONDS=30 RUST_LIB_PATH="$(pwd)/target/release/lib<crate>.so" \
 |---------|---------|---------|
 | `FUZZ_RSS_LIMIT_MB` | `2048` | FuzzTest's per-process RSS soft limit in MiB |
 | `FUZZ_HARD_LIMIT_MB` | `3072` | Campaign cgroup memory limit in MiB, with swap disabled |
+| `FUZZ_FILE_LIMIT_MB` | `2048` | Largest file that a campaign process can write (`ulimit -f`), in MiB |
 | `FUZZ_DURATION_SECONDS` | `120` | Time budget for this property |
 | `FUZZ_INPUT_TIMEOUT_SECONDS` | `10` | Time limit for each property invocation |
 
 FuzzTest detects an exceeded RSS limit and aborts; it can overshoot before the
 check. The cgroup provides a separate hard limit for the campaign and its child
 processes. Keep it above the RSS budget so FuzzTest has room to report a failure.
+A campaign process that writes a file past the file-size limit gets the signal
+`SIGXFSZ` and stops. The campaign then ends with status 153 and no reproducer, and
+the runner prints the reason. When a child process of `RunBoth` goes over the
+limit, the property fails as on a divergence, with a reproducer.
 The outer timeout sends TERM 30 seconds after the campaign budget, then KILL
 after another 5 seconds if needed. Core dumps are disabled for the campaign.
 These limits apply to the campaign, not the agent or its builds. Both build
@@ -55,7 +62,7 @@ manager, explicitly set `FUZZ_HARD_LIMIT_MB=0` to use that external protection.
 This prints a warning and retains the FuzzTest RSS limit and timeouts. Do not
 use this override on an unbounded host.
 
-Record budget increases and their reasons in `HYPOTHESES.md`. Before you raise
+Record budget increases and their reasons in `VERIFY.md`. Before you raise
 a limit, make the inputs of the property smaller: small inputs can expand into
 large outputs, and contexts or retained state can accumulate across iterations.
 

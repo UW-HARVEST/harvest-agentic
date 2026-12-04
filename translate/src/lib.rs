@@ -97,7 +97,7 @@ pub fn transpile(config: Arc<Config>) -> Result<HarvestIR, Box<dyn std::error::E
     // produces the crate, so that the run can write it back out and its output
     // is a self-contained snapshot. Loading it is not the same as revealing it:
     // only the conform stage declares it as an input, which is what holds it
-    // out of the other stages. The agentic translate stage's BuildProjectSpec
+    // out of the other stages. The BuildProjectSpec of the agentic stages
     // takes it too, but reads only a GoogleTest suite's program declaration,
     // to form the project kind `HarvestBench(spec)`.
     let suite = load_test_suite::configured_input_path(&config)
@@ -105,11 +105,11 @@ pub fn transpile(config: Arc<Config>) -> Result<HarvestIR, Box<dyn std::error::E
         .map(|_| scheduler.queue(LoadTestSuite));
 
     let translate = if !config.stages.is_empty() {
+        let spec_inputs: Vec<_> = std::iter::once(load_src).chain(suite).collect();
+        let project_spec = scheduler.queue_after(BuildProjectSpec, &spec_inputs);
         // The initial CargoPackage comes from the translate stage when it
         // runs, otherwise from a previous run's snapshot.
         let package = if config.stages.contains(&Stage::Translate) {
-            let spec_inputs: Vec<_> = std::iter::once(load_src).chain(suite).collect();
-            let project_spec = scheduler.queue_after(BuildProjectSpec, &spec_inputs);
             scheduler.queue_after(TranslateAgentic, &[load_src, project_spec])
         } else {
             let snapshot = config.stage_input.as_deref().ok_or(
@@ -132,12 +132,12 @@ pub fn transpile(config: Arc<Config>) -> Result<HarvestIR, Box<dyn std::error::E
             scheduler.queue(LoadTranslatedPackage::new(snapshot))
         };
         let package = if config.stages.contains(&Stage::Verify) {
-            scheduler.queue_after(VerifyFixAgentic, &[package, load_src])
+            scheduler.queue_after(VerifyFixAgentic, &[package, load_src, project_spec])
         } else {
             package
         };
         let package = if config.stages.contains(&Stage::Quality) {
-            scheduler.queue_after(QualityAgentic, &[package, load_src])
+            scheduler.queue_after(QualityAgentic, &[package, load_src, project_spec])
         } else {
             package
         };
@@ -146,7 +146,7 @@ pub fn transpile(config: Arc<Config>) -> Result<HarvestIR, Box<dyn std::error::E
                 "the conform stage needs an external test suite, but none was found at \
                  tools.load_test_suite.input_path",
             )?;
-            scheduler.queue_after(ConformAgentic, &[package, load_src, suite])
+            scheduler.queue_after(ConformAgentic, &[package, load_src, suite, project_spec])
         } else {
             package
         }

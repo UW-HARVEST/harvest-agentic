@@ -107,7 +107,8 @@ impl AgentInvocation<'_> {
     }
 
     /// Writes what the arm gives every stage. Every arm: into `inputs/prompts/`, the shared
-    /// files of the study. HARVEST: the rules of every stage, the notices of the agent
+    /// files of the study, and `program.md` when the run knows the C build target of `driver`.
+    /// HARVEST: the rules of every stage, the notices of the agent
     /// runtime, the additional prompt files of the run and `run.md`, and the skill that
     /// `cargo_features.md` describes. A baseline: the prompt files, the skills and the workspace
     /// files that the [`Baseline`](crate::Baseline) lists.
@@ -125,6 +126,10 @@ impl AgentInvocation<'_> {
         for (name, text) in crate::shared::FILES {
             write(&prompts, name, text)?;
         }
+        if let Some(target) = self.driver_c_target {
+            let facts = crate::shared::program_facts(target);
+            write(&prompts, crate::shared::PROGRAM_FILE, &facts)?;
+        }
         match self.arm {
             Arm::Harvest {
                 additional_prompts, ..
@@ -141,9 +146,11 @@ impl AgentInvocation<'_> {
             }
             Arm::Baseline(baseline) => {
                 for (path, text) in &baseline.prompt_files {
-                    // A file of an arm must not take the place of a shared file: every arm
-                    // gets the same text.
-                    if crate::shared::FILES.iter().any(|(name, _)| name == path) {
+                    // A file of an arm must not take the place of a shared file or of the
+                    // facts of the program: every arm gets the same text.
+                    if crate::shared::FILES.iter().any(|(name, _)| name == path)
+                        || path == crate::shared::PROGRAM_FILE
+                    {
                         return Err(io::Error::other(format!(
                             "the {} arm gives the prompt file {path}, which is a shared file",
                             baseline.profile
@@ -341,7 +348,7 @@ pub(crate) mod tests {
 
     /// A HARVEST invocation of the verify stage in a new case directory, for a check of what it
     /// writes. With `options`, the run has an additional prompt file of the stage and the tool
-    /// wishlist.
+    /// wishlist, and the program declaration names the C executable of `driver`.
     pub(crate) fn with_invocation(
         agent: AgentKind,
         subagent_model: Option<&str>,
@@ -371,6 +378,7 @@ pub(crate) mod tests {
                 additional_prompts: if options { &additional } else { &[] },
                 stage_facts: &facts,
             },
+            driver_c_target: options.then_some("toyexe"),
             timeout_secs: 1,
             model: Some("provider/main"),
             subagent_model,
@@ -436,8 +444,10 @@ pub(crate) mod tests {
                     AgentKind::OpenCode => "OpenCode",
                 };
                 assert!(files["runtime.md"].contains(runtime));
-                // A stage reads the output specification where its own files name it.
+                // A stage reads the output specification where its own files name it. The
+                // facts of the program name the C build target of `driver`.
                 assert!(files.contains_key("output_spec.md"));
+                assert!(files["program.md"].contains("`toyexe`"));
                 assert_eq!(
                     invocation.prompt(),
                     "You are the main agent of the verification stage of a C-to-Rust translation \
@@ -453,6 +463,11 @@ pub(crate) mod tests {
         with_invocation(AgentKind::Claude, None, false, |off| {
             off.write_files(&RegistryLimits::default(), true).unwrap();
             assert!(!off.case.prompts().join("tool_wishlist.md").exists());
+            // No C build target of `driver`: no facts of the program, and the output
+            // specification as it is.
+            assert!(!off.case.prompts().join("program.md").exists());
+            let spec = fs::read_to_string(off.case.prompts().join("output_spec.md")).unwrap();
+            assert_eq!(spec, include_str!("../prompts/shared/output_spec.md"));
             let run = off.run_file(&RegistryLimits::default(), true);
             assert!(run.contains("## Additional prompt files for the main agent"));
             assert!(run.contains("\nNone.\n"), "{run}");

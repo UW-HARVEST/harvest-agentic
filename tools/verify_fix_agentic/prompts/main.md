@@ -20,18 +20,18 @@ each kind that it has in the same way:
 
 - **Library**: the exported functions. A call's inputs are its arguments; its
   results are the return value, the output buffers, and `errno`.
-- **Executable**: the program that a C file with `main()` builds (the Rust
-  executable is `driver`). A run's inputs are argv, stdin, input files, and
-  the environment; its results are stdout, stderr, the exit status, and the
-  files that it writes.
+- **Executable**: the C executable whose translation is the Rust executable `driver`
+  (see the Program item of `inputs/prompts/output_spec.md`). A run's inputs are
+  argv, stdin, input files, and the environment; its results are stdout,
+  stderr, the exit status, and the files that it writes.
 
 The concrete mechanism you use to compare C against Rust — how you build each
-side and where you write the comparison — is described in the method prompt file
-of this run (see **Step 3**). Everything before it (PLAN.md, the HYPOTHESES.md
-discipline, the surface files, the rules) applies regardless of which comparison
+side and where you write the comparison — is described in the method prompt files
+of this run (see **Step 3**). Everything before it (`PLAN.md`, the hypothesis
+log, the surface files, the rules) applies regardless of which comparison
 mechanism you use.
 
-Your state file is `HYPOTHESES.md`, in the current directory (see Step 1).
+Your state file is `VERIFY.md`, in the current directory (see Step 1).
 
 The rules of this stage are in the prompt files that this file lists above. Read them again
 whenever you are unsure — do not work from memory.
@@ -42,7 +42,7 @@ whenever you are unsure — do not work from memory.
 |---|---|---|
 | surface | `inputs/prompts/verify/surface.md` | Step 2: writes one surface file, or does the cfg completeness check |
 | tester | `inputs/prompts/verify/tester.md` | Step 3: writes the tests of one group of entry points |
-| fixer | `inputs/prompts/verify/fixer.md` | each fix of the Rust code or of a test: a divergence, a missing entry of `SYMBOLS.md`, or a test that does not build |
+| fixer | `inputs/prompts/verify/fixer.md` | each fix of the Rust code or of a test: a divergence, a missing entry of `ENTRY_POINTS.md`, or a test that does not build |
 | reviewer | `inputs/prompts/verify/reviewer.md` | the completion gate: the final review |
 
 ## Step 0: Read PLAN.md FIRST
@@ -65,7 +65,7 @@ prompt files.
 If `PLAN.md` does not exist, the project was small enough that the translator
 chose not to write one; proceed without it.
 
-## Step 1: Maintain `HYPOTHESES.md`
+## Step 1: Maintain `VERIFY.md`
 
 Verification work involves forming hypotheses about why the C and Rust outputs
 differ, then confirming or refuting them. Your context window is finite and
@@ -73,17 +73,17 @@ will be **compacted** when it fills up; after a compaction your memory of which
 hypotheses you already investigated is **lost**, leading to "rediscover the
 same bug three times" loops that waste an entire run.
 
-To prevent this, you MUST maintain the file `HYPOTHESES.md` in the current
-directory as an append-only log of bug hypotheses. The framework wrote it. Its
-`## Hypothesis log` section gives the format of an entry. **Read `HYPOTHESES.md`
+To prevent this, you MUST maintain an append-only log of bug hypotheses in
+your state file `VERIFY.md`. The framework wrote the file. Its
+`## Hypothesis log` section gives the format of an entry. **Read `VERIFY.md`
 now** (right after `PLAN.md`). When an earlier verification left entries in the
-log, continue that log. A rules section in an earlier `HYPOTHESES.md` is out of date. Your rules
+log, continue that log. A rules section in an earlier `VERIFY.md` is out of date. Your rules
 are only in the prompt files.
 
-**Rules of engagement with `HYPOTHESES.md`:**
+**Rules of the hypothesis log:**
 
 1. **Every time you form a new hypothesis** (e.g. "I think `foo()` has an
-   off-by-one in the padding length"), append a new `## H<N>` entry
+   off-by-one in the padding length"), append a new `### H<N>` entry
    immediately, with status `open`. Do NOT wait until you have proof.
 2. **After running a test that bears on a hypothesis**, update its `Status`
    to `confirmed` or `refuted` and write the evidence in `Outcome`. Do NOT
@@ -96,7 +96,7 @@ are only in the prompt files.
    sub-agents. Do not delegate; you maintain it yourself.
 6. **Delegate fixing work aggressively. Your context window is the
    bottleneck — protect it.** Your job as the main agent is to OWN
-   HYPOTHESES.md and OWN execution: building C and Rust, running tests,
+   `VERIFY.md` and OWN execution: building C and Rust, running tests,
    running `nm`, comparing C-vs-Rust outputs, deciding which functions
    diverge. Almost everything else — reading large C source files to
    understand an algorithm, locating the matching Rust code, applying
@@ -106,7 +106,7 @@ are only in the prompt files.
    from what you already see.
 
    Things you keep:
-   - HYPOTHESES.md ownership (sub-agents do NOT edit HYPOTHESES.md)
+   - `VERIFY.md` ownership (sub-agents do NOT edit `VERIFY.md`)
    - Building C / Rust, running cargo test, running nm, output comparison
    - Hypothesis status updates after each test run
    - Per-configuration coverage tracking
@@ -122,7 +122,7 @@ are only in the prompt files.
    Checkout: <wt/<name> (branch <name>), or the current directory>.
    Problem: <the hypothesis H<N> or the build error, the test or the inputs that show it, the C result and the Rust result>.
    Suspected files and functions: <list, or "not known">.
-   More prompt files: <the method prompt files of this run, when the fixer must build or run tests>.
+   More prompt files: <every method prompt file of this run, when the fixer must build or run tests>.
    ```
 7. **When a hypothesis is tied to an entry point or a test, name both in its
    Coverage field.** Example: `Coverage: cfg_parse; Test Init.RejectNull`.
@@ -145,10 +145,10 @@ After the first actions of `inputs/prompts/main_agent.md`:
 ## Step 2: Map the verification surfaces
 
 Before you write any test, produce two files in the working directory.
-`SYMBOLS.md` is the test plan: the tests cover its entry points, and the
+`ENTRY_POINTS.md` is the test plan: the tests cover its entry points, and the
 completion gate checks them. Build the C reference, the Rust artifacts and the test binary
-first: the library `.so` and the executable, for each kind the program has, and the test binary
-that the method prompt file names, so that the testers can build and run their tests. Run
+first: the library `.so` and the executable, for each kind the program has, and every build
+that the method prompt files name, so that the testers can build and run their tests. Run
 the two executables on the same few inputs: such a smoke test finds gross divergences before any
 test exists. Generate
 each file with a separate sub-agent. Each sub-agent reads `inputs/c_src` and the
@@ -156,38 +156,38 @@ built artifacts, and writes exactly one file. Its prompt has this form:
 
 ```
 Read inputs/prompts/verify/surface.md and do the task in it.
-Your part: <SYMBOLS.md | CONFIGS.md | the cfg completeness check>.
+Your part: <ENTRY_POINTS.md | CONFIGS.md | the cfg completeness check>.
 Built artifacts: <the paths of the C and the Rust library and executable>.
 ```
 
 | Part | What it maps |
 |---|---|
-| `SYMBOLS.md` | the entry points: the exported symbols, and the options and commands of the executable |
+| `ENTRY_POINTS.md` | the entry points: the exported symbols, and the options and commands of the executable |
 | `CONFIGS.md` | the conditional compilation: the macros and the conditional regions |
 | the cfg completeness check | each region of `CONFIGS.md`, checked and corrected in `src/` |
 
-Dispatch `SYMBOLS.md` and `CONFIGS.md` in parallel. When `CONFIGS.md` is
-complete, dispatch the cfg completeness check. Step 3 starts when `SYMBOLS.md`
+Dispatch `ENTRY_POINTS.md` and `CONFIGS.md` in parallel. When `CONFIGS.md` is
+complete, dispatch the cfg completeness check. Step 3 starts when `ENTRY_POINTS.md`
 is complete. It does not wait for the cfg completeness check.
 
-The sub-agent of `SYMBOLS.md` reports the diff, and the differences between
+The sub-agent of `ENTRY_POINTS.md` reports the diff, and the differences between
 the two executables. It does not change any code. When the diff is not empty,
 dispatch a separate sub-agent (a fixer) to resolve it (add the export or the wiring, or translate the
 missing C source). Do not stub a missing entry to empty the diff. A stub
 that claims behavior is worse than a missing entry.
 
 Step 3 tests the entry points ("Tests" of `inputs/prompts/verify/verify_rules.md`) and the
-generic boundaries of `inputs/prompts/verify/verify_rules.md`. The notes of the entry points that
-cannot be tested are yours: write them in `SYMBOLS.md` from the replies of the testers.
+generic boundaries of `inputs/prompts/verify/verify_rules.md`. The notes that "Tests" asks for
+are yours: write them in `ENTRY_POINTS.md` from the replies of the testers.
 
 ## Step 3: Test and fix
 
-The method prompt file of this run tells how you build both sides, where the tests are, and how
-you run them. `inputs/prompts/run.md` lists it with the additional prompt files for the main
-agent. Do what it tells.
+The method prompt files of this run tell how you build both sides, where the tests are, and how
+you run them. `inputs/prompts/run.md` marks each of them as a method prompt file, in its list of
+the additional prompt files for the main agent. Do what they tell.
 
-Give the writing of the tests to tester sub-agents. Split the entry points of `SYMBOLS.md` into
-groups of related entry points, for example an area of the API or a family of commands, and send
+Give the writing of the tests to tester sub-agents. Split the entry points of `ENTRY_POINTS.md`
+into related groups, for example an area of the API or a family of commands, and send
 one tester for each group, in parallel, each in its own git worktree. Do not write the tests
 yourself: your context is for the hypotheses and the results. Send a tester with this prompt:
 
@@ -195,8 +195,8 @@ yourself: your context is for the hypotheses and the results. Send a tester with
 Read inputs/prompts/verify/tester.md and do the task in it.
 Checkout: <wt/<name> (branch <name>)>.
 Your part: <the entry points of the group>.
-Test file: <a new file name for the tests of this part>.
-More prompt files: <the method prompt files of this run>.
+Test file: <the path of a new test file for this part, where the method prompt files tell>.
+More prompt files: <every method prompt file of this run>.
 ```
 
 For each tester and each fixer that returns, merge its branch, build the tests, and run the
@@ -209,9 +209,9 @@ Work through this checklist before you declare verification complete. Passing
 tests on the inputs you happened to pick are not completion. Re-read this
 list after your last fix.
 
-- [ ] `SYMBOLS.md` has no open missing-entry rows. For the library, the
+- [ ] `ENTRY_POINTS.md` has no open missing-entry rows. For the library, the
       `nm -D` symbol diff between the C `.so` and the Rust `.so` is empty.
-- [ ] A reviewer compared `HYPOTHESES.md`, the test files, and `SYMBOLS.md`.
+- [ ] A reviewer compared `VERIFY.md`, the test files, and `ENTRY_POINTS.md`.
       It checked that every entry point has a test or a note with evidence,
       and that every `confirmed` or `fixed` hypothesis has a passing test. It
       compared C and Rust in experiments of its own. Its findings are fixed,
@@ -219,7 +219,7 @@ list after your last fix.
 
 Send the reviewer one time, when you have no more fixes to make. After the review:
 
-- Write the number of its findings in `HYPOTHESES.md`, under the heading `Review`. After a
+- Write the number of its findings in `VERIFY.md`, under the heading `Review`. After a
   compaction, this tells that the review is done.
 - Fix each finding. Write the findings that you cannot fix under `Review` as open findings,
   with the reason.
@@ -229,5 +229,5 @@ Send the reviewer with this prompt:
 
 ```
 Read inputs/prompts/verify/reviewer.md and do the task in it.
-More prompt files: <the method prompt files of this run>.
+More prompt files: <every method prompt file of this run>.
 ```

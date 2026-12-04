@@ -12,6 +12,7 @@
 //! a copy of them, and restores and reports any change before the freeze.
 
 use agent_runner::{AgentInvocation, AgentPhase, Arm, CaseDir, StageFact};
+use build_project_spec::ProjectSpec;
 use full_source::{CargoPackage, RawSource};
 use harvest_core::config::{ToolConfig, unknown_field_warning};
 use harvest_core::tools::{RunContext, Tool};
@@ -74,6 +75,10 @@ impl Tool for QualityAgentic {
             .ir_snapshot
             .get::<RawSource>(inputs[1])
             .ok_or("No RawSource representation found in IR")?;
+        let project_spec = context
+            .ir_snapshot
+            .get::<ProjectSpec>(inputs[2])
+            .ok_or("No ProjectSpec representation found in IR")?;
 
         let case = CaseDir::for_run(&context.config)?;
         let workspace = case.workspace();
@@ -100,6 +105,7 @@ impl Tool for QualityAgentic {
                 additional_prompts: &[],
                 stage_facts: &facts,
             },
+            driver_c_target: project_spec.kind.driver_c_target(),
             timeout_secs: config.timeout_secs,
             model: config.model.as_deref(),
             subagent_model: config.subagent_model.as_deref(),
@@ -472,6 +478,7 @@ mod tests {
                 additional_prompts: &[],
                 stage_facts: &facts,
             },
+            driver_c_target: None,
             timeout_secs: 1,
             model: None,
             subagent_model: None,

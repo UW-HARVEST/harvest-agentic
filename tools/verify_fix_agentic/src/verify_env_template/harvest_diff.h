@@ -25,6 +25,8 @@
 #include <string>
 #include <vector>
 
+#include "gtest/gtest.h"
+
 namespace harvest {
 
 // --- Output buffers ---------------------------------------------------------
@@ -130,18 +132,23 @@ inline std::string Explain(const Observation& c, const Observation& rust) {
 // --- Executable runs --------------------------------------------------------
 
 // One run of an executable: argv[1..], stdin, input files written into the
-// working directory, and the names of output files to read back afterwards.
-// The timeout applies to each process; RunBoth runs two of them per call.
+// working directory (a name can have directories: "dir/a.txt"), environment
+// variables added to the fixed environment of RunExecutable (a fixed variable
+// of the same name gets the new value), and the names of output files to read
+// back afterwards. The timeout applies to each process; RunBoth runs two of
+// them per call.
 struct Run {
   std::vector<std::string> args;
   std::string stdin_data;
   std::map<std::string, std::string> input_files;
+  std::map<std::string, std::string> env;
   std::vector<std::string> output_files;
   double timeout_secs = 3;
 };
 
 // The observable result of one run. `error` is set when the run could not be
-// done at all (missing executable path, fork failure); it never compares equal.
+// done at all (unusable executable path, fork failure) or went over the
+// file-size limit of the run; it never compares equal.
 struct RunResult {
   std::string error;
   int exit_code = -1;   // valid when the process exited
@@ -164,9 +171,11 @@ inline std::string ReadFile(const std::filesystem::path& p) {
 
 // Runs `exe` once with argv[0] = `argv0` in the directory `base`, which it
 // empties first: a working directory and a HOME inside `base`, a fixed small
-// environment, stdin from a file, and stdout and stderr to files (so large
-// output cannot block). The process runs in its own process group; the group
-// is killed at the timeout and after the run.
+// environment plus `run.env`, stdin from a file, and stdout and stderr to files
+// (so large output cannot block). The process runs in its own process group;
+// the group is killed at the timeout and after the run.
+// MALLOC_PERTURB_ makes glibc malloc fill new and freed memory with non-zero
+// bytes, so a read of uninitialized or freed heap memory does not see zeros.
 inline RunResult RunExecutable(const std::string& exe, const std::string& argv0,
                                const Run& run, const std::filesystem::path& base) {
   namespace fs = std::filesystem;
@@ -176,6 +185,7 @@ inline RunResult RunExecutable(const std::string& exe, const std::string& argv0,
   fs::create_directories(cwd);
   fs::create_directories(home);
   for (const auto& [name, data] : run.input_files) {
+    fs::create_directories((cwd / name).parent_path());
     std::ofstream(cwd / name, std::ios::binary) << data;
   }
   std::ofstream(base / "stdin", std::ios::binary) << run.stdin_data;
@@ -185,9 +195,13 @@ inline RunResult RunExecutable(const std::string& exe, const std::string& argv0,
   std::vector<char*> argv;
   for (auto& a : argv_s) argv.push_back(a.data());
   argv.push_back(nullptr);
-  std::vector<std::string> env_s = {
-      "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=" + home.string(),
-      "TMPDIR=" + base.string(), "LC_ALL=C", "TZ=UTC"};
+  std::map<std::string, std::string> env = {
+      {"PATH", "/usr/local/bin:/usr/bin:/bin"}, {"HOME", home.string()},
+      {"TMPDIR", base.string()}, {"LC_ALL", "C"}, {"TZ", "UTC"},
+      {"MALLOC_PERTURB_", "165"}};
+  for (const auto& [name, value] : run.env) env[name] = value;
+  std::vector<std::string> env_s;
+  for (const auto& [name, value] : env) env_s.push_back(name + "=" + value);
   std::vector<char*> envp;
   for (auto& e : env_s) envp.push_back(e.data());
   envp.push_back(nullptr);
@@ -227,6 +241,10 @@ inline RunResult RunExecutable(const std::string& exe, const std::string& argv0,
     if (WIFEXITED(status)) r.exit_code = WEXITSTATUS(status);
     if (WIFSIGNALED(status)) r.term_signal = WTERMSIG(status);
   }
+  if (r.term_signal == SIGXFSZ) {
+    r.error = "the process wrote a file larger than the file-size limit of the run";
+    return r;
+  }
   r.out = ReadFile(base / "stdout");
   r.err = ReadFile(base / "stderr");
   for (const auto& name : run.output_files) {
@@ -238,7 +256,8 @@ inline RunResult RunExecutable(const std::string& exe, const std::string& argv0,
 // Runs the C reference executable (C_BIN_PATH) and the translated executable
 // (RUST_BIN_PATH) on the same Run, one after the other in the same fresh
 // directory, so that paths in their output are the same. Both get the same
-// argv[0]: the file name of the C executable.
+// argv[0]: the file name of the C executable. When a variable does not name an
+// executable file by an absolute path, the current test fails.
 inline std::pair<RunResult, RunResult> RunBoth(const Run& run) {
   namespace fs = std::filesystem;
   auto failed = [](const std::string& error) {
@@ -246,11 +265,18 @@ inline std::pair<RunResult, RunResult> RunBoth(const Run& run) {
     r.error = error;
     return std::pair{r, r};
   };
+  for (const char* name : {"C_BIN_PATH", "RUST_BIN_PATH"}) {
+    const char* path = std::getenv(name);
+    if (path == nullptr || path[0] != '/' || !fs::is_regular_file(path) ||
+        access(path, X_OK) != 0) {
+      const std::string error = std::string(name) +
+          " must name an executable file by an absolute path (see verify_env/README.md)";
+      ADD_FAILURE() << "harvest::RunBoth: " << error;
+      return failed(error);
+    }
+  }
   const char* c_bin = std::getenv("C_BIN_PATH");
   const char* rust_bin = std::getenv("RUST_BIN_PATH");
-  if (c_bin == nullptr || rust_bin == nullptr) {
-    return failed("set C_BIN_PATH and RUST_BIN_PATH (see verify_env/README.md)");
-  }
   std::string base = (fs::temp_directory_path() / "harvest-run-XXXXXX").string();
   if (mkdtemp(base.data()) == nullptr) {
     return failed(std::string("mkdtemp: ") + std::strerror(errno));

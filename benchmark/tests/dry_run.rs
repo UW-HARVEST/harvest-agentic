@@ -274,7 +274,7 @@ fn a_later_stage_is_rendered_from_a_snapshot() {
         "// the translation\n"
     );
     for file in [
-        "workspace/HYPOTHESES.md",
+        "workspace/VERIFY.md",
         "inputs/prompts/verify/main.md",
         "inputs/c_src/toy.c",
     ] {

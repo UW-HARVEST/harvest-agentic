@@ -3,9 +3,8 @@
 # coverage instrumentation, for a coverage-guided FUZZ_TEST campaign. Uses a separate build directory (build-fuzz) — never toggle the
 # fuzzing flag inside an existing build dir.
 #
-# Requires the translated Rust cdylib to exist. Then run a campaign with:
-#   RUST_LIB_PATH=<abs path to .so> \
-#     ./run_fuzz.sh Suite.PropertyName
+# Then run a campaign, with the environment of the tests (see README.md):
+#   ./run_fuzz.sh Suite.PropertyName
 # Campaign budgets are configured at the top of run_fuzz.sh.
 set -euo pipefail
 
@@ -19,6 +18,6 @@ CC=clang CXX=clang++ shared_build build-fuzz \
 
 echo
 echo "Built build-fuzz/verification_tests"
-echo "Fuzz: RUST_LIB_PATH=<abs path to translated .so> \\"
-echo "      ./run_fuzz.sh Suite.PropertyName"
+echo "Fuzz: ./run_fuzz.sh Suite.PropertyName"
+echo "      with RUST_LIB_PATH, C_BIN_PATH and RUST_BIN_PATH as README.md shows"
 echo "Budgets: edit the configuration block at the top of run_fuzz.sh"

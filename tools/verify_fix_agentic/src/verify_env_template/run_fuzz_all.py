@@ -3,10 +3,11 @@
 
 Usage, from the project directory, after build_fuzz.sh:
 
-  RUST_LIB_PATH=<abs path to the Rust .so> ./verify_env/run_fuzz_all.py [options] [PROP[=SECONDS] ...]
+  ./verify_env/run_fuzz_all.py [options] [PROP[=SECONDS] ...]
 
 PROP is Suite.Property. With no PROP, the script runs every property that the fuzzing binary
-lists. PROP=SECONDS gives that property its own duration.
+lists. PROP=SECONDS gives that property its own duration. The campaigns take the paths of the
+Rust library and of the executables from the environment (see README.md).
 
 Options:
   --seconds S   duration of each campaign without its own (default: FUZZ_DURATION_SECONDS,
@@ -285,8 +286,6 @@ def main():
     if args.list:
         print("\n".join(list_properties()))
         return 0
-    if not os.environ.get("RUST_LIB_PATH", "").startswith("/"):
-        sys.exit("run_fuzz_all.py: RUST_LIB_PATH must name the Rust library by an absolute path")
     if os.environ.get("FUZZ_HARD_LIMIT_MB") == "0":
         log("WARNING: FUZZ_HARD_LIMIT_MB=0 turns off the memory limit of each campaign, and the "
             "campaigns run at the same time. Use it only when an outside container or cgroup "

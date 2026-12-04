@@ -24,6 +24,7 @@
 
 use agent_runner::case_dir::INPUTS;
 use agent_runner::{AgentInvocation, AgentPhase, Arm, CaseDir, StageFact};
+use build_project_spec::ProjectSpec;
 use full_source::{CargoPackage, ExternalTestSuite, RawSource, TestSuiteKind};
 use harvest_core::config::{ToolConfig, unknown_field_warning};
 use harvest_core::stage_manifest::SUITE_DIR;
@@ -153,6 +154,10 @@ impl Tool for ConformAgentic {
             .ir_snapshot
             .get::<ExternalTestSuite>(inputs[2])
             .ok_or("No ExternalTestSuite representation found in IR")?;
+        let project_spec = context
+            .ir_snapshot
+            .get::<ProjectSpec>(inputs[3])
+            .ok_or("No ProjectSpec representation found in IR")?;
 
         // The agent refines case_dir/workspace/, the materialized CargoPackage. The C source and
         // the external suite are read-only inputs in case_dir/inputs/ (see agent_runner::CaseDir).
@@ -182,6 +187,7 @@ impl Tool for ConformAgentic {
                 additional_prompts: &[],
                 stage_facts: &facts,
             },
+            driver_c_target: project_spec.kind.driver_c_target(),
             timeout_secs: config.timeout_secs,
             model: config.model.as_deref(),
             subagent_model: config.subagent_model.as_deref(),
@@ -273,6 +279,7 @@ mod tests {
                     additional_prompts: &[],
                     stage_facts: &facts,
                 },
+                driver_c_target: None,
                 timeout_secs: 1,
                 model: None,
                 subagent_model: None,

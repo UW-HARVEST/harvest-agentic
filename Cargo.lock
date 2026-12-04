@@ -925,6 +925,7 @@ name = "conform_agentic"
 version = "0.1.0"
 dependencies = [
  "agent_runner",
+ "build_project_spec",
  "full_source",
  "harvest_core",
  "serde",
@@ -2213,6 +2214,7 @@ name = "quality_agentic"
 version = "0.1.0"
 dependencies = [
  "agent_runner",
+ "build_project_spec",
  "full_source",
  "harvest_core",
  "include_dir",
@@ -3386,6 +3388,7 @@ name = "verify_fix_agentic"
 version = "0.1.0"
 dependencies = [
  "agent_runner",
+ "build_project_spec",
  "full_source",
  "harvest_core",
  "serde",

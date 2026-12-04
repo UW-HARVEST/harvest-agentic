@@ -4,7 +4,7 @@ project(harvest_verify_env C CXX)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 99)
-# compile_commands.json in the build directory: check_compile.py takes the
+# compile_commands.json in the build directory: test_file.py takes the
 # compile command of the test files from it.
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
@@ -32,9 +32,11 @@ FetchContent_MakeAvailable(googletest{FUZZTEST_MAKEAVAIL})
 enable_testing()
 include(GoogleTest)
 {FUZZTEST_SETUP_FLAGS}
-# C reference under test, compiled INTO the test binary. The translated Rust
-# is a black box loaded via dlopen at run time (see rust_lib.h) — never linked
-# here, so the two sides' same-named exports do not collide.
+# C reference under test, compiled INTO the test binary when the C build makes a
+# shared library. The translated Rust is a black box loaded via dlopen at run
+# time (see rust_lib.h) — never linked here, so the two sides' same-named
+# exports do not collide. Without a shared library, the test binary has no C
+# reference: the tests run the executables.
 # The C source: inputs/c_src of the checkout. To build elsewhere, pass
 # -DHARVEST_C_SRC=<directory> (for example a snapshot's .harvest/c_src).
 # import_c_build.py takes the sources, compile settings and libraries from the C
@@ -51,10 +53,24 @@ if(NOT C_BUILD_IMPORT_RESULT EQUAL 0)
   message(FATAL_ERROR "import_c_build.py could not describe the C build (see above)")
 endif()
 include("${CMAKE_BINARY_DIR}/c-build/c_build.cmake")
-add_library(c_under_test STATIC ${C_UNDER_TEST_SOURCES})
-target_include_directories(c_under_test PUBLIC ${C_UNDER_TEST_INCLUDE_DIRECTORIES})
-target_link_libraries(c_under_test PUBLIC ${C_UNDER_TEST_LIBRARIES})
-target_compile_options(c_under_test PRIVATE -w)
+if(C_UNDER_TEST_SOURCES)
+  add_library(c_under_test STATIC ${C_UNDER_TEST_SOURCES})
+  target_include_directories(c_under_test PUBLIC ${C_UNDER_TEST_INCLUDE_DIRECTORIES})
+  target_link_libraries(c_under_test PUBLIC ${C_UNDER_TEST_LIBRARIES})
+  target_compile_options(c_under_test PRIVATE -w)
+endif()
+# HARVEST_C_COVERAGE (set by build_coverage.sh): the C reference without optimization and with
+# coverage instrumentation, only to measure which C code the tests execute. The optimization
+# options of the C project are removed. The test files and the frameworks are not instrumented.
+if(HARVEST_C_COVERAGE AND TARGET c_under_test)
+  foreach(source IN LISTS C_UNDER_TEST_SOURCES)
+    get_property(options SOURCE "${source}" PROPERTY COMPILE_OPTIONS)
+    list(FILTER options EXCLUDE REGEX "^-O")
+    set_property(SOURCE "${source}" PROPERTY COMPILE_OPTIONS ${options})
+  endforeach()
+  target_compile_options(c_under_test PRIVATE -O0 --coverage)
+  target_link_options(c_under_test INTERFACE --coverage)
+endif()
 
 # The test files: verification_tests.cc and tests/*.cc of HARVEST_TEST_DIR
 # (see shared_build.sh).
@@ -62,10 +78,13 @@ set(HARVEST_TEST_DIR "${CMAKE_CURRENT_SOURCE_DIR}" CACHE PATH "Directory of the 
 file(GLOB VERIFY_TEST_SOURCES CONFIGURE_DEPENDS "${HARVEST_TEST_DIR}/tests/*.cc")
 add_executable(verification_tests
      "${HARVEST_TEST_DIR}/verification_tests.cc" ${VERIFY_TEST_SOURCES})
-target_include_directories(verification_tests PRIVATE
-     "${HARVEST_TEST_DIR}" "${HARVEST_C_SRC}/include")
+target_include_directories(verification_tests PRIVATE "${HARVEST_TEST_DIR}")
 # The test framework links first, so its main() is the one the linker takes,
 # also when a C source file defines main() for the program's executable.
 {TEST_LINK}
-target_link_libraries(verification_tests PRIVATE c_under_test ${CMAKE_DL_LIBS})
+if(TARGET c_under_test)
+  target_include_directories(verification_tests PRIVATE "${HARVEST_C_SRC}/include")
+  target_link_libraries(verification_tests PRIVATE c_under_test)
+endif()
+target_link_libraries(verification_tests PRIVATE ${CMAKE_DL_LIBS})
 gtest_discover_tests(verification_tests)

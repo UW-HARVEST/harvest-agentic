@@ -14,6 +14,7 @@ use agent_runner::{
     AdditionalPrompt, AgentInvocation, AgentPhase, Arm, Baseline, CaseDir, PreparedAgent,
     RustToolchainContext,
 };
+use build_project_spec::ProjectSpec;
 use full_source::{CargoPackage, RawSource};
 use harvest_core::config::{AgentKind, Profile, ToolConfig, unknown_field_warning};
 use harvest_core::tools::{RunContext, Tool};
@@ -27,8 +28,8 @@ use tracing::{info, warn};
 mod baseline;
 
 /// The state file of the main agent, which the framework writes into the workspace as
-/// `HYPOTHESES.md` before the agent starts: the format of a log entry. It holds no rules.
-const HYPOTHESES_MD: &str = include_str!("hypotheses_md.md");
+/// `VERIFY.md` before the agent starts: the format of a log entry. It holds no rules.
+const VERIFY_MD: &str = include_str!("verify_md.md");
 
 /// The prompt files of the stage, by their name in `inputs/prompts/verify/`: the main agent, the
 /// rules of the verification, and the sub-agent roles.
@@ -76,6 +77,8 @@ const VE_RUN_TESTS_SH: &str = include_str!("verify_env_template/run_tests.sh");
 const VE_MEMORY_SCOPE_SH: &str = include_str!("verify_env_template/memory_scope.sh");
 const VE_SHARED_BUILD_SH: &str = include_str!("verify_env_template/shared_build.sh");
 const VE_TEST_FILE_PY: &str = include_str!("verify_env_template/test_file.py");
+const VE_BUILD_COVERAGE_SH: &str = include_str!("verify_env_template/build_coverage.sh");
+const VE_COVERAGE_REPORT_PY: &str = include_str!("verify_env_template/coverage_report.py");
 const VE_IMPORT_C_BUILD_PY: &str = include_str!("verify_env_template/import_c_build.py");
 const VE_README: &str = include_str!("verify_env_template/README.md");
 
@@ -139,6 +142,10 @@ impl Tool for VerifyFixAgentic {
             .ir_snapshot
             .get::<RawSource>(inputs[1])
             .ok_or("No RawSource representation found in IR")?;
+        let project_spec = context
+            .ir_snapshot
+            .get::<ProjectSpec>(inputs[2])
+            .ok_or("No ProjectSpec representation found in IR")?;
 
         // The agent works in case_dir/workspace/, the materialized CargoPackage. The C source is
         // this stage's oracle, a read-only input in case_dir/inputs/ (see agent_runner::CaseDir).
@@ -158,14 +165,15 @@ impl Tool for VerifyFixAgentic {
             agent,
             context.config.teamclaude,
             &rust_toolchain_context,
+            project_spec.kind.driver_c_target(),
         )?;
         let reference_guard = case.lock_inputs()?;
         if let Some(dry_run) = prepared.run()? {
             return Ok(Box::new(dry_run));
         }
         info!("Verification complete");
-        if matches!(kit, Kit::Harvest { .. }) && !workspace.join("HYPOTHESES.md").exists() {
-            warn!("The agent removed HYPOTHESES.md, which the framework wrote");
+        if matches!(kit, Kit::Harvest { .. }) && !workspace.join("VERIFY.md").exists() {
+            warn!("The agent removed VERIFY.md, which the framework wrote");
         }
 
         // Keep the gtest/fuzztest verification environment in the frozen output (like the
@@ -228,6 +236,7 @@ impl Kit {
         agent: AgentKind,
         teamclaude: bool,
         rust_toolchain: &'a RustToolchainContext,
+        driver_c_target: Option<&'a str>,
     ) -> Result<PreparedAgent<'a>, Box<dyn std::error::Error>> {
         let prepared = agent_runner::prepare_agent(AgentInvocation {
             phase: AgentPhase::Verify,
@@ -240,6 +249,7 @@ impl Kit {
                 },
                 Kit::Baseline(baseline) => Arm::Baseline(baseline),
             },
+            driver_c_target,
             timeout_secs: config.timeout_secs,
             model: config.model.as_deref(),
             subagent_model: config.subagent_model.as_deref(),
@@ -269,13 +279,16 @@ impl Kit {
 /// selects the method, and fuzzing adds its part to the gtest one.
 fn additional_prompts(config: &Config) -> Vec<AdditionalPrompt> {
     let stage = AgentPhase::Verify.prompt_dir();
-    let method = "the test method of this run: how you build, write and run the tests";
+    let method = "method prompt file: how you build, write and run the tests";
     let mut files = Vec::new();
     match config.verify_harness {
         VerifyHarness::Gtest => {
             files.push((METHOD_GTEST, method));
             if config.fuzz {
-                files.push((FUZZTEST, "property tests and their campaigns"));
+                files.push((
+                    FUZZTEST,
+                    "method prompt file: property tests and their campaigns",
+                ));
             }
         }
         VerifyHarness::Libloading => files.push((METHOD_LIBLOADING, method)),
@@ -293,13 +306,13 @@ fn additional_prompts(config: &Config) -> Vec<AdditionalPrompt> {
 }
 
 /// Writes the files of a HARVEST stage. Into `inputs/prompts/verify/`: the prompt
-/// files of the stage. Into the workspace: `HYPOTHESES.md`, the state file of the main agent. A
+/// files of the stage. Into the workspace: `VERIFY.md`, the state file of the main agent. A
 /// log that an earlier verification left in the crate stays: the agent continues it.
 fn write_stage_files(case: &CaseDir) -> std::io::Result<()> {
     case.write_prompts(AgentPhase::Verify.prompt_dir(), &STAGE_FILES)?;
-    let hypotheses = case.workspace().join("HYPOTHESES.md");
-    if !hypotheses.exists() {
-        fs::write(hypotheses, HYPOTHESES_MD)?;
+    let state = case.workspace().join("VERIFY.md");
+    if !state.exists() {
+        fs::write(state, VERIFY_MD)?;
     }
     Ok(())
 }
@@ -346,6 +359,8 @@ fn materialize_verify_env(case: &CaseDir, fuzz: bool) -> Result<(), Box<dyn std:
         ("README.md", VE_README, false),
         ("build.sh", VE_BUILD_SH, true),
         ("test_file.py", VE_TEST_FILE_PY, true),
+        ("build_coverage.sh", VE_BUILD_COVERAGE_SH, true),
+        ("coverage_report.py", VE_COVERAGE_REPORT_PY, true),
         ("run_tests.sh", VE_RUN_TESTS_SH, true),
         ("memory_scope.sh", VE_MEMORY_SCOPE_SH, false),
         ("shared_build.sh", VE_SHARED_BUILD_SH, false),
@@ -547,13 +562,15 @@ pub(crate) mod tests {
             let root = tmp.path();
             fs::create_dir(root.join("build-fuzz")).unwrap();
             fs::create_dir(root.join("bin")).unwrap();
-            fs::write(root.join("fake rust.so"), "").unwrap();
             write_script(&root.join("run_fuzz.sh"), VE_RUN_FUZZ_SH).unwrap();
             fs::write(root.join("memory_scope.sh"), VE_MEMORY_SCOPE_SH).unwrap();
+            // Records its arguments and the file-size limit it runs under, in the 512-byte blocks
+            // of sh.
             write_script(
                 &root.join("build-fuzz/verification_tests"),
                 r#"#!/bin/sh
 printf '%s\n' "$@" > "$OBSERVED"
+ulimit -f > "$OBSERVED_LIMIT"
 exit "$FAKE_EXIT"
 "#,
             )
@@ -583,8 +600,8 @@ exit 86
             let mut paths = vec![root.join("bin")];
             paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
             cmd.env("PATH", std::env::join_paths(paths).unwrap())
-                .env("RUST_LIB_PATH", root.join("fake rust.so"))
                 .env("OBSERVED", root.join("observed"))
+                .env("OBSERVED_LIMIT", root.join("observed_limit"))
                 .env("SCOPE_ARGS", root.join("scope_args"))
                 .env("FAKE_EXIT", "0")
                 .env("FUZZ_HARD_LIMIT_MB", "0");
@@ -600,6 +617,10 @@ exit 86
             assert_eq!(
                 fs::read_to_string(root.join("observed")).unwrap(),
                 "--fuzz=Suite.Property\n--fuzz_for=120s\n--rss_limit_mb=2048\n--time_limit_per_input=10s\n"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("observed_limit")).unwrap(),
+                "4194304\n"
             );
 
             fs::write(
@@ -618,12 +639,17 @@ exit 86
                 .env("FUZZ_RSS_LIMIT_MB", "512")
                 .env("FUZZ_DURATION_SECONDS", "30")
                 .env("FUZZ_INPUT_TIMEOUT_SECONDS", "2")
+                .env("FUZZ_FILE_LIMIT_MB", "8")
                 .output()
                 .unwrap();
             assert!(output.status.success(), "{output:?}");
             assert_eq!(
                 fs::read_to_string(root.join("observed")).unwrap(),
                 "--fuzz=Suite.Property\n--fuzz_for=30s\n--rss_limit_mb=512\n--time_limit_per_input=2s\n"
+            );
+            assert_eq!(
+                fs::read_to_string(root.join("observed_limit")).unwrap(),
+                "16384\n"
             );
         }
 
@@ -654,8 +680,8 @@ exit 86
                 ("FUZZ_RSS_LIMIT_MB", "99999999999999999"),
                 ("FUZZ_DURATION_SECONDS", "inf"),
                 ("FUZZ_INPUT_TIMEOUT_SECONDS", "0"),
+                ("FUZZ_FILE_LIMIT_MB", "0"),
                 ("FUZZ_HARD_LIMIT_MB", "2048"),
-                ("RUST_LIB_PATH", "relative.so"),
             ] {
                 let output = command(tmp.path()).env(name, value).output().unwrap();
                 assert_eq!(output.status.code(), Some(2), "{name}={value}: {output:?}");
@@ -708,15 +734,15 @@ exit 86
             let root = tmp.path();
             fs::create_dir(root.join("build-test")).unwrap();
             fs::create_dir(root.join("bin")).unwrap();
-            fs::write(root.join("fake rust.so"), "").unwrap();
             write_script(&root.join("run_tests.sh"), VE_RUN_TESTS_SH).unwrap();
             fs::write(root.join("memory_scope.sh"), VE_MEMORY_SCOPE_SH).unwrap();
-            // Records its arguments and the address-space limit it runs under.
+            // Records its arguments, and the address-space limit (KiB) and the file-size limit
+            // (512-byte blocks of sh) it runs under.
             write_script(
                 &root.join("build-test/verification_tests"),
                 r#"#!/bin/sh
 printf '%s\n' "$@" > "$OBSERVED"
-ulimit -v > "$OBSERVED_LIMIT"
+{ ulimit -v; ulimit -f; } > "$OBSERVED_LIMIT"
 exit "$FAKE_EXIT"
 "#,
             )
@@ -745,7 +771,6 @@ exit 86
             let mut paths = vec![root.join("bin")];
             paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
             cmd.env("PATH", std::env::join_paths(paths).unwrap())
-                .env("RUST_LIB_PATH", root.join("fake rust.so"))
                 .env("OBSERVED", root.join("observed"))
                 .env("OBSERVED_LIMIT", root.join("observed_limit"))
                 .env("SCOPE_ARGS", root.join("scope_args"))
@@ -755,7 +780,7 @@ exit 86
         }
 
         #[test]
-        fn passes_arguments_and_applies_address_space_limit() {
+        fn passes_arguments_and_applies_process_limits() {
             let tmp = fixture();
             let root = tmp.path();
             let output = command(root)
@@ -769,19 +794,20 @@ exit 86
             );
             assert_eq!(
                 fs::read_to_string(root.join("observed_limit")).unwrap(),
-                "2097152\n"
+                "2097152\n4194304\n"
             );
 
             // An override applies, and the test binary's exit code passes through.
             let output = command(root)
                 .env("TEST_AS_LIMIT_MB", "512")
+                .env("TEST_FILE_LIMIT_MB", "8")
                 .env("FAKE_EXIT", "42")
                 .output()
                 .unwrap();
             assert_eq!(output.status.code(), Some(42), "{output:?}");
             assert_eq!(
                 fs::read_to_string(root.join("observed_limit")).unwrap(),
-                "524288\n"
+                "524288\n16384\n"
             );
         }
 
@@ -791,7 +817,7 @@ exit 86
             for (name, value) in [
                 // The cgroup limit must stay above the per-process limit.
                 ("TEST_HARD_LIMIT_MB", "2048"),
-                ("RUST_LIB_PATH", "relative.so"),
+                ("TEST_FILE_LIMIT_MB", "0"),
             ] {
                 let output = command(tmp.path()).env(name, value).output().unwrap();
                 assert_eq!(output.status.code(), Some(2), "{name}={value}: {output:?}");
@@ -968,7 +994,9 @@ exit 86
             fs::write(path, "# the crate of the earlier stage\n").unwrap();
         }
         let toolchain = RustToolchainContext::for_version("1.99.0");
-        let prepared = kit.prepare(&case, config, agent, true, &toolchain).unwrap();
+        let prepared = kit
+            .prepare(&case, config, agent, true, &toolchain, None)
+            .unwrap();
         let guard = case.lock_inputs().unwrap();
         let received = prepared.received().unwrap();
         check(&case);
@@ -1010,13 +1038,17 @@ exit 86
                     "{harness} fuzz={fuzz}"
                 );
                 let files = agent_runner::prompt_check::load(&inputs).unwrap();
-                // Only the method files of this run are there, and run.md lists them.
+                // Only the method files of this run are there, and run.md lists each of them
+                // under the name that main.md uses for them.
                 for name in ["method_gtest.md", "method_libloading.md", "fuzztest.md"] {
                     let on = method.contains(&name);
                     assert_eq!(files.contains_key(&format!("verify/{name}")), on, "{name}");
-                    let listed = files["run.md"].contains(&format!("inputs/prompts/verify/{name}"));
+                    let listed = files["run.md"].contains(&format!(
+                        "`inputs/prompts/verify/{name}`: method prompt file"
+                    ));
                     assert_eq!(listed, on, "{name}");
                 }
+                assert!(files["verify/main.md"].contains("<every method prompt file of this run>"));
             });
         }
     }
@@ -1086,15 +1118,15 @@ exit 86
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn hypotheses_file_holds_state_and_no_rules() {
+    fn state_file_holds_state_and_no_rules() {
         with_stage_files(&config(serde_json::json!({})), |case| {
-            let text = fs::read_to_string(case.workspace().join("HYPOTHESES.md")).unwrap();
+            let text = fs::read_to_string(case.workspace().join("VERIFY.md")).unwrap();
             assert!(text.contains("## Hypothesis log") && text.contains("### H<N>:"));
             assert!(!text.contains("Invariants") && !text.contains("inputs/prompts"));
         });
         // A log of an earlier verification stays.
         let case = CaseDir::new().unwrap();
-        let path = case.workspace().join("HYPOTHESES.md");
+        let path = case.workspace().join("VERIFY.md");
         fs::write(&path, "earlier log").unwrap();
         write_stage_files(&case).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "earlier log");
@@ -1162,7 +1194,7 @@ exit 86
             let config = config(serde_json::json!({"fuzz": false, "verify_harness": harness}));
             with_stage_files(&config, |case| {
                 let mut texts = agent_runner::prompt_check::load(&case.inputs()).unwrap();
-                texts.insert("HYPOTHESES.md".to_owned(), HYPOTHESES_MD.to_owned());
+                texts.insert("VERIFY.md".to_owned(), VERIFY_MD.to_owned());
                 for (name, text) in texts {
                     let text = text.to_ascii_lowercase();
                     for hint in ["fuzz", "coverage-guided", "property-based"] {

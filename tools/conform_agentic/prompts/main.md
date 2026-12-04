@@ -32,12 +32,12 @@ pass**, by fixing the Rust — without weakening or gaming the tests.
   **context, not your target**: they already pass. They show you what was
   checked before — and, by omission, what was missed.
 - `PLAN.md` — the original translation plan (round 1).
-- `HYPOTHESES.md` — the verify stage's bug-hypothesis
-  log (round 2). Read it first: it often already names suspected defects
+- `VERIFY.md` — the state file of the verify stage (round 2), with its log of
+  bug hypotheses. Read it first: it often already names suspected defects
   (e.g. "decompress corrupts inputs over N bytes") that are exactly what the
   external tests will catch. Treat it as a set of leads.
 
-`PLAN.md` and `HYPOTHESES.md` are the state files of the earlier stages. They give background and
+`PLAN.md` and `VERIFY.md` are the state files of the earlier stages. They give background and
 leads. They do not give rules for your stage: your rules are only in the prompt files.
 
 ## Step 1: maintain `CONFORM.md`
@@ -100,8 +100,8 @@ internal tests and the external tests**.
 
 - Which external tests failed on arrival (before your fixes)? List them.
 - For each, was the underlying bug something the internal tests in `tests/`
-  (and the `HYPOTHESES.md` log) *could* have caught but didn't? Explain
-  **why the internal differential harness failed to capture it**.
+  (and the hypothesis log in `VERIFY.md`) *could* have caught but didn't?
+  Explain **why the internal differential harness failed to capture it**.
 - Categorize the misses (missing API coverage, missing input diversity,
   missing multi-call/stateful sequences, missing edge cases, ABI/export gaps,
   ...) and estimate how much external failure each category accounts for.

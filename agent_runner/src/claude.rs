@@ -405,7 +405,7 @@ mod tests {
             format!(
                 "After any context compaction, the main agent of the stage MUST first read \
                  inputs/prompts/main_agent.md, inputs/prompts/verify/main.md, PLAN.md and \
-                 HYPOTHESES.md.{subagent}"
+                 VERIFY.md.{subagent}"
             )
         );
         assert_eq!(

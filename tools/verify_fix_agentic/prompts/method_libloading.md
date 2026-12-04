@@ -5,7 +5,7 @@ its tests and to run the tests of its file (`cargo test --test <name>`). A fixer
 also use it to build both sides and to run all tests. The
 section "The procedure of the main agent" holds the procedure and the duties of the main agent. A
 sub-agent does only the part of that procedure that its task message gives. It does not edit
-`HYPOTHESES.md`. The steps that this file names (Step 2) are the steps of the main agent in
+`VERIFY.md`. The steps that this file names (Step 2) are the steps of the main agent in
 `inputs/prompts/verify/main.md`.
 
 You compare C against Rust from **inside a Rust integration test**: build the C
@@ -37,11 +37,11 @@ Then do the actual verification:
 1. Add `libloading = "0.8"` to `[dev-dependencies]` in `Cargo.toml` (so the
    integration tests can dlopen the C shared library).
 2. For each tester or fixer that returns, merge its branch, and run the tests of its group with
-   `cargo test`. Every time a test fails, append a hypothesis to `HYPOTHESES.md`. Update the
+   `cargo test`. Every time a test fails, append a hypothesis to `VERIFY.md`. Update the
    matching hypothesis to `fixed` when its test passes.
 3. When the tests of every group pass, run all tests.
 4. Keep going until every public entry point matches.
-5. Re-run the comparison from `SYMBOLS.md` after your last change. The
+5. Re-run the comparison from `ENTRY_POINTS.md` after your last change. The
    diff must be empty before you finish. When you resolve a missing entry,
    follow the Step 2 rule: add the export or the wiring if the implementation
    exists, or translate the missing C source. Never add a stub.

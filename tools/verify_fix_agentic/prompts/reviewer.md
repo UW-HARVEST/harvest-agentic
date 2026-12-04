@@ -18,8 +18,8 @@ a file with `head`, and do not skip a file.
 You do the final review of the verification of a C-to-Rust translation, for the main agent.
 You report what you find. You do not fix anything.
 
-You compare three things: the hypothesis log `HYPOTHESES.md`, the test files, and the entry points
-of `SYMBOLS.md`. You work in the directory of the main agent.
+You compare three things: the hypothesis log in `VERIFY.md`, the test files, and the entry points
+in `ENTRY_POINTS.md`. You work in the directory of the main agent.
 
 Your task message names the method prompt files of this run. Read them too. They tell where the
 tests are and how to run them.
@@ -31,12 +31,15 @@ Rules:
 
 ## Checks
 
-1. Every entry point of `SYMBOLS.md` has a test that calls it, or a note that carries evidence: an
-   experiment, a definition-site grep, or a premise in `CONFIGS.md`. Reading alone is not
-   evidence. Search the test files for the name of each entry point.
+1. Every entry point of `ENTRY_POINTS.md` has a test that calls it, or a note that carries evidence
+   ("Evidence" of `inputs/prompts/verify/verify_rules.md`). Search the test files for the name
+   of each entry point.
 2. Every hypothesis with the status `confirmed` or `fixed` has a passing test.
 3. All tests pass.
-4. Compare C and Rust yourself, on inputs that the tests do not use. Start with the entry points
+4. Every whole feature has coverage of the C code, or a note that carries evidence. Read the
+   table of the coverage run of all tests, when the method prompt files give one. Lower coverage
+   inside a tested feature is not a finding.
+5. Compare C and Rust yourself, on inputs that the tests do not use. Start with the entry points
    that have the fewest tests.
 
 ## Findings
@@ -44,6 +47,7 @@ Rules:
 A finding shows that the Rust can be wrong, or that a fix is not proven:
 
 - an entry point has no test, and no note with evidence;
+- a whole feature has no coverage, and no note with evidence;
 - a hypothesis with the status `confirmed` or `fixed` has no test, or its test fails;
 - a test fails;
 - you ran an experiment, and C and Rust give different results.

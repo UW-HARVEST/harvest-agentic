@@ -17,8 +17,9 @@ the CMake file API reply, and writes OUT_DIR/c_build.cmake, which sets:
   C_UNDER_TEST_INCLUDE_DIRECTORIES  all include directories of these sources, for the tests;
   C_UNDER_TEST_LIBRARIES  the libraries that the project links (for example -lz -lm).
 
-The sources of executables only (for example the file with main()) are not included. The
-result is kept and reused while the options and the CMake files of C_SRC do not change.
+The sources of executables only (for example the file with main()) are not included. When the C
+build makes no shared library, there is no library to test in-process, and the three lists are
+empty. The result is kept and reused while the options and the CMake files of C_SRC do not change.
 """
 
 import glob
@@ -135,9 +136,11 @@ def main():
     if run.returncode != 0:
         fail("configuring the C project failed:\n%s\n%s" % (" ".join(configure), run.stdout[-4000:]))
     source_dir, targets = load_reply(build)
-    groups, libraries = describe(source_dir, build, targets)
-    if not groups:
-        fail("the C project in %s has no library target with C sources" % c_src)
+    groups, libraries = [], []
+    if any(target["type"] == "SHARED_LIBRARY" for target in targets):
+        groups, libraries = describe(source_dir, build, targets)
+        if not groups:
+            fail("the C project in %s has no library target with C sources" % c_src)
     lines = ["# Written by import_c_build.py from the CMake build of %s. Do not edit." % c_src,
              "set(C_UNDER_TEST_SOURCES)"]
     for sources, defines, includes, compile_options in groups:
@@ -155,8 +158,11 @@ def main():
         f.write("\n".join(lines) + "\n")
     with open(stamp_file, "w") as f:
         f.write(stamp)
-    print("C build: %d sources in %d groups, libraries: %s"
-          % (sum(len(g[0]) for g in groups), len(groups), " ".join(libraries) or "none"))
+    if groups:
+        print("C build: %d sources in %d groups, libraries: %s"
+              % (sum(len(g[0]) for g in groups), len(groups), " ".join(libraries) or "none"))
+    else:
+        print("C build: no shared library; the test binary has no C reference")
     return 0
 
 

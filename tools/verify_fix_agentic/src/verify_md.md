@@ -1,4 +1,4 @@
-# Verification Hypotheses Log
+# Verification Log
 
 This file is the working state of the main agent of the verification stage. It holds state, not
 rules. The hypothesis log is append-only: the main agent adds an entry for each bug hypothesis,

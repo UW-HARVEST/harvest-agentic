@@ -17,7 +17,12 @@ build. Both only read the build.
 The program goes to scratch/tests/ of the checkout. Then run_tests.sh runs it, with its memory
 and time limits, and the GoogleTest flags; for example, --gtest_filter selects tests and
 --gtest_list_tests only lists them. RUST_LIB_PATH names the Rust library; without it, the script
-takes the one Rust library in target/release/ of this checkout or of the main checkout.
+takes the one Rust library in target/release/ of this checkout or of the main checkout, when there
+is one.
+
+With COVERAGE_DATA set, it uses the build of build_coverage.sh instead, and run_tests.sh writes
+the coverage data of the run into the directory COVERAGE_DATA (see README.md). Coverage runs with
+the same C executable wait for each other.
 
 It takes no lock and writes nothing into the build. It needs a built unit-test build (the
 libraries of the link command exist only after a build). A compile or link error prints the
@@ -34,7 +39,8 @@ import glob
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TARGET = 'verification_tests'
-NOT_BUILT = 'The main agent builds it with verify_env/build.sh.'
+COVERAGE = bool(os.environ.get('COVERAGE_DATA'))
+NOT_BUILT = f"The main agent builds it with verify_env/{'build_coverage.sh' if COVERAGE else 'build.sh'}."
 
 
 def main_verify_env():
@@ -101,21 +107,21 @@ def link_line(build):
 
 def rust_library():
     """RUST_LIB_PATH, or the one Rust library in target/release/ of this checkout or of the main
-    checkout."""
+    checkout, or None."""
     if os.environ.get('RUST_LIB_PATH'):
         return os.environ['RUST_LIB_PATH']
     for checkout in (os.path.dirname(HERE), os.path.dirname(main_verify_env())):
         found = glob.glob(os.path.join(checkout, 'target', 'release', 'lib*.so'))
         if len(found) == 1:
             return found[0]
-    sys.exit('Set RUST_LIB_PATH to the absolute path of the Rust library.')
+    return None
 
 
 def main():
     if len(sys.argv) < 2 or not os.path.isfile(sys.argv[1]):
         sys.exit(f'Usage: {sys.argv[0]} TEST_FILE [GoogleTest flags]')
     test = os.path.realpath(sys.argv[1])
-    build = os.path.join(main_verify_env(), 'build-test-shared')
+    build = os.path.join(main_verify_env(), 'build-coverage-shared' if COVERAGE else 'build-test-shared')
     db = os.path.join(build, 'compile_commands.json')
     if not os.path.isfile(db):
         sys.exit(f'The unit-test build is not configured: {db} does not exist.\n' + NOT_BUILT)
@@ -158,7 +164,9 @@ def main():
         if result.returncode != 0:
             sys.stderr.write(result.stdout)
             sys.exit(result.returncode)
-    env = dict(os.environ, TEST_BINARY=program, RUST_LIB_PATH=os.path.abspath(rust))
+    env = dict(os.environ, TEST_BINARY=program)
+    if rust:
+        env['RUST_LIB_PATH'] = os.path.abspath(rust)
     sys.exit(subprocess.run([os.path.join(HERE, 'run_tests.sh')] + sys.argv[2:], env=env).returncode)
 
 if __name__ == '__main__':

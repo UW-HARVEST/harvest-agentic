@@ -145,6 +145,7 @@ impl Tool for TranslateAgentic {
             agent,
             context.config.teamclaude,
             &rust_toolchain_context,
+            project_spec.kind.driver_c_target(),
         )?;
         let reference_guard = case.lock_inputs()?;
         if let Some(dry_run) = prepared.run()? {
@@ -209,6 +210,7 @@ impl Kit {
         agent: AgentKind,
         teamclaude: bool,
         rust_toolchain: &'a RustToolchainContext,
+        driver_c_target: Option<&'a str>,
     ) -> Result<PreparedAgent<'a>, Box<dyn std::error::Error>> {
         let prepared = agent_runner::prepare_agent(AgentInvocation {
             phase: AgentPhase::Translate,
@@ -221,6 +223,7 @@ impl Kit {
                 },
                 Kit::Baseline(baseline) => Arm::Baseline(baseline),
             },
+            driver_c_target,
             timeout_secs: config.timeout_secs,
             model: config.model.as_deref(),
             subagent_model: config.subagent_model.as_deref(),
@@ -565,7 +568,16 @@ pub(crate) mod tests {
             .unwrap();
         }
         let toolchain = RustToolchainContext::for_version("1.99.0");
-        let prepared = kit.prepare(&case, config, agent, true, &toolchain).unwrap();
+        let prepared = kit
+            .prepare(
+                &case,
+                config,
+                agent,
+                true,
+                &toolchain,
+                program.kind.driver_c_target(),
+            )
+            .unwrap();
         let guard = case.lock_inputs().unwrap();
         let received = prepared.received().unwrap();
         check(&case);

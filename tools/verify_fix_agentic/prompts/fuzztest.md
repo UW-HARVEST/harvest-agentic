@@ -93,6 +93,10 @@ Choosing domains — describe *what inputs are legal*, do not filter after the f
   extreme values, and input shapes that select a special path. Add these
   inputs as seeds with `.WithSeeds`. The fuzzer then mutates them and
   explores the branches near them.
+- Reach: a coverage run of your test file also runs the short sample that each property gets
+  in unit-test mode. When its table shows that a property does not reach the C code that it is
+  for, adjust the domain and the seeds. A property that runs the executables has no other
+  measure of its reach.
 
 The above is a cheat-sheet, not the full story. The complete official FuzzTest
 reference is vendored under `verify_env/docs/` for you to read on demand — go
@@ -112,11 +116,11 @@ Two build modes (use separate build directories — do not toggle the flag in pl
   Run a campaign with:
 
   ```
-  RUST_LIB_PATH=<abs path to the Rust .so> \
-    ./verify_env/run_fuzz.sh ApiDifferential.ProcessEquivalent
+  ./verify_env/run_fuzz.sh ApiDifferential.ProcessEquivalent
   ```
 
-  Run this from the project directory. `verify_env/README_fuzz.md` describes budgets,
+  Run this from the project directory, with the variables of a test run
+  (`verify_env/README.md`). `verify_env/README_fuzz.md` describes budgets,
   environment overrides, system prerequisites, and saved artifacts.
 
 Running discipline of the main agent — a `FUZZ_TEST` is not exercised until you run a real
@@ -128,10 +132,10 @@ campaign:
 - `run_fuzz_all.py` chooses how many campaigns run at once. Start it without `--jobs`. When
   that goes wrong (campaigns killed for memory, a very slow machine, or too few campaigns for
   the machine), set the number with `--jobs N` from the resources in `inputs/prompts/run.md` and
-  in its output. Record N and the reason in HYPOTHESES.md.
+  in its output. Record N and the reason in `VERIFY.md`.
 - Adjust budgets in the configuration block at the top of `run_fuzz.sh` or through its
   environment variables. Record the effective budgets, the changes and the reasons in
-  HYPOTHESES.md. Do not bypass resource limits to make an OOM disappear. Set
+  `VERIFY.md`. Do not bypass resource limits to make an OOM disappear. Set
   `FUZZ_HARD_LIMIT_MB=0` only in the case that `verify_env/README_fuzz.md` gives: an outside
   container or cgroup already limits the memory.
 - OOM, timeout, signal termination, or a failed launcher is an incomplete campaign (see
@@ -142,9 +146,10 @@ campaign:
   fuzzing. It will catch shallow divergences but never the ones that need a
   structured or rare-shaped input. Do not treat "the test binary passed" as
   "the property was fuzzed".
-- Confirm that each campaign is real: the output must show `Corpus size` / `Edges covered` /
-  `Total runs` climbing. If edges stay flat at the first value, the campaign is
-  not making progress.
+- Confirm that each campaign is real: the output must show `Total runs` climbing, and
+  `Corpus size` and `Edges covered` too for a property that calls the library. For a property
+  that runs the executables, the edges are those of the test binary, not of the program: do not
+  judge the campaign by them.
 - The standard duration of a campaign is the default of `run_fuzz.sh`.
 - When a campaign finds a mismatch, retain the file reproducer (printed values can be
   truncated), log the mismatch as a hypothesis, and send it to a fixer. The fixer saves the
@@ -157,15 +162,12 @@ campaign:
 In fuzzing mode, the completion gate has one more item:
 
 - [ ] Each `FUZZ_TEST` ran a fuzzing-mode campaign after its last change. The campaign passed,
-      or `HYPOTHESES.md` records its failure that is not a divergence.
+      or `VERIFY.md` records its failure that is not a divergence.
 
-Coverage guidance comes from the C reference (it is the instrumented side); the
-Rust translation is executed as a black box on every input, so any normalized
-mismatch is still caught and reported through the usual GoogleTest assertion.
-Because the campaign steers by the C reference and treats it as ground truth, a
-misbuilt C reference is especially damaging here: it will happily "find" a flood
-of failing inputs that are really the oracle's fault, not the translation's.
-Build the fuzzing binary with the same `HARVEST_C_OPTIONS` as the configuration
+For a property that calls the library, the coverage guidance comes from the C
+reference in the test binary: the Rust library runs as a black box on every
+input. A C reference of another configuration gives a flood of false failures:
+build the fuzzing binary with the same `HARVEST_C_OPTIONS` as the configuration
 that you test.
 
 Fuzzing runs in-process, so a crash, an abort or a limit on either side ends the campaign. For a
@@ -173,4 +175,4 @@ campaign failure that is not a divergence ("Failures that are not divergences" o
 `inputs/prompts/verify/verify_rules.md`), send a fixer to make the domain smaller, or to keep the
 input out of the domain, and run the campaign again one time. When the campaign fails again in
 such a way, stop the work on this property, and write the property and the failure in one line in
-`HYPOTHESES.md`.
+`VERIFY.md`.

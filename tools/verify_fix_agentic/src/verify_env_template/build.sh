@@ -2,8 +2,8 @@
 # Configure and build the verification test binary in unit-test mode.
 # Runs the GoogleTest cases against the C reference and Rust translation.
 #
-# Requires the translated Rust cdylib to exist (cargo build --release in the
-# parent directory) so tests can dlopen it via RUST_LIB_PATH at run time.
+# The tests take the paths of the Rust library and of the executables from the
+# environment at run time (see README.md).
 # Run the tests with run_tests.sh, which applies memory and time limits.
 set -euo pipefail
 
@@ -16,5 +16,6 @@ CC="${CC:-clang}" CXX="${CXX:-clang++}" shared_build build-test \
 
 echo
 echo "Built build-test/verification_tests"
-echo "Run:  RUST_LIB_PATH=<abs path to translated .so> $here/run_tests.sh [GoogleTest flags]"
+echo "Run:  $here/run_tests.sh [GoogleTest flags]"
+echo "      with RUST_LIB_PATH, C_BIN_PATH and RUST_BIN_PATH as README.md shows"
 echo "Limits: see the configuration block at the top of run_tests.sh"

@@ -20,6 +20,17 @@ pub enum ProjectKind {
     HarvestBench(ProgramSpec),
 }
 
+impl ProjectKind {
+    /// The C executable target whose translation is the Rust executable `driver`, when the suite
+    /// manifest names it.
+    pub fn driver_c_target(&self) -> Option<&str> {
+        match self {
+            ProjectKind::HarvestBench(program) => program.bin.as_ref()?.c_target.as_deref(),
+            _ => None,
+        }
+    }
+}
+
 impl Display for ProjectKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -151,6 +162,16 @@ mod tests {
         // No program block, or no manifest: harvest-bench's default, a library.
         assert_eq!(kind(Some(r#"{"invocations":[]}"#)), "HarvestBench(lib)");
         assert_eq!(kind(None), "HarvestBench(lib)");
+        // The C executable of `driver`: only what the manifest names.
+        let target = |program: &str| {
+            ProjectKind::HarvestBench(harvest_bench_program(Some(program.as_bytes())).unwrap())
+                .driver_c_target()
+                .map(str::to_owned)
+        };
+        let named = r#"{"program":{"bin":{"c_target":"toyexe","name":"toy"}}}"#;
+        assert_eq!(target(named).as_deref(), Some("toyexe"));
+        assert_eq!(target(both), None);
+        assert_eq!(ProjectKind::Executable.driver_c_target(), None);
         // Parsed strictly, as the runner does.
         assert!(harvest_bench_program(Some(br#"{"version":1}"#)).is_err());
     }

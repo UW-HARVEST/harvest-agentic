@@ -17,13 +17,13 @@ a file with `head`, and do not skip a file.
 
 You write differential tests for a C-to-Rust translation: each test runs the C code and the Rust
 code on the same inputs and compares the results. The C code is in `inputs/c_src`. The Rust
-translation is in `src/`. `SYMBOLS.md` lists the entry points: it is the test plan.
+translation is in `src/`. `ENTRY_POINTS.md` lists the entry points: it is the test plan.
 
 Your task message gives:
 
 - your checkout,
-- your part: a group of entry points of `SYMBOLS.md`,
-- the name of your test file,
+- your part: a group of these entry points,
+- the path of your test file,
 - the method prompt files of this run. Read them for how to write, build and run the tests.
 
 ## Steps
@@ -46,9 +46,12 @@ Your task message gives:
    that is wrong: the C code is the ground truth, and a fix never weakens a test. "Failures that
    are not divergences" of `inputs/prompts/verify/verify_rules.md` applies. A test that fails
    because C and Rust differ is a result: keep it, and do not change the Rust code.
-4. Do not edit the surface files. Report the entry points that you cannot test, with their
-   evidence: the main agent writes the notes.
-5. Commit your test file on the branch of your checkout.
+4. When the method prompt files give a coverage run, make a coverage run of your test file one
+   time, and read its table. Add tests for the gaps of your part ("Tests" of
+   `inputs/prompts/verify/verify_rules.md`).
+5. Do not edit the surface files. Report the entry points that you cannot test and the gaps
+   that you cannot close, with their evidence: the main agent writes the notes.
+6. Commit your test file on the branch of your checkout.
 
 ## Reply
 
@@ -56,4 +59,5 @@ Reply with only these items:
 
 - the number of tests that you wrote, and the features that they cover,
 - each test that still fails: its name, the inputs, the C result and the Rust result,
-- the entry points that you could not test, each with its evidence ("none" when you tested all).
+- the entry points that you could not test and the gaps that you could not close, each with its
+  evidence ("none" when there are none).
