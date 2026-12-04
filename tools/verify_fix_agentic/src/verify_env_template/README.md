@@ -86,7 +86,9 @@ an absolute path.
 The two runs use the same working directory and `HOME` paths, emptied before
 each run, so paths in the output are the same. They also get the same
 `argv[0]` and a fixed environment: `PATH`, `HOME`, `TMPDIR`, `LC_ALL=C`,
-`TZ=UTC` and `MALLOC_PERTURB_`. `Run::env` adds variables to it or sets new
+`TZ=UTC` and `MALLOC_PERTURB_`. `argv[0]` is the file name of the C
+executable; `Run::argv0` sets another name, for a program that changes its
+behavior by the name it is started under. `Run::env` adds variables to it or sets new
 values. `MALLOC_PERTURB_` makes the C library fill new and freed heap memory
 with non-zero bytes, so a read of such memory does not see zeros by chance.
 

@@ -135,8 +135,10 @@ inline std::string Explain(const Observation& c, const Observation& rust) {
 // working directory (a name can have directories: "dir/a.txt"), environment
 // variables added to the fixed environment of RunExecutable (a fixed variable
 // of the same name gets the new value), and the names of output files to read
-// back afterwards. The timeout applies to each process; RunBoth runs two of
-// them per call.
+// back afterwards. `argv0` is the argv[0] of both executables in RunBoth;
+// empty means the file name of the C executable. Set it for a program that
+// changes its behavior by the name it is started under. The timeout applies to
+// each process; RunBoth runs two of them per call.
 struct Run {
   std::vector<std::string> args;
   std::string stdin_data;
@@ -144,6 +146,7 @@ struct Run {
   std::map<std::string, std::string> env;
   std::vector<std::string> output_files;
   double timeout_secs = 3;
+  std::string argv0;  // last, so that brace initialization of the fields above keeps working
 };
 
 // The observable result of one run. `error` is set when the run could not be
@@ -256,8 +259,9 @@ inline RunResult RunExecutable(const std::string& exe, const std::string& argv0,
 // Runs the C reference executable (C_BIN_PATH) and the translated executable
 // (RUST_BIN_PATH) on the same Run, one after the other in the same fresh
 // directory, so that paths in their output are the same. Both get the same
-// argv[0]: the file name of the C executable. When a variable does not name an
-// executable file by an absolute path, the current test fails.
+// argv[0]: `run.argv0`, or the file name of the C executable when it is empty.
+// When a variable does not name an executable file by an absolute path, the
+// current test fails.
 inline std::pair<RunResult, RunResult> RunBoth(const Run& run) {
   namespace fs = std::filesystem;
   auto failed = [](const std::string& error) {
@@ -281,7 +285,8 @@ inline std::pair<RunResult, RunResult> RunBoth(const Run& run) {
   if (mkdtemp(base.data()) == nullptr) {
     return failed(std::string("mkdtemp: ") + std::strerror(errno));
   }
-  const std::string argv0 = fs::path(c_bin).filename().string();
+  const std::string argv0 =
+      run.argv0.empty() ? fs::path(c_bin).filename().string() : run.argv0;
   RunResult c = RunExecutable(c_bin, argv0, run, base);
   RunResult rust = RunExecutable(rust_bin, argv0, run, base);
   fs::remove_all(base);

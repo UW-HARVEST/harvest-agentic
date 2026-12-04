@@ -159,7 +159,10 @@ mod tests {
             kind(Some(r#"{"program":{"bin":{"name":"toy"}}}"#)),
             "HarvestBench(bin)"
         );
-        // No program block, or no manifest: harvest-bench's default, a library.
+        // A library: a `lib` block alone, or harvest-bench's default when there is no program
+        // block or no manifest.
+        let lib_only = r#"{"program":{"lib":{"c_target":"toy"}}}"#;
+        assert_eq!(kind(Some(lib_only)), "HarvestBench(lib)");
         assert_eq!(kind(Some(r#"{"invocations":[]}"#)), "HarvestBench(lib)");
         assert_eq!(kind(None), "HarvestBench(lib)");
         // The C executable of `driver`: only what the manifest names.
@@ -171,6 +174,7 @@ mod tests {
         let named = r#"{"program":{"bin":{"c_target":"toyexe","name":"toy"}}}"#;
         assert_eq!(target(named).as_deref(), Some("toyexe"));
         assert_eq!(target(both), None);
+        assert_eq!(target(lib_only), None);
         assert_eq!(ProjectKind::Executable.driver_c_target(), None);
         // Parsed strictly, as the runner does.
         assert!(harvest_bench_program(Some(br#"{"version":1}"#)).is_err());

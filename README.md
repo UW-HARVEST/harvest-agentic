@@ -3,7 +3,7 @@
 Harvest translates C projects into pure-Rust Cargo packages by driving coding
 agents (OpenCode, Claude Code) through staged translation and
 verification, then grades the result against an external GoogleTest suite
-built from the C library's own upstream tests.
+built from the C project's own upstream tests.
 The agentic translator builds on the ideas of
 [ACTOR](https://homes.cs.washington.edu/~mernst/pubs/c-to-rust-ieeesp2026-abstract.html); the older
 non-agentic translation paths are documented in the collapsed upstream README
@@ -153,9 +153,10 @@ run. To see exactly what an arm gives its agent in a stage, render the stage wit
 
 The test cases come from
 [harvest-bench](https://github.com/UW-HARVEST/harvest-bench), a standalone
-benchmark of real-world C libraries. Each
+benchmark of real-world C programs: a shared library, an executable, or both,
+as the suite's manifest declares. Each
 case ships the pinned C source (`test_case/`) and a self-contained GoogleTest
-external suite (`gtest_suite/`) built from the library's own upstream tests;
+external suite (`gtest_suite/`) built from the program's own upstream tests;
 harvest-bench's README is the authoritative description of the layout and of
 its standalone runner. Clone it into this repository's root as
 `./harvest-bench`; the examples below assume that location.
@@ -215,8 +216,9 @@ groups follow the automated metrics of DARPA TRACTOR's test and evaluation.
 
 ## Examples
 
-A real-world library (lz4), Claude Sonnet, full translate + verify (the
-trailing `&>` captures the trace -- see the visualization section below):
+A real-world program (lz4: a library and its command-line executable), Claude
+Sonnet, full translate + verify (the trailing `&>` captures the trace -- see
+the visualization section below):
 
 ```bash
 cargo run --bin=benchmark --release -- \

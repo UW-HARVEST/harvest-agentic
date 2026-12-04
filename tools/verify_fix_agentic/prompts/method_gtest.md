@@ -27,8 +27,8 @@ sides and compares the observable result with GoogleTest assertions:
   `FilledBuffer` (0xA5 pre-fill to expose short/uninitialized writes),
   `FirstDifference`/`HexDump`/`Explain` (attach `<< harvest::Explain(c, rust)`
   to an `EXPECT_EQ` to get the first difference on failure), `WithErrno`, and
-  an `Observation` struct to extend. For executable runs: `Run` (argv, stdin,
-  input files, environment variables, output files to read back) and `RunBoth`,
+  an `Observation` struct to extend. For executable runs: `Run` (argv, argv[0],
+  stdin, input files, environment variables, output files to read back) and `RunBoth`,
   which runs both executables on one `Run` in a fresh working directory with a
   fixed environment and returns both results for `EXPECT_EQ` and `Explain`.
 - `rust_lib.h` — loads the translated Rust `.so` (path from `RUST_LIB_PATH`) with
