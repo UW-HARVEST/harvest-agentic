@@ -11,7 +11,8 @@ to them.
 - The final linker name: if C has `#define foo NAMESPACE(foo)` producing
   `PREFIX_foo`, the Rust export is named `PREFIX_foo`, not `foo`.
 - The exports include every non-`static` function that the C shared library
-  exports, also functions no test or caller in the repo appears to use. The
+  exports, also functions no test or caller in the repo appears to use. They
+  also include each symbol of the C code that a C executable exports. The
   completion gate
   (`inputs/prompts/translate/completion_gate.md`) compares the exports with
   `nm -D` against the C build. Each export must be a real

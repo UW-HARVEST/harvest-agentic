@@ -3,8 +3,9 @@
 The translation is complete only when all of these are true:
 1. `cargo build --release` is green for the default features and for every
    configuration (see `inputs/prompts/cargo_features.md`).
-2. When the project has a library, the exported symbols of the Rust library
-   match the C build. Compare the `nm -D` output of both.
+2. The exported symbols match the C build. Compare the `nm -D` output of each
+   C shared library with the Rust library, and of each C executable that
+   exports symbols of the C code with `driver`.
 3. There are no stubs (see "No stubs" in
    `inputs/prompts/translate/translation_rules.md`).
 4. The smoke test passes: one quick check on one simple input. For an

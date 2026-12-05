@@ -1,42 +1,76 @@
 # Safe API wrappers: the main agent
 
-This run translates to a safe boundary design: the C exports, a wrapper layer, and internal code
-without `unsafe`.
+This run translates to a safe boundary design. `inputs/prompts/translate/safety.md` gives its
+layers, which are the modules of the crate.
 
-## The designer
+## The scouts
 
-In step 0.2, in the same message as the scouts, also send one Safe API Wrapper Designer. It
-designs the safe Rust boundary of the library. Give it this prompt:
+The prompt of scout 1 (step 0.2) also contains this line:
+`Also read inputs/prompts/translate/safe_wrapper_scout.md.`
+
+## The design step (0.5)
+
+Safe API Wrapper Designers make the design from the scout reports and
+`scout/safe_wrapper/EXPORTS.txt`.
+
+- When one scout explored all of the code, send one designer, with the unit `all`.
+- Otherwise, divide the design into units by the file groups and the dependency order of the
+  scout replies, and record the units and their order in "Notes for future-me". Give each C file
+  that is not CLI code to one unit. Make each unit small enough for the limits of one designer (step 0.1): split a
+  large file group into several units. Send at the same time only designers whose units do not
+  use the types of each other (for example bundled libraries, leaf modules). Send a designer that
+  builds on other units after their design files exist. Send last the designer for the types and
+  the interfaces that use the types of several groups (global state, the interfaces between
+  modules).
+
+Give each designer this prompt:
 
 ```
 Read inputs/prompts/translate/safe_wrapper_designer.md and do the task in it.
+Unit: <name>. Scope: <the C files, types and exported symbols of this unit, or "all">.
+Scout report sections: <sections of scout/REPORT_<n>.md>.
+Design files to build on: <scout/safe_wrapper/DESIGN_<unit>.md of earlier units, or "none">.
 Context window: <sub-agent window from 0.1>. Output token limit: <sub-agent output limit from 0.1>.
 ```
 
-It writes `scout/safe_wrapper/DESIGN.md` and a code skeleton in `scout/safe_wrapper/skeleton/`,
-and replies with a boundary summary. The next section tells how the plan uses the design.
+Each designer writes its design file `scout/safe_wrapper/DESIGN_<unit>.md` and its files of the
+code skeleton `scout/safe_wrapper/skeleton/`, and replies with its open interfaces: what it
+assumed about other units, or needs from them. Decide each open interface before you send the
+next designers, and record the decision in the design file. After the last designer, look for
+conflicts between the units: one item with two signatures or two types, an open interface that no
+unit answers. Send a designer for each conflict.
+
+Then you own the design. You fix the skeleton and the bad signatures. Record in the design file
+each change: yours, and the design changes that a sub-agent reports. Also send a designer for an
+interface that the skeleton does not have.
 
 ## The plan and the design
 
-- The boundary design is `scout/safe_wrapper/DESIGN.md`, with its code skeleton in
-  `scout/safe_wrapper/skeleton/`. After the designer replies, you own the design. You fix the
-  skeleton and the bad signatures, and you record each change in `DESIGN.md`.
-- The crate has three modules: `api` (the C exports, with the C ABI rules of
-  `inputs/prompts/translate/translation_rules.md`), `wrap` (the
-  wrapper layer) and `internal` (`src/internal/mod.rs` starts with `#![forbid(unsafe_code)]`).
-  `src/wrap/rt/` holds the framework items that the design uses. It needs the `libc` crate. Never
-  change it.
-- Make the subtasks from the scout proposals and the design together:
-  - T1 copies the skeleton into `src/`, and makes `cargo build` pass with the `todo!()` bodies.
-  - Wave 1: the wrapper types of `wrap` are their own subtasks. A C module that the design wraps
-    whole (8.2) goes into them.
-  - Wave 2, after wave 1 ends: the subtask of a C file `X.c` writes `src/internal/X.rs` and
-    `src/api/X.rs`.
-  - Each subtask lists its sections of `DESIGN.md`: `— safe wrapper: <names>`. Its sub-agent prompt
-    also contains: `Read the sections <names> of scout/safe_wrapper/DESIGN.md.`
-- After each wave, record the design changes that the sub-agents report in `DESIGN.md`, before
-  the next step starts. For functions that the designer did not design, send the designer again
-  with the line `Add to the design: <list>.` Only one designer runs at a time.
+- `cli` is in the `driver` target. When the package also has a library, `internal` and `wrap`
+  are public modules of the library crate. `src/main.rs` holds the module declarations and a
+  `main` that calls the translation of the C `main` in `cli`.
+- After the design step, make the subtasks of `PLAN.md` again, from the scout proposals and the
+  design together:
+  - The first subtask copies the skeleton into `src/`, writes the module files (`mod.rs`,
+    `lib.rs`, `main.rs`), also for `cli`, and makes `cargo build` pass with the `todo!()` bodies. `src/wrap/rt/`
+    needs the `libc` crate, and `src/wrap/rt/mod.rs` is `inputs/safe_wrapper_rt/mod.rs` with only
+    the lines of the files that the skeleton has.
+  - Each other subtask depends only on the first subtask, because the skeleton fixes the
+    signatures between subtasks. Thus, send all of them at the same time when it is merged
+    (Step 3). The skeleton has no CLI code: a CLI subtask also depends on other CLI subtasks, by
+    the dependency order of the scout replies (Step 2). Keep the CLI code in one subtask when it
+    fits the window.
+  - The subtask of a C file `X.c` writes `src/internal/X.rs` and `src/api/X.rs`, or
+    `src/cli/X.rs` for a file of CLI code. The wrapper types of `wrap` are their own subtasks,
+    and a C module that the design wraps whole (8.2) goes into them. One subtask owns each file
+    of `src/wrap/`. The first CLI subtask owns the `wrap` files of the CLI code, for the
+    operating system and for messages. Name these files in the task of each CLI subtask.
+  - Each subtask lists its design sections: `— safe wrapper: <design file>: <names>`. Its
+    sub-agent prompt also contains: `Read the sections <names> of <design file>.` A subtask
+    without a section for its functions names the sections of the wrapper types that it uses.
+- The build shows each call with a signature that a translator changed. Fix these calls in
+  Step 4. For a container or a view that a translator reports, change the skeleton or send a
+  designer for that type, then send the fixes to translators.
 - The design and the sub-agent reports mark non-local jumps, variadic functions and heap
   allocations that C does not make (S5). Decide how to handle each one, and write it in "Notes for
   future-me".

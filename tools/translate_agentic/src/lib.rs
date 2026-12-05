@@ -93,11 +93,17 @@ const TAB2RUST_FILES: [(&str, &str); 2] = [
     ),
     ("tab2rust.md", include_str!("../prompts/tab2rust.md")),
 ];
-/// With safe_wrapper: the designer role.
-const SAFE_WRAPPER_DESIGNER: [(&str, &str); 1] = [(
-    "safe_wrapper_designer.md",
-    include_str!("../prompts/safe_wrapper_designer.md"),
-)];
+/// With safe_wrapper: the part of scout 1 and the designer role.
+const SAFE_WRAPPER_FILES: [(&str, &str); 2] = [
+    (
+        "safe_wrapper_scout.md",
+        include_str!("../prompts/safe_wrapper_scout.md"),
+    ),
+    (
+        "safe_wrapper_designer.md",
+        include_str!("../prompts/safe_wrapper_designer.md"),
+    ),
+];
 static SAFE_WRAPPER_RT: Dir = include_dir!("$CARGO_MANIFEST_DIR/safe_wrapper_rt/src");
 
 pub struct TranslateAgentic;
@@ -324,11 +330,11 @@ fn additional_prompts(tab2rust: bool, tool_wishlist: bool) -> Vec<AdditionalProm
 /// Writes the files of a HARVEST stage. Into `inputs/prompts/translate/`: the rules of the
 /// translation, the safety strategy of the run, and the prompt files of the main agent and of
 /// the roles; with tab2rust, its prompt files for the sub-agents and the skill
-/// (`agent_skills/tab2rust/`); with safe_wrapper, the designer role and the framework items
-/// (`safe_wrapper_rt/`), from which the designer copies the parts that its design uses.
-/// `agent_runner` writes the files of the options for the main agent ([`additional_prompts`]).
-/// Into the workspace: `PLAN.md`, the state file of the main agent, and `scout/`, where the
-/// scouts and the designer write their reports.
+/// (`agent_skills/tab2rust/`); with safe_wrapper, the part of scout 1, the designer role and the
+/// framework items (`safe_wrapper_rt/`), from which a designer copies the files that its design
+/// uses. `agent_runner` writes the files of the options for the main agent
+/// ([`additional_prompts`]). Into the workspace: `PLAN.md`, the state file of the main agent, and
+/// `scout/`, where the scouts and the designers write their reports.
 fn write_stage_files(case: &CaseDir, tab2rust: bool, safe_wrapper: bool) -> io::Result<()> {
     let stage = AgentPhase::Translate.prompt_dir();
     case.write_prompts(stage, &RULE_FILES)?;
@@ -347,7 +353,7 @@ fn write_stage_files(case: &CaseDir, tab2rust: bool, safe_wrapper: bool) -> io::
         let rt = case.inputs().join("safe_wrapper_rt");
         fs::create_dir_all(&rt)?;
         SAFE_WRAPPER_RT.extract(&rt)?;
-        case.write_prompts(stage, &SAFE_WRAPPER_DESIGNER)?;
+        case.write_prompts(stage, &SAFE_WRAPPER_FILES)?;
     }
     fs::write(case.workspace().join("PLAN.md"), PLAN_MD)?;
     fs::create_dir_all(case.workspace().join("scout"))
@@ -384,10 +390,10 @@ pub struct Config {
     #[serde(default = "default_tab2rust")]
     pub tab2rust: bool,
 
-    /// Send a Safe API Wrapper Designer with the scouts: it designs the safe Rust boundary of the C
-    /// library (wrapper types, API wrappers, an internal module under `forbid(unsafe_code)`), and
-    /// the translation sub-agents follow the design. Off by default; the benchmark flag
-    /// `--safe-wrapper` turns it on.
+    /// Translate to a safe boundary design. After the scouts, Safe API Wrapper Designers design it
+    /// from the scout reports: API wrappers for the exported symbols, wrapper types, and internal
+    /// code and CLI code under `forbid(unsafe_code)`. The translation sub-agents follow the
+    /// design. Off by default; the benchmark flag `--safe-wrapper` turns it on.
     #[serde(default)]
     pub safe_wrapper: bool,
 
@@ -670,10 +676,17 @@ pub(crate) mod tests {
                     for slot in ["translate/safety.md", "translate/safety_main.md"] {
                         assert!(files.contains_key(slot), "{slot}");
                     }
-                    assert_eq!(
-                        files.contains_key("translate/safe_wrapper_designer.md"),
-                        safe_wrapper
-                    );
+                    // The part of the main agent names the files of the mode for the
+                    // sub-agents.
+                    for name in ["safe_wrapper_scout.md", "safe_wrapper_designer.md"] {
+                        let name = format!("translate/{name}");
+                        assert_eq!(files.contains_key(&name), safe_wrapper, "{name}");
+                        assert_eq!(
+                            files["translate/safety_main.md"]
+                                .contains(&format!("inputs/prompts/{name}")),
+                            safe_wrapper
+                        );
+                    }
                     // The options of the run are files of their own, and run.md lists the one
                     // of the main agent.
                     let run = &files["run.md"];
@@ -756,9 +769,14 @@ pub(crate) mod tests {
                     "translate/tab2rust_main.md",
                     "translate/tab2rust_scout.md",
                     "translate/tab2rust.md",
+                    "translate/safe_wrapper_scout.md",
                     safety,
                     safety_main,
-                ] {
+                ]
+                .into_iter()
+                .filter(|part| safe_wrapper || !part.contains("safe_wrapper"))
+                {
+                    assert!(files.contains_key(part), "{part}");
                     assert_eq!(must_read(&files, part), [""; 0], "{part}");
                 }
                 // The main prompt names the role files.
@@ -767,6 +785,78 @@ pub(crate) mod tests {
                         files["translate/main.md"]
                             .contains(&format!("inputs/prompts/translate/{role}"))
                     );
+                }
+            });
+        }
+    }
+
+    /// A file reads a field, a line, a section or a file of another file by the name that the
+    /// other file gives.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_file_uses_the_names_that_another_file_defines() {
+        for safe_wrapper in [false, true] {
+            with_stage_files(AgentKind::Claude, true, safe_wrapper, |case| {
+                let files = agent_runner::prompt_check::load(&case.inputs()).unwrap();
+                // The text of a file, with each line break as a space.
+                let file = |name: &str| {
+                    let words: Vec<&str> = files[&format!("translate/{name}")]
+                        .split_whitespace()
+                        .collect();
+                    words.join(" ")
+                };
+                let names = |reader: &str, name: &str| {
+                    assert!(file(reader).contains(name), "{reader}: {name}");
+                };
+                // The fields of a subtask that a scout proposes, which the main agent merges. One
+                // of them has the name of its item of "Explore".
+                names("scout.md", ". Uses from other groups: ");
+                for field in ["depends on", "uses from other groups"] {
+                    names("scout.md", &format!("— {field}: <"));
+                    names("main.md", &format!("\"{field}\""));
+                }
+                names("main.md", "Dependencies: <");
+                if !safe_wrapper {
+                    // The lines of the task message of a translator.
+                    names("safety_main.md", "\"Dependencies\"");
+                    names("safety_main.md", "Called before merge: <");
+                    names("safety.md", "\"Called before merge\"");
+                    return;
+                }
+                // The sections of a scout report have the names of the items of "Explore".
+                for section in [
+                    "Project type and build targets",
+                    "Types",
+                    "Functions",
+                    "Dependency order",
+                ] {
+                    names("scout.md", &format!(". {section}: "));
+                    names("safe_wrapper_designer.md", &format!("\"{section}\""));
+                }
+                // The reply of a designer, and the files of the design.
+                names("safe_wrapper_designer.md", "- Open interfaces: <");
+                names("safety_main.md", "its open interfaces");
+                for (name, readers) in [
+                    (
+                        "scout/safe_wrapper/EXPORTS.txt",
+                        &[
+                            "safe_wrapper_scout.md",
+                            "safety_main.md",
+                            "safe_wrapper_designer.md",
+                        ][..],
+                    ),
+                    (
+                        "scout/safe_wrapper/DESIGN_<unit>.md",
+                        &["safety_main.md", "safety.md", "safe_wrapper_designer.md"],
+                    ),
+                    (
+                        "scout/safe_wrapper/skeleton/",
+                        &["safety_main.md", "safe_wrapper_designer.md"],
+                    ),
+                ] {
+                    for reader in readers {
+                        names(reader, name);
+                    }
                 }
             });
         }

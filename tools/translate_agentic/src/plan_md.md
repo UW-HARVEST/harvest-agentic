@@ -13,7 +13,7 @@ rules. The main agent fills in the sections and keeps them up to date.
 - Files: <one line per .c/.h with line count + 1-line role>
 - Project type: bin / lib / both
 - Build configurability: <the options and their values; the features that `cargo_features.py names` prints>
-- Public API surface: <list of public functions/types>
+- Public API surface: <the public headers, and the count of the exported functions>
 
 ## External dependencies
 One line for each library that the C code uses and whose source is not in `inputs/c_src`, other

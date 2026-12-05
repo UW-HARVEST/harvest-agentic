@@ -15,8 +15,6 @@ Main agent:
 - When the replies arrive, handle each reply as your stage tells, then send all tasks that are
   ready in one message.
 
-Sub-agent: the same holds when you send sub-agents.
-
 ## Output limit
 
 Each model response has an output limit: the output limit that `inputs/prompts/run.md` gives. Thinking tokens count against the same limit. If one response uses the full limit before its first tool call, the turn ends as if it were complete and the session stops silently. A sub-agent that stops this way returns an empty result and writes no files.

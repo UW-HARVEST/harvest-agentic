@@ -26,8 +26,9 @@ Your task message gives:
 
 - your checkout (a git worktree) and its branch,
 - your subtask: its C files and functions, and the Rust files that you write,
-- its dependencies: the types, constants and function signatures of other subtasks that you use,
-  and the sections of `scout/REPORT_<n>.md` to read,
+- its dependencies: the subtasks that yours depends on, and where their types and functions are
+  (Rust files in your checkout, or sections of `scout/REPORT_<n>.md`),
+- the sections of `scout/REPORT_<n>.md` to read,
 - the preprocessor macros that rename your functions, the feature names of your build options, and
   the decisions for the external dependencies that your code uses, when there are such,
 - more prompt files, when the subtask needs them (for example for data tables). Read them too.

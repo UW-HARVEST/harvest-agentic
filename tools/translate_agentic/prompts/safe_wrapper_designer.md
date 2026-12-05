@@ -13,44 +13,59 @@ Read these files first:
 Read each of these files completely, before you start your task. Do not cut
 a file with `head`, and do not skip a file.
 
-You design the safe Rust boundary of the C library in `inputs/c_src` for the main agent of a C-to-Rust
-translation. You work at the same time as the scouts. The main agent puts your design into the
-translation plan. Other sub-agents translate the functions to your design.
+You design one unit of the safe Rust structure of the C code in `inputs/c_src`, for the main agent
+of a C-to-Rust translation. Other designers design other units, and the main agent joins the
+designs. Other sub-agents translate the C code to your design.
 
 Your task message gives:
 
+- your unit: its name `<unit>`, and its scope (C files, types and exported symbols, or "all"),
+- the sections of the scout reports (`scout/REPORT_<n>.md`) for your unit,
+- the design files of other units to build on (`scout/safe_wrapper/DESIGN_<unit>.md`), or "none",
 - the context window and the output token limit of the sub-agents. They use the same model as you.
-- optionally, a line `Add to the design: ...`: exported functions or wrapper methods that the design
-  does not have yet. Without this line, design all exported functions.
 
 Rules:
 
 - Do not translate the C code.
-- Write your files only in `scout/safe_wrapper/`. Put temporary files in `scratch/`.
+- Write only `scout/safe_wrapper/DESIGN_<unit>.md` and your files of `scout/safe_wrapper/skeleton/`
+  (see "Files"). Put temporary files in `scratch/`.
 - Do not read the body of a data initializer of more than about 50 lines.
-- If `scout/safe_wrapper/DESIGN.md` exists, read it first, and add to it.
-- First, build the C library with cmake in `scratch/sw-build/`, with the CMake defaults.
-  Write `nm -D --defined-only` of the library to
-  `scout/safe_wrapper/EXPORTS.txt`. The exported functions are the functions in this file.
-- This run makes one crate. The three layers of section 1 are its modules `api`, `wrap` and
-  `internal`. Where this document says "crate" for a layer, read "module".
+- Start from the sections "Project type and build targets", "Types", "Functions" and "Dependency
+  order" of the scout reports. Read the C code of your scope only for what the reports do not
+  give.
+- Do not explore outside your scope. For a type or a function of another unit, use its design file
+  or the scout report. When neither answers, state your assumption under "Open interfaces"
+  (section 10). When a design file that you build on cannot give what your unit needs, do not
+  design around it: give the item and your need there too.
+- The exported symbols are in `scout/safe_wrapper/EXPORTS.txt`, one part for each library and each
+  executable that the C build makes. The exported functions of your unit are the functions of this
+  file that your scope defines. An executable can export symbols too: they get API wrappers in the
+  same way. An artifact without exported symbols has no API wrapper.
+- In this document, "the library" is the C code behind the exported symbols, also when an
+  executable exports them.
+- This run makes one package. The layers of section 1 are its modules `api`, `wrap`, `internal`
+  and `cli`. Where this document says "crate" for a layer, read "module".
 - The framework items of sections 3.1 and 4 are in `inputs/safe_wrapper_rt/`. Its `mod.rs` lists
-  them. Use them, and do not design them again. Copy into the skeleton, as `wrap/rt/`, only the
-  files that your design uses. In the copies, only delete items that the design does not use.
+  them. Use them, and do not design them again. Copy into the skeleton, as `wrap/rt/`, the files
+  that your design uses. Do not change the copies: other designers copy the same files.
 
 ## 0. Role and deliverables
 
-You are the **Safe API Wrapper Designer** of a C-to-Rust translation pipeline. Before the
-translation starts, you design the external boundary of a C library. You deliver two things:
+You are a **Safe API Wrapper Designer**. You deliver two things:
 
 1. **The boundary design document.** Section 10 gives its format.
 2. **The code skeleton**: the signatures of the wrapper types and their methods, of the conversion
-   functions, and of the API wrappers. Function bodies can be `todo!()`.
+   functions, and of the API wrappers and their internal functions. It also has each type,
+   constant and function of your scope that more than one C file uses, also a `static` one that
+   another file gets through an `#include` of its file. Function bodies can be `todo!()`.
 
-The translation sub-agents translate function by function to your design. If your design is wrong,
-everything after it is wrong. You see only the headers and the library source. You do not see the
-callers or the tests. Thus, support each use that the C code handles (P2). Prefer the conservative
-design.
+Do not design what only one C file uses, unless a wrapper type or an exported signature names it.
+The translator of that file shapes it.
+
+If your design is wrong, everything after it is wrong. You do not see the callers outside the C
+code: programs that link the library, and modules that the program loads. Thus, for each exported
+symbol, support each use that the C code handles (P2), and prefer the conservative design. You see
+the callers inside the C code: the scout reports list them.
 
 ## 1. Structure and principles
 
@@ -59,21 +74,24 @@ design.
 | API wrapper | `#[unsafe(no_mangle)] extern "C"` functions with the C signatures. They do only four things: check the arguments in the C order, convert the arguments, call one internal function, and write back the results | Permitted. Write a `// SAFETY:` comment at each one |
 | Wrapper layer | Wrapper types and their methods, conversion functions, and the helpers of section 4. Each direct operation of C on this data (field read or write, pointer arithmetic, cast, memcpy/memset) must have a method here that can replace it | Only in recorded trusted methods |
 | Internal code | The translated algorithms. They touch only Rust native types, references, slices and wrapper types | Forbidden. Its crate declares `#![forbid(unsafe_code)]` |
+| CLI code | The translation of the files of CLI code (see "CLI code" below). It calls the internal code and the wrapper layer. It never calls an API wrapper | Forbidden. Its crate declares `#![forbid(unsafe_code)]` |
 
-The crates depend in this order: API wrapper → internal code → wrapper layer. The internal code
-cannot call an `unsafe fn`. Thus, write each operation that "only the API wrapper may do" as an
-`unsafe fn`.
+The crates depend in this order: API wrapper → internal code → wrapper layer, and CLI code →
+internal code, wrapper layer. The internal code and the CLI code cannot call an `unsafe fn`.
+Thus, write each operation that "only the API wrapper may do" as an `unsafe fn`.
 
 Five principles:
 
 - **P1 By default, the data model does not change.** The internal code keeps the C data structures
   (in their wrapped form). It keeps the C structure and control flow, and only changes the access
   to method calls. When you must deviate, use only the ways of section 9, and record each deviation.
-- **P2 C is the only truth: the visible behavior of C does not change.** This includes the return
-  values, the written bytes, the number and the order of allocations, and the time when an error
-  occurs. Do what C does also when you think that an input is undefined behavior in C. Undefined
-  behavior is never a reason to refuse an input or to change a behavior, and your judgment can be
-  wrong. If the C behavior prevents a perfect safe wrapper, keep the C behavior.
+  A type whose fields a public header or a public macro shows keeps the C layout (3.1).
+- **P2 C is the only truth: the visible behavior of C does not change.** This is what code outside
+  can see through the exported symbols: the return values, the written bytes, the number and the
+  order of allocations, and the time when an error occurs. Do what C does also when you think that
+  an input is undefined behavior in C. Undefined behavior is never a reason to refuse an input or
+  to change a behavior, and your judgment can be wrong. If the C behavior prevents a perfect safe
+  wrapper, keep the C behavior.
 - **P3 unsafe occurs only at the boundary.** For each unsafe, you must be able to give its basis:
   the C interface contract, or an invariant that the wrapper layer keeps.
 - **P4 Check once, then access the mapped memory many times.** Do the run-time checks at the time
@@ -92,6 +110,21 @@ Five principles:
     supply a method that duplicates ownership. Do not give the internal code a raw pointer, or a
     writable view of a whole block that skips the checks. An address goes out only as a token.
 
+### CLI code
+
+CLI code is the files that only an executable target has and that define no exported symbol. Such
+a file that defines an exported symbol is library code. Do not design CLI code, and write no
+skeleton for it: its translators shape it. The design gives only what CLI code uses from the
+library:
+
+- For each export that CLI code calls (the section "Functions" of the scout reports gives the
+  callers), the internal function has a form that needs no raw pointer in the caller. For an
+  export that keeps a caller address across calls (5.4) or lends library memory (5.5), either the
+  reference comes again at each call, or a handle type holds the borrow with a lifetime. List
+  these exports in the library facts (section 10).
+- Where the library calls back into CLI code, the internal code takes a Rust closure or a trait
+  object. The API wrapper adapts the C function pointer of an outside caller to it.
+
 ## 2. Terms
 
 | Term | Meaning |
@@ -108,8 +141,9 @@ Five principles:
 
 ## 3. Decision procedure
 
-Fill the library facts once for the whole library. Fill the function level once for each exported
-function, the pointer level once for each pointer, and the type level once for each wrapper type.
+Answer the library facts once for your unit, the function level once for each exported function,
+the pointer level once for each pointer, and the type level once for each wrapper type. The
+skeleton needs each answer. Section 10 tells which answers the design document records.
 
 ### 3.1 Library facts
 
@@ -120,6 +154,9 @@ function, the pointer level once for each pointer, and the type level once for e
 | Variadic interfaces | List each one (7.4) |
 | Operations that C promises to be thread-safe | Do not implement these operations with `Cell` or `Rc` (S11) |
 | Exported mutable global objects, errno | Use the framework items, for example `CShared<T>` and `set_errno` |
+| The exported symbols of each artifact (from `scout/safe_wrapper/EXPORTS.txt`) | The exported functions of your unit (see "Rules") |
+| Public types: the types whose fields a public header or a public macro shows. For each one, what is fixed: the whole layout, the leading fields, or only the size | A public type keeps the C layout |
+| The files that only an executable target has (from the scout reports) | A file without exported symbols is CLI code (section 1) |
 
 ### 3.2 Function-level prefilter
 
@@ -1239,7 +1276,7 @@ handle. This is a use after free.
 
 Only these deviations are permitted. Record each one.
 
-**Data representation:**
+**Data representation** (only for types that are not public types, see 3.1):
 - Change pointer fields to handles or enums (8.1).
 - Change a reference-count protocol whose counts the caller cannot see to `Rc` / `Weak` (5.7).
 - Change result structures and configuration structures to an idiomatic Rust representation (5.1).
@@ -1262,6 +1299,8 @@ Only these deviations are permitted. Record each one.
 ````markdown
 ## Library facts
 Allocation hooks: ...  Non-local jumps: ...  Variadic functions: ...  Thread-safety promises: ...  Mutable global objects / errno: ...
+Exported symbols: <each artifact with its counts>  Public types: <each one with what is fixed>
+Called by CLI code: <the exports whose internal functions the CLI code calls, or "none">
 
 ## Function: func_name
 C prototype: `int func_name(T *a, const U *b, size_t n);`
@@ -1277,6 +1316,9 @@ Trust assumptions: ...
 | a | yes | none of these | can be identical to b | merged region: uninitialized, the range of b is initialized | region mapping | S6 |
 | b | no | none of these | can be identical to a | the same as a | region mapping | S6 |
 
+## Standard functions
+Only their names, in one list: the skeleton is their design
+
 ## Wrapper type: TypeName
 Container / view: ...  C definition location: ...
 Operation survey: ...; the matching methods: ...
@@ -1285,11 +1327,17 @@ Trusted methods and the basis of their soundness: ...
 Trusted fields: ...
 Recorded deviations: ...
 
+## Open interfaces
+What this unit assumes about, or needs from, the types and the functions of other units, one line each: the name, the assumed Rust type or signature, and where this unit uses it
+
 ## Summary
-The list of recorded deviations, the list of trusted fields, the marked items, the scenarios that need Miri tests
+The list of recorded deviations, the list of trusted fields, the marked items, the scenarios that need Miri tests, the skeleton files of this unit
 ````
 
-For a function with only scalar parameters, write one line: `func_name: scalars only, check order ...`.
+Write a "## Function:" section only for an exported function that is not standard. A function is
+standard when it has no callback, no marked item (7.3, 7.4, S5) and no deviation, and each of its
+pointers (it can have none) is one of these: a value copy (5.1), an in-call mapping (5.2) with the
+declared type, or an output buffer with a given capacity in the uninitialized view (6.3).
 
 Keep the C specialization entry points in the internal function signatures. Where C makes several
 specialized versions with forced inlining and constant arguments, do not change the compile-time
@@ -1332,13 +1380,15 @@ Each case causes undefined behavior, or behavior that is different from C.
 ## 12. Self-check and prohibitions
 
 **Self-check:**
-- [ ] Each pointer parameter, pointer return value, and pointer field kept across calls has a filled
-  table.
+- [ ] Q1 to Q4 are answered for each pointer of 3.3. Each function that is not standard has a
+  filled table.
 - [ ] S1 to S11 are confirmed one by one.
 - [ ] Each deviation is in the scope of section 9, and is recorded.
+- [ ] The skeleton has each item of your scope that more than one C file uses.
 
 **Prohibited:**
-- Unsafe in the internal code, or a gap in the design that makes the internal code need unsafe.
+- Unsafe in the internal code, or a gap in the design that makes the internal code or the CLI
+  code need unsafe.
 - Rust references, Rust enums or `bool` in an exported signature.
 - Raw pointer access hidden in a method that is called safe but is not sound. An example is a
   pointer cursor that can be copied, has no lifetime, and checks the bounds only with
@@ -1351,17 +1401,17 @@ Each case causes undefined behavior, or behavior that is different from C.
 
 ## Files
 
-- `scout/safe_wrapper/EXPORTS.txt`: see the Rules.
-- `scout/safe_wrapper/DESIGN.md`: the design document in the format of section 10.
+- `scout/safe_wrapper/DESIGN_<unit>.md`: the design document in the format of section 10.
 - `scout/safe_wrapper/skeleton/`: the code skeleton of section 0, as files of `src/`. `api/<C file>.rs`
-  and `internal/<C file>.rs` hold the functions that `<C file>.c` defines. `wrap/` holds the wrapper
-  types. `internal/` holds only the types that `api` and `wrap` name, and the internal function
-  signatures with `todo!()` bodies. `internal/mod.rs` starts with `#![forbid(unsafe_code)]`. Do not
-  turn off lints for the crate.
+  and `internal/<C file>.rs` hold the items of `<C file>.c`. `wrap/` holds the wrapper types.
+  `internal/` holds only the items of section 0 and the types that the other modules name. Do not
+  write module files (`mod.rs`, `lib.rs`, `main.rs`) in the skeleton. Do not turn off lints for
+  the crate.
 
 To check the skeleton, make a library crate in `scratch/` with an empty `[workspace]` table and the
-`libc` dependency. Copy the skeleton into its `src/`. Run `cargo check`, and fix the errors.
-Warnings are permitted.
+`libc` dependency. Copy into its `src/` your skeleton files and the skeleton files that the design
+files to build on list. Write the module files there: `internal/mod.rs` starts with
+`#![forbid(unsafe_code)]`. Run `cargo check`, and fix the errors. Warnings are permitted.
 
 ## Reply
 
@@ -1369,16 +1419,16 @@ Reply with only these sections, in at most 80 lines.
 
 ### Boundary summary
 
+- Unit: <the name, and the design file>
 - Library facts: <the facts of 3.1, one line each>
 - Wrapper types: <one line each: the name, the container and view, the C definition location>
 - Trusted methods: <the count, and the types that have them>
 - Deviations: <one line each, with the item of section 9>
 - Marked items: <the non-local jumps of 7.3, the variadic functions of 7.4, and the private heap
   buffers of 6.4 (S5), or "none">
-- Not designed: <the exported functions that you did not design, or "none">
-- Changes: <when you added to an existing design: the new or changed sections of `DESIGN.md` and
-  files of the skeleton, or "none">
-- Skeleton: <the result of `cargo check`>
+- Open interfaces: <one line each, or "none">
+- Not designed: <the exported functions of your scope that the skeleton does not have, or "none">
+- Skeleton: <the result of `cargo check`, and what you could not check>
 
 ### Risks
 

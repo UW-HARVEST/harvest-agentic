@@ -60,13 +60,13 @@ signatures, and recent reasoning.
 - When a sub-agent must read an additional prompt file, name the file in its prompt.
 - Send the sub-agents of independent tasks at the same time, in one message.
 - Give a sub-agent a task that fits its limits (see `inputs/prompts/run.md`), so that it finishes
-  the task before a compaction.
+  the task before a compaction. A sub-agent cannot send sub-agents: you do all the splitting.
 
 ## Replies of sub-agents
 
 - Read each reply: the files that the sub-agent changed, the items that it did not finish, and
   the pitfalls that it noticed. An item that is not finished is open work: send it to a sub-agent
-  again.
+  again. When the item was too large, split it first.
 - Record a dispatch in the state file when you send the sub-agent. Mark an item done only after
   its sub-agent returns.
 - A response that goes over the output limit is cut off. This breaks only that response, not the

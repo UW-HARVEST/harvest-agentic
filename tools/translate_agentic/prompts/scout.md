@@ -37,38 +37,52 @@ Rules:
 Find these facts for the files of your group:
 
 1. Inventory: each `.c` and `.h` file, its line count, and its role in one line.
-2. Project type: library (exported functions), program (`main()`), or both.
-3. Public API: the exported functions and types.
-4. Build configurability: the build options and their values as the C project writes them, with
+2. Project type and build targets: library (exported functions), program (`main()`), or both. Each
+   library target and each executable target of the default CMake build, with its source files.
+   Mark the files that only an executable target has.
+3. Public API: the public headers, and the count of the exported functions.
+4. Types: each struct, union, enum and typedef of the group that more than one file uses, or
+   whose fields a public header shows. Give its name, its `file:line`, the files of
+   `inputs/c_src` that use it, and whether a public header shows its fields.
+5. Functions: for an exported function that another file of `inputs/c_src` calls, its name and
+   the files that call it. For a function that is not exported, and that another file uses (also
+   a `static` function, through an `#include` of its file) or that is stored as a function
+   pointer: its name, its `file:line`, and the files that use it.
+6. Uses from other groups: the types and the functions that the group uses and that another file
+   group defines, each with the file that defines it.
+7. Build configurability: the build options and their values as the C project writes them, with
    `file:line`, the source files that they select, and the `#if` switches that they control. These
    become Cargo features (see `inputs/prompts/cargo_features.md`).
-5. Symbol renames: macros that change linker symbols, for example `#define foo NAMESPACE(foo)`.
-6. Call groups: functions that call each other, also across files. Find the call sites with `grep`.
-7. External dependencies: each library that the files use and whose source is not in
-   `inputs/c_src`, other than glibc (libc, libm, pthread, dl, rt). Find them from the included
-   headers and the link commands of the CMake files. For each one, give the functions that the
-   code calls, and the `file:line` of its CMake link command and of the build option that selects
-   it. If you built the C code for your task, also run `readelf -d` on the built library or
-   program, and copy the `NEEDED` lines of the output into your report.
+8. Symbol renames: macros that change linker symbols, for example `#define foo NAMESPACE(foo)`.
+9. Dependency order: the files of the group from the bottom up. Each one uses only types and
+   functions of the ones before it and of other groups. Name each cycle.
+10. External dependencies: each library that the files use and whose source is not in
+    `inputs/c_src`, other than glibc (libc, libm, pthread, dl, rt). Find them from the included
+    headers and the link commands of the CMake files. For each one, give the functions that the
+    code calls, and the `file:line` of its CMake link command and of the build option that selects
+    it. If you built the C code for your task, also run `readelf -d` on the built library or
+    program, and copy the `NEEDED` lines of the output into your report.
 
 ## Propose subtasks
 
-Divide the translation of your group into subtasks. Each subtask:
+Divide the translation of your group into subtasks. List them in dependency order, the bottom
+first. Each subtask:
 
-- has a list of files or functions, and the subtasks that it depends on,
+- has a list of files or functions, the subtasks that it depends on, and the files of other
+  groups that it uses,
 - fits in one context window: C input + Rust output + tool overhead is at most 30% of the window.
   Rust output is about C lines × 1.2 lines, at about 10 tokens per line. Split a file that is too
   large for this into function groups.
 - has at least 1,000 lines of C: merge a small subtask with closely related ones, unless no
   subtask is left to merge it with.
 
-Keep a call group in one subtask when you can. Put the program entry point (`main()`) and a test
-harness entry point in early subtasks.
+Keep the files of a cycle in one subtask when you can.
 
 ## Report
 
-Write `scout/REPORT_<n>.md`. It contains the sections of your reply, and in full: the inventory, the
-public API, the build options, the renames, the call groups, and the external dependencies.
+Write `scout/REPORT_<n>.md`. It contains the sections of your reply, and one section for each
+item of "Explore", in full, with the name of the item. Leave out the types and the functions that
+only one file uses.
 
 ## Reply
 
@@ -79,12 +93,13 @@ Reply with only these sections, in at most 80 lines.
 - Files: <one line per .c/.h with line count + 1-line role>
 - Project type: bin / lib / both
 - Build configurability: <the options and their values; the features that `cargo_features.py names` prints>
-- Public API surface: <list of public functions/types>
+- Public API surface: <the public headers, and the count of the exported functions>
 - External dependencies: <each library with the functions that the code calls, or "none">
+- Dependency order: <the files from the bottom up, and the cycles>
 
 ### Proposed subtasks
 
-- [ ] S<n>.1: <name> — files/functions: <list> — estimated output: ~Nk tokens — depends on: <other subtasks>
+- [ ] S<n>.1: <name> — files/functions: <list> — estimated output: ~Nk tokens — depends on: <other subtasks> — uses from other groups: <files, or "none">
 
 ### Risks
 

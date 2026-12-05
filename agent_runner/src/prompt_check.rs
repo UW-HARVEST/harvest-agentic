@@ -602,6 +602,7 @@ mod tests {
                             "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
                             "CLAUDE_CODE_SHELL_PREFIX",
                             "CLAUDE_CODE_EFFORT_LEVEL",
+                            "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH",
                         ],
                         AgentKind::OpenCode => &["XDG_CONFIG_HOME"],
                     };

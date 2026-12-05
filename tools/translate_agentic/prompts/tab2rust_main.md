@@ -12,6 +12,7 @@ tab2rust finds large C data tables and writes them as Rust with the exact compil
   `— tab2rust: scout/tab2rust/files/<...>.md`.
 - The prompt of the sub-agent for such a subtask also contains this line:
   `Read inputs/prompts/translate/tab2rust.md and <the note paths>.`
-- One subtask generates each table. Other subtasks can use the table, also in the same wave (for
-  example, the parts of one large C file). Before you send the wave, decide the Rust name and module
-  of the table. Give them to the subtask that generates the table and to each subtask that uses it.
+- One subtask generates each table. Other subtasks can use the table, also when they run at the
+  same time as the subtask that generates it (for example, the parts of one large C file). This
+  use is not a dependency. Before you send them, decide the Rust name and module of the table.
+  Give them to the subtask that generates the table and to each subtask that uses it.

@@ -8,15 +8,16 @@ the parameters of a function that is not exported. The translator of a subtask s
 functions, also the ones that other subtasks call. Do not write in a task message that
 functions are `unsafe fn` or take raw pointers.
 
-- A function that is not exported and that another subtask calls before it is merged has the
-  C prototype with raw pointers. Name these functions in the line "Called before merge" of
-  its task message.
-- For a dependency that is merged, give its Rust file in the task message.
+- The translator of a subtask reads the Rust definitions of its merged dependencies and calls
+  them as they are. Give their Rust files in the line "Dependencies" of the task message.
+- A function that is not exported has the C prototype with raw pointers only when a subtask
+  before its own subtask calls it (Step 2). Name these functions in the line "Called before
+  merge" of the task message.
 
 Add this line to the task message of each translator, after the line "Dependencies":
 
 ```
-Called before merge: <the functions of this subtask that are not exported and that a subtask of the same batch or of an earlier batch calls: a list, "none", or "all non-static functions">.
+Called before merge: <the functions of this subtask that are not exported and that an earlier subtask calls: a list, or "none">.
 ```
 
 ## Machine fixes for casts (Step 4)

@@ -947,6 +947,7 @@ mod tests {
             ("B_API_KEY", "secret", true),
             ("TMPDIR", "/elsewhere", true),
             ("CLAUDE_CODE_EFFORT_LEVEL", "low", false),
+            ("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", "1", false),
             ("ANTHROPIC_BASE_URL", "http://127.0.0.1:3456", false),
         ]
         .map(|(name, value, from_config)| EnvVar {

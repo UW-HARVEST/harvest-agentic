@@ -90,15 +90,15 @@ yourself: your context is for the plan and the build.
    Read inputs/prompts/translate/scout.md and do the task in it.
    Scout <n> of <N>. File group: <directories or files of inputs/c_src, or "all">.
    Context window: <sub-agent window from 0.1>.
-   <the lines that the additional prompt files of this run give for this scout, or none>
+   <the lines that the files below give for this scout, or none>
    ```
 
-   The additional prompt files of this run can give more lines for the prompt of a scout. They
-   and `inputs/prompts/translate/safety_main.md` can also give more sub-agents to send in the
-   same message as the scouts. Add these lines and these sub-agents here.
+   The additional prompt files of this run and `inputs/prompts/translate/safety_main.md` can give
+   more lines for the prompt of a scout. Add these lines here.
 
 4. Each scout writes `scout/REPORT_<n>.md` and replies with a codebase summary, proposed subtasks,
-   and risks.
+   and risks. The report gives the location and the users of the types and the functions that
+   more than one file uses.
 
 ### 0.3 Fill in `PLAN.md` BEFORE context fills up
 
@@ -110,12 +110,14 @@ summary", "External dependencies" and "Translation subtasks" (from the scout rep
 analysis), and later "Notes for future-me". Each section of `PLAN.md` shows the form of its
 entries. Merge the replies of all scouts, and number the subtasks T1, T2, .... You can split,
 merge or reorder subtasks for their size and their dependencies. All subtasks together must cover
-all of the C source.
+all of the C source. Make the dependencies between the subtasks of different scouts explicit:
+where a subtask uses files of another group ("uses from other groups"), add the subtasks of these
+files to its "depends on".
 
 - **Fill it in BEFORE your context fills up.** Its sections must be complete before the first
   compaction.
 - **Each subtask has its own line with a checkbox in `PLAN.md` before you send it.** This applies
-  to every subtask of every wave. Do not leave a group of subtasks as a note to fill in later.
+  to every subtask. Do not leave a group of subtasks as a note to fill in later.
 - **Update the checkboxes and "Notes for future-me" IMMEDIATELY after any work completes**,
   whether it was you or a sub-agent. Mark a subtask `[x]` only after its branch is merged into
   `main`.
@@ -139,23 +141,20 @@ before you start it:
 - Tool overhead: each grep/ls/build-error round-trip costs a few hundred to a
   few thousand tokens.
 
-Subtask boundaries do NOT need to align with file boundaries. A large C file
-can be split into multiple subtasks by function group (e.g. "translate
-`api_encode` and its callees" vs "translate `api_decode` and its
-callees"), as long as each subtask has well-defined inputs and outputs.
-
-To choose the function groups, use the **call groups** in the scout reports: sets of functions
-that call each other. Keep a
-call group in one subtask when it fits the window, also when its functions are in
-different C files. When a call group is too large, split it where few calls cross the cut, and
-give the subtasks on both sides the signatures of the functions at the cut.
+Subtask boundaries do NOT need to align with file boundaries. Split a large C file by function
+group (e.g. `api_encode` and its callees, `api_decode` and its callees) where few calls cross the
+cut, and give the subtasks on both sides the signatures of the functions at the cut. For the
+calls between files, see the dependency order of the scout replies and the section "Functions" of
+the scout reports.
 
 A subtask is something that you can dispatch after a compaction from
 `PLAN.md` alone: its C files/functions, its dependencies, and the scout report
 sections that its sub-agent needs.
 
-If the project includes a test harness entry
-point that is not part of the original library, plan to translate it early.
+### 0.5 Work before the first translator
+
+`inputs/prompts/translate/safety_main.md` can give work that you do after the scouts reply and
+before you send the first translator. Do it now.
 
 ## Step 1: Prepare each subtask
 
@@ -183,7 +182,7 @@ Checkout: wt/<name> (branch <name>).
 Subtask <Tn>: <name>.
 C files and functions: <list; give each C file as a path that starts with inputs/c_src/>.
 Rust files to write: <list>.
-Dependencies: <types, constants and signatures of other subtasks, or where to find them>.
+Dependencies: <the subtasks that this one depends on, and where their types and functions are: the Rust files on main, or the sections of scout/REPORT_<n>.md>.
 External dependencies: <the decision of PLAN.md for each one that the subtask uses, or "none">.
 Scout report sections: <sections of scout/REPORT_<n>.md>.
 Renaming macros: <the macros that rename its functions, from the scout reports, or "none">.
@@ -213,20 +212,23 @@ The naming contract for those features is `inputs/prompts/cargo_features.md`. Wr
 `[features]` of Cargo.toml yourself, from the output of
 `cargo_features.py names`, before you send the sub-agents that use them.
 
-Break the work into phases: shared/core code first, then
-each backend or variant, then wire up feature gates. These phases should
-already be the subtasks in your `PLAN.md`. Do not re-plan here. Dispatch the
-next unchecked subtasks.
+Order the subtasks of `PLAN.md` by their dependencies, from the bottom up: the types and the
+functions that other code uses come first, and the program entry point comes last. Put the
+subtasks of a dependency cycle into one subtask when it fits the window (0.4). When it does not
+fit, put the subtasks of the cycle in the order that leaves the fewest calls from an earlier
+subtask to a later one. The "depends on" of a subtask then names only subtasks before it.
+`inputs/prompts/translate/safety_main.md` tells how a call to a later subtask gets its interface.
 
 ## Step 3: Translate
 
-Send every subtask of `PLAN.md` to a sub-agent. Send independent subtasks at the same time, in one
-message. After each subtask completes:
+A subtask is ready when every subtask that it depends on is merged into `main`. Send every ready
+subtask to a sub-agent, all of them at the same time, in one message. After each subtask
+completes:
 
 1. Merge its branch into `main` (see `inputs/prompts/git_main.md`).
 2. Mark the subtask `[x]` in `PLAN.md`.
 3. Append any relevant decision/pitfall to "Notes for future-me" in `PLAN.md`.
-4. Then start more subtasks.
+4. Send the subtasks that are now ready.
 
 ### After a compaction
 
@@ -247,9 +249,9 @@ Send a fix that is larger than a small build fix to a sub-agent.
 `inputs/prompts/translate/safety_main.md` can add work for this step.
 
 When all subtasks are checked and every build is green, check the main points of the completion
-gate (`inputs/prompts/translate/completion_gate.md`) yourself: the `nm -D` comparison when the
-project has a library, and a quick `grep` of `src/` for the stub forms. Then send a review
-sub-agent with this prompt:
+gate (`inputs/prompts/translate/completion_gate.md`) yourself: the `nm -D` comparison of the
+gate, and a quick `grep` of `src/` for the stub forms. Then send a review sub-agent with this
+prompt:
 
 ```
 Read inputs/prompts/translate/reviewer.md and do the task in it.

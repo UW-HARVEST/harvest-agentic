@@ -328,7 +328,8 @@ mod tests {
                     "TMPDIR",
                     "CLAUDE_CODE_TMPDIR",
                     "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
-                    "CLAUDE_CODE_EFFORT_LEVEL"
+                    "CLAUDE_CODE_EFFORT_LEVEL",
+                    "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH"
                 ])
             );
             // What the run can take from the configuration of the user: hashes and names only.

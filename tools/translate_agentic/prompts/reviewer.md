@@ -24,7 +24,6 @@ report what you find. You do not fix anything.
 
 Rules:
 
-- Do every check yourself. Do not send sub-agents.
 - Do only the checks below. Do not write other tests or test programs, and do no other work.
 - Do not change any tracked file.
 - Put builds and temporary files in `scratch/`.
@@ -34,9 +33,10 @@ Rules:
 
 1. Build every configuration: `cargo build --release` with the default features, and each
    configuration of `inputs/prompts/cargo_features.md`.
-2. When the project has a library, build the C library out of tree
-   (`cmake -S inputs/c_src -B scratch/<build name>`). Compare the `nm -D` output of the C library
-   and the Rust library. List each symbol that only one side has.
+2. When the C build makes a library, or an executable that exports symbols of the C code, build
+   the C code out of tree (`cmake -S inputs/c_src -B scratch/<build name>`). Compare the `nm -D`
+   output of each C shared library with the Rust library, and of each such C executable with
+   `driver`. List each symbol that only one side has.
 3. In all of `src/`, search with `grep` for each stub form of "No stubs" in
    `inputs/prompts/translate/translation_rules.md`. Read only the exported functions whose Rust
    body is very short (a few lines), and their C functions. A body that has the correct name and

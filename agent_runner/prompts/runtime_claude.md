@@ -18,9 +18,6 @@ Main agent:
 - When you have no work until the next notification, end your turn. Do not wait for it with
   `sleep`, do not check on a running sub-agent, and do not do its task.
 
-Sub-agent: when you send a sub-agent, set `run_in_background: false`. Your reply is final when
-your turn ends: a sub-agent that still runs then cannot reply to you.
-
 ## Report-file guard
 
 Claude Code refuses a Write call of a sub-agent for a file that looks like a report (for example `scout/REPORT_1.md`), with the error "Subagents should return findings as text, not write report files."

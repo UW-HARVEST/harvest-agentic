@@ -200,9 +200,10 @@ pub struct Args {
     #[arg(long, requires = "agentic")]
     pub no_tab2rust: bool,
 
-    /// Send a Safe API Wrapper Designer with the scouts of the translate
-    /// stage. It designs the safe Rust boundary of the C library, and the
-    /// translation follows the design. Requires the translate stage.
+    /// Translate to a safe boundary design: after the scouts of the translate
+    /// stage, Safe API Wrapper Designers design the safe Rust structure of the
+    /// C code, and the translation follows the design. Requires the translate
+    /// stage.
     #[arg(long, requires = "agentic")]
     pub safe_wrapper: bool,
 

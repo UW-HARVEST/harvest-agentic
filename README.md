@@ -180,7 +180,7 @@ harness build would otherwise report every test as a failure.
 | `--test-case <DIR>` | When the run starts at verify: override the bench test-case location instead of trusting the snapshot manifest |
 | `--verify-harness <H>` | Comparison environment given to the verify agent: `gtest` (default) or `libloading` |
 | `--no-tab2rust` | Do not give the translate stage the tab2rust skill (`agent_skills/tab2rust/`). |
-| `--safe-wrapper` | In the translate stage, send a Safe API Wrapper Designer with the scouts. It designs the safe Rust boundary of the C library (API wrappers, wrapper types, an internal module under `#![forbid(unsafe_code)]`), and the translation follows the design. Off by default |
+| `--safe-wrapper` | In the translate stage, produce unsafe-to-safe API shim layers and unsafe data structure wrappers to eliminate unsafe operations in internal code |
 | `--no-fuzz` | Turn off FuzzTest in the verify stage. By default the gtest verify harness also ships FuzzTest scaffolding and guidance |
 | `--dry-run` | Render what the agent of one stage would receive, and start no agent. |
 | `--test[=PARTS]` | Re-grade an already-translated output (`INPUT_DIR`, no `OUTPUT_DIR`) without running any stage. PARTS is a comma list of `correctness`/`c` (the external test suites, `results.csv`) and `quality`/`q` (code quality, see "Code quality metrics"); bare `--test` means `correctness,quality`. The value form requires `=` (`--test=q`, not `--test q`). |

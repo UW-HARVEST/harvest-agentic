@@ -89,6 +89,13 @@ pub(crate) fn backend_env(invocation: &AgentInvocation<'_>, shell: Option<&Path>
     // change it.
     env.overrides
         .push(("CLAUDE_CODE_EFFORT_LEVEL", invocation.effort.to_string()));
+    // Only the main agent sends sub-agents; a run-config value must not change
+    // that. At depth 1 Claude Code removes the Agent tool from each sub-agent
+    // and refuses its calls (a sub-agent never gets the Workflow tool). A
+    // sub-agent that cannot finish its task reports that to the main agent,
+    // which splits it.
+    env.overrides
+        .push(("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", "1".to_string()));
     // CCR routes the run through its local proxy; a run-config value must
     // not redirect it.
     if claude_uses_ccr(invocation.model) {
