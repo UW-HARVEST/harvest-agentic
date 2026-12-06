@@ -93,8 +93,12 @@ const TAB2RUST_FILES: [(&str, &str); 2] = [
     ),
     ("tab2rust.md", include_str!("../prompts/tab2rust.md")),
 ];
-/// With safe_wrapper: the part of scout 1 and the designer role.
-const SAFE_WRAPPER_FILES: [(&str, &str); 2] = [
+/// With safe_wrapper: the parts of scout 1 and of the reviewer, and the designer role.
+const SAFE_WRAPPER_FILES: [(&str, &str); 3] = [
+    (
+        "safe_wrapper_reviewer.md",
+        include_str!("../prompts/safe_wrapper_reviewer.md"),
+    ),
     (
         "safe_wrapper_scout.md",
         include_str!("../prompts/safe_wrapper_scout.md"),
@@ -330,7 +334,7 @@ fn additional_prompts(tab2rust: bool, tool_wishlist: bool) -> Vec<AdditionalProm
 /// Writes the files of a HARVEST stage. Into `inputs/prompts/translate/`: the rules of the
 /// translation, the safety strategy of the run, and the prompt files of the main agent and of
 /// the roles; with tab2rust, its prompt files for the sub-agents and the skill
-/// (`agent_skills/tab2rust/`); with safe_wrapper, the part of scout 1, the designer role and the
+/// (`agent_skills/tab2rust/`); with safe_wrapper, the parts of scout 1 and of the reviewer, the designer role and the
 /// framework items (`safe_wrapper_rt/`), from which a designer copies the files that its design
 /// uses. `agent_runner` writes the files of the options for the main agent
 /// ([`additional_prompts`]). Into the workspace: `PLAN.md`, the state file of the main agent, and
@@ -678,7 +682,11 @@ pub(crate) mod tests {
                     }
                     // The part of the main agent names the files of the mode for the
                     // sub-agents.
-                    for name in ["safe_wrapper_scout.md", "safe_wrapper_designer.md"] {
+                    for name in [
+                        "safe_wrapper_scout.md",
+                        "safe_wrapper_designer.md",
+                        "safe_wrapper_reviewer.md",
+                    ] {
                         let name = format!("translate/{name}");
                         assert_eq!(files.contains_key(&name), safe_wrapper, "{name}");
                         assert_eq!(
@@ -770,6 +778,7 @@ pub(crate) mod tests {
                     "translate/tab2rust_scout.md",
                     "translate/tab2rust.md",
                     "translate/safe_wrapper_scout.md",
+                    "translate/safe_wrapper_reviewer.md",
                     safety,
                     safety_main,
                 ]

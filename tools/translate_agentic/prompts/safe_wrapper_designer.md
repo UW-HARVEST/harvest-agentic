@@ -445,7 +445,8 @@ overlap.
 3. The wrapper type is "one slice + the offset of each parameter + the initialized subranges". It
    lends the memory in three ways: in place (one `&mut`), disjoint (`split_at_mut`), and partly
    overlapping (a trusted method with memmove semantics).
-4. Do not merge ranges that touch end to start but do not intersect (S2).
+4. Do not merge ranges that touch end to start but do not intersect. Keep them as segments of one
+   wrapper type (S2).
 
 **Example: encryption. The output is a 16-byte tag plus the body. The input can overlap the output
 in any way.**
@@ -1353,7 +1354,10 @@ Each case causes undefined behavior, or behavior that is different from C.
   addresses with the writable parameters of this call to find an overlap. Handle an overlap as C
   does, for example as one region (5.3). Never refuse it (P2).
 - **S2** Do not merge into one slice two ranges that touch end to start but do not intersect, unless
-  you can prove that they are in the same allocation.
+  you can prove that they are in the same allocation. C often reads such ranges as one window (a
+  prefix or a dictionary, then the data that continues it). A wrapper type with several
+  segments must serve a range across segments that touch: its range check accepts it, and its
+  read methods compose the bytes from both segments. It never panics on a range that C reads.
 - **S3** A setter that receives data of the same kind first copies the received data, then frees
   the old storage. The received data can be at the address that the getter gave out. The
   key parameter of a delete interface can point into the node that the call frees. Do not map it as
@@ -1383,6 +1387,7 @@ Each case causes undefined behavior, or behavior that is different from C.
 - [ ] Q1 to Q4 are answered for each pointer of 3.3. Each function that is not standard has a
   filled table.
 - [ ] S1 to S11 are confirmed one by one.
+- [ ] A wrapper type with several segments serves each range that C reads (S2).
 - [ ] Each deviation is in the scope of section 9, and is recorded.
 - [ ] The skeleton has each item of your scope that more than one C file uses.
 

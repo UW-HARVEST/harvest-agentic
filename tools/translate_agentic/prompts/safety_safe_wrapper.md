@@ -42,8 +42,8 @@ Rules:
      C writes, a missing parameter): change it in place to the nearest form that works.
    - A container or a view that cannot do what C does: do not replace it. Finish the rest.
 
-   Do not work around a signature, a container or a view: no `Cell` or `RefCell`, no copy of the
-   data, no method that goes around a check.
+   Do not work around these: no `Cell` or `RefCell`, no copy of the data, no method that goes
+   around a check.
 6. In your report, list your design changes with their C lines: new functions and methods,
    changed signatures (old and new), containers and views that cannot do what C does, new `unsafe`
    code, and new heap allocations.

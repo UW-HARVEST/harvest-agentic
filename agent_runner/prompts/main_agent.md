@@ -58,7 +58,9 @@ signatures, and recent reasoning.
 - After this line, give only the facts of the task: the checkout, the files, the inputs, and the
   reply that you need. The prompt files contain the rules. Do not copy rules into prompts.
 - When a sub-agent must read an additional prompt file, name the file in its prompt.
-- Send the sub-agents of independent tasks at the same time, in one message.
+- Send the sub-agents of independent tasks at the same time, in one message. The memory limit in
+  `inputs/prompts/run.md` is for the commands that agents run, not for the number of sub-agents:
+  do not send fewer sub-agents because of it.
 - Give a sub-agent a task that fits its limits (see `inputs/prompts/run.md`), so that it finishes
   the task before a compaction. A sub-agent cannot send sub-agents: you do all the splitting.
 

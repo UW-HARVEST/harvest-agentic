@@ -35,7 +35,10 @@ Your task message gives:
 2. Find the matching Rust code in `src/`, and find where it does not do what the C code does.
 3. Fix the Rust code. The C code is the ground truth: the Rust result must match the C result
    byte-for-byte. Never change the C code. When the test is wrong, fix the test. Do not weaken a
-   test so that it passes.
+   test so that it passes. When `src/` has modules that start with `#![forbid(unsafe_code)]`, keep
+   these lines and the module structure. Write new `unsafe` only where the crate already has it,
+   with a `// SAFETY:` comment that gives its basis, and never for a slice over memory that the
+   caller did not give.
 4. For a missing entry of `ENTRY_POINTS.md`: when the implementation exists in Rust, add the
    export or the wiring. When the C source was never translated, translate it. Never add a stub.
    A stub that claims behavior is worse than a missing entry.

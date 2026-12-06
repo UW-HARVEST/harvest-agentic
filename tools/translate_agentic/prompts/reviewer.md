@@ -24,7 +24,8 @@ report what you find. You do not fix anything.
 
 Rules:
 
-- Do only the checks below. Do not write other tests or test programs, and do no other work.
+- Do only the checks below, and the checks of the prompt files that your task names. Do not
+  write other tests or test programs, and do no other work.
 - Do not change any tracked file.
 - Put builds and temporary files in `scratch/`.
 - Read the C source only where a check needs it.

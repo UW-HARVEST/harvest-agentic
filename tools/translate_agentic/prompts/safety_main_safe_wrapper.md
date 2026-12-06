@@ -11,12 +11,14 @@ The prompt of scout 1 (step 0.2) also contains this line:
 ## The design step (0.5)
 
 Safe API Wrapper Designers make the design from the scout reports and
-`scout/safe_wrapper/EXPORTS.txt`.
+`scout/safe_wrapper/EXPORTS.txt`. No designer gets CLI code (the files that only an executable
+target has and that define no exported symbol). Of the files that only an executable target has,
+only a file that defines an exported symbol goes to a unit.
 
 - When one scout explored all of the code, send one designer, with the unit `all`.
 - Otherwise, divide the design into units by the file groups and the dependency order of the
   scout replies, and record the units and their order in "Notes for future-me". Give each C file
-  that is not CLI code to one unit. Make each unit small enough for the limits of one designer (step 0.1): split a
+  to one unit. Make each unit small enough for the limits of one designer (step 0.1): split a
   large file group into several units. Send at the same time only designers whose units do not
   use the types of each other (for example bundled libraries, leaf modules). Send a designer that
   builds on other units after their design files exist. Send last the designer for the types and
@@ -35,13 +37,10 @@ Context window: <sub-agent window from 0.1>. Output token limit: <sub-agent outp
 
 Each designer writes its design file `scout/safe_wrapper/DESIGN_<unit>.md` and its files of the
 code skeleton `scout/safe_wrapper/skeleton/`, and replies with its open interfaces: what it
-assumed about other units, or needs from them. Decide each open interface before you send the
-next designers, and record the decision in the design file. After the last designer, look for
-conflicts between the units: one item with two signatures or two types, an open interface that no
-unit answers. Send a designer for each conflict.
+assumed about other units, or needs from them. Decide the open interfaces of a unit before you
+send the designers that build on it, and give them your decisions.
 
-Then you own the design. You fix the skeleton and the bad signatures. Record in the design file
-each change: yours, and the design changes that a sub-agent reports. Also send a designer for an
+Then you own the design. You fix the skeleton and the bad signatures. Also send a designer for an
 interface that the skeleton does not have.
 
 ## The plan and the design
@@ -52,9 +51,11 @@ interface that the skeleton does not have.
 - After the design step, make the subtasks of `PLAN.md` again, from the scout proposals and the
   design together:
   - The first subtask copies the skeleton into `src/`, writes the module files (`mod.rs`,
-    `lib.rs`, `main.rs`), also for `cli`, and makes `cargo build` pass with the `todo!()` bodies. `src/wrap/rt/`
-    needs the `libc` crate, and `src/wrap/rt/mod.rs` is `inputs/safe_wrapper_rt/mod.rs` with only
-    the lines of the files that the skeleton has.
+    `lib.rs`, `main.rs`), also for `cli`, and makes `cargo build` pass with the `todo!()` bodies.
+    It resolves the conflicts between the skeletons of the units (one item with two signatures
+    or two types), and reports each one. `src/wrap/rt/` needs the `libc` crate, and
+    `src/wrap/rt/mod.rs` is `inputs/safe_wrapper_rt/mod.rs` with only the lines of the files that
+    the skeleton has.
   - Each other subtask depends only on the first subtask, because the skeleton fixes the
     signatures between subtasks. Thus, send all of them at the same time when it is merged
     (Step 3). The skeleton has no CLI code: a CLI subtask also depends on other CLI subtasks, by
@@ -74,4 +75,5 @@ interface that the skeleton does not have.
 - The design and the sub-agent reports mark non-local jumps, variadic functions and heap
   allocations that C does not make (S5). Decide how to handle each one, and write it in "Notes for
   future-me".
-- At the end, `grep -rn 'todo!' src/` finds nothing.
+- At the end, `grep -rn 'todo!' src/` finds nothing. The prompt of the reviewer (Step 4) also
+  contains this line: `Also read inputs/prompts/translate/safe_wrapper_reviewer.md.`
