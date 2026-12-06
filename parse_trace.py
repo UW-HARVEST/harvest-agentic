@@ -326,6 +326,11 @@ class Turn:
     # Turn's start_ms is then the wake time, not the previous Turn's end.
     wake: Optional[WakeEvent] = None
 
+    # Claude Code: the first part of the Remote LLM interval that the request
+    # only waited for a usage window to reset (see _mark_quota_waits). It is
+    # dead time, not model time, and no time cell counts it.
+    quota_wait_ms: int = 0
+
     @property
     def llm_end_ms(self) -> int:
         """End of the Remote LLM interval for this step: the first tool start
@@ -361,6 +366,28 @@ class MonitoringEvent:
     subtype: Optional[str]
     line_number: int
     raw: dict
+    # Most of these records carry no timestamp: its own time (epoch ms)
+    # when it has one, else that of the last timestamped record of the
+    # session before it; 0 if none.
+    at_ms: int = 0
+
+
+@dataclass
+class QuotaWait:
+    """
+    One wait for a usage window to reset (Claude Code subscription limits).
+
+    When every account is at its limit, the requests of all agents are held
+    until a window resets: each waiting agent shows one model request that
+    lasts for the rest of the window. See _mark_quota_waits.
+    """
+    start_ms: int         # the first request that had to wait was issued
+    end_ms: int           # the wait ended (the reset, when the trace names it)
+    reset_ms: int = 0     # reset time of the window, from rate_limit_event; 0 unknown
+    window: str = ""      # the window that was used up, e.g. "five_hour"
+    requests: int = 0     # model requests that waited
+    agents: int = 0       # agents that waited (main agent included)
+    held_ms: int = 0      # Σ time those requests waited
 
 
 @dataclass
@@ -474,6 +501,15 @@ class Session:
     # session's last recorded activity — e.g. an OpenCode stall that ended
     # only when the harness timeout killed the process.
     process_wall_ms: int = 0
+
+    # Claude Code: the waits for a usage window to reset, in time order, and
+    # the wall-clock time in which the run only waited (no agent worked; the
+    # sum of `quota_wait_spans`, epoch ms). `quota_idle_ms` is the part of
+    # `main_idle_ms` inside those spans. See _mark_quota_waits.
+    quota_waits: list[QuotaWait] = field(default_factory=list)
+    quota_wait_spans: list[tuple[int, int]] = field(default_factory=list)
+    quota_wait_ms: int = 0
+    quota_idle_ms: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -736,14 +772,16 @@ class TraceParser:
         wakes: dict[int, WakeEvent] = {}        # lineno of a round's first main record -> waker
         waker: Optional[WakeEvent] = None       # last waker since the main agent's last tool result
         next_wake: Optional[WakeEvent] = None   # waker of the round an init just opened
+        last_ts = 0                             # last record timestamp seen so far
 
         for i, (lineno, obj) in enumerate(events):
             typ = obj.get("type")
             sub = obj.get("subtype")
+            last_ts = _claude_ts_ms(obj.get("timestamp")) or last_ts
 
             if typ in ("system", "rate_limit_event"):
                 session.monitoring.append(MonitoringEvent(
-                    type=typ, subtype=sub, line_number=lineno, raw=obj,
+                    type=typ, subtype=sub, line_number=lineno, raw=obj, at_ms=last_ts,
                 ))
                 if sub == "init":
                     if session.init is not None:
@@ -876,6 +914,7 @@ class TraceParser:
             idle += bg_end - last_main_end
         session.main_idle_ms = idle
 
+        _mark_quota_waits(session)
         return session
 
     def _parse_conversation(
@@ -1294,6 +1333,197 @@ def _synthesize_workflow_agent_turns(
             label, tool_summary, token_delta,
         ))
     return turns, prev_tokens
+
+
+# ---------------------------------------------------------------------------
+# Quota waits (Claude Code)
+# ---------------------------------------------------------------------------
+#
+# When every account of a subscription pool is at its usage limit, the
+# requests of all agents are held (by a proxy in front of the API, or by
+# Claude Code's own retries) until a usage window resets. The stream has no
+# record that says so for most agents. What shows is one model request per
+# waiting agent that lasts for the rest of the window: tens of minutes or
+# hours. Read as it is, that is a very long thinking step, and it is in
+# every time cell.
+#
+# Detection, from the trace alone:
+#   1. A Remote LLM interval (request issued → first tool start) longer than
+#      _QUOTA_HELD_MS was held. Normal requests stay well below that.
+#   2. Held intervals that overlap, or lie within _QUOTA_JOIN_MS of each
+#      other, form one candidate wait.
+#   3. The candidate is a quota wait only when a rate_limit_event shortly
+#      before it or inside it reports a window at _QUOTA_HIGH or more, or a
+#      rejected request. A long request with no such event stays model time.
+#   4. The agents come back at the median, over the agents, of the end of
+#      each one's last held request. The wait ends at the reset time of a
+#      used-up window when that lies within _QUOTA_RESET_NEAR_MS of it, else
+#      at that median. So one slow first answer after the reset does not
+#      stretch the wait.
+#   5. Every request issued inside the wait waited: its `quota_wait_ms` runs
+#      from its start to its answer or to the end of the wait, whichever
+#      comes first. That includes the few requests that get an answer
+#      during a wait. So did a request issued up to _QUOTA_JOIN_MS before
+#      the first held one that is still without an answer that long after
+#      it; the wait starts with the earliest of them.
+#
+# The run's own waiting time (Session.quota_wait_spans) is the part of the
+# waits in which no agent did anything else: a tool that still ran, or the
+# answer to a request, is work. Only this part is taken off the wall clock.
+
+_QUOTA_HELD_MS = 600_000
+_QUOTA_JOIN_MS = 60_000
+_QUOTA_HIGH = 0.97
+# A rate_limit_event is written when a reading changes, and carries only the
+# time of the record before it, so the one that explains a wait can be a
+# while before the first held request.
+_QUOTA_EVIDENCE_LEAD_MS = 900_000
+_QUOTA_RESET_NEAR_MS = 300_000
+
+
+def _quota_evidence(m: MonitoringEvent) -> list[tuple[str, int]]:
+    """(window name, its reset time in epoch ms or 0) for each usage window
+    that a rate_limit_event reports as used up; empty for other records."""
+    if m.type != "rate_limit_event":
+        return []
+    info = m.raw.get("rate_limit_info") or {}
+    windows = dict(info.get("unifiedWindows") or {})
+    # The record's own fields describe the window that `rateLimitType` names.
+    windows.setdefault(info.get("rateLimitType") or "", info)
+    found = []
+    for name, w in windows.items():
+        if not isinstance(w, dict):
+            continue
+        util = w.get("utilization")
+        if (isinstance(util, (int, float)) and util >= _QUOTA_HIGH) or w.get("status") == "rejected":
+            found.append((name, int((w.get("resetsAt") or 0) * 1000)))
+    return found
+
+
+def _timed_turns(turns: list[Turn], agent: int, out: list[tuple[int, Turn]]) -> None:
+    """Append (agent key, turn) for every turn with a Remote LLM interval, of
+    `turns` and of every sub-agent under them. The main agent's key is 0."""
+    for t in turns:
+        if t.start_ms and t.llm_end_ms > t.start_ms:
+            out.append((agent, t))
+        for tu in t.tool_uses:
+            if tu.subagent is not None:
+                _timed_turns(tu.subagent.conversation, id(tu.subagent), out)
+
+
+def _merge_spans(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """The union of `spans` as sorted, disjoint spans."""
+    out: list[tuple[int, int]] = []
+    for a, b in sorted(spans):
+        if b <= a:
+            continue
+        if out and a <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
+        else:
+            out.append((a, b))
+    return out
+
+
+def _subtract_spans(spans: list[tuple[int, int]],
+                    cuts: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """`spans` without the time in `cuts`; both sorted and disjoint."""
+    out: list[tuple[int, int]] = []
+    for a, b in spans:
+        for c, d in cuts:
+            if d <= a:
+                continue
+            if c >= b:
+                break
+            if c > a:
+                out.append((a, c))
+            a = max(a, d)
+        if a < b:
+            out.append((a, b))
+    return out
+
+
+def _overlap_ms(a: int, b: int, spans: list[tuple[int, int]]) -> int:
+    return sum(max(0, min(b, y) - max(a, x)) for x, y in spans)
+
+
+def _quota_wait_sum(turns: list[Turn]) -> int:
+    """Σ quota_wait_ms over `turns` and every sub-agent under them."""
+    return sum(
+        t.quota_wait_ms
+        + sum(_quota_wait_sum(tu.subagent.conversation)
+              for tu in t.tool_uses if tu.subagent is not None)
+        for t in turns
+    )
+
+
+def _mark_quota_waits(s: Session) -> None:
+    """Find the quota waits of a Claude Code session (see above): set
+    `quota_wait_ms` on each request that waited and fill the session's
+    quota fields. Does nothing when the trace reports no used-up window."""
+    evidence = [(m.at_ms, name, reset)
+                for m in s.monitoring for name, reset in _quota_evidence(m)]
+    if not evidence:
+        return
+    timed: list[tuple[int, Turn]] = []
+    _timed_turns(s.conversation, 0, timed)
+
+    # Candidate waits: chains of held intervals (start, end, agent).
+    candidates: list[list[tuple[int, int, int]]] = []
+    reach = 0
+    for iv in sorted((t.start_ms, t.llm_end_ms, agent) for agent, t in timed
+                     if t.llm_end_ms - t.start_ms > _QUOTA_HELD_MS):
+        if candidates and iv[0] <= reach + _QUOTA_JOIN_MS:
+            candidates[-1].append(iv)
+            reach = max(reach, iv[1])
+        else:
+            candidates.append([iv])
+            reach = iv[1]
+
+    for chain in candidates:
+        start = chain[0][0]
+        last = max(b for _, b, _ in chain)
+        near = [(name, reset) for at, name, reset in evidence
+                if start - _QUOTA_EVIDENCE_LEAD_MS <= at <= last]
+        if not near:
+            continue
+        last_end: dict[int, int] = {}
+        for _, b, agent in chain:
+            last_end[agent] = max(last_end.get(agent, 0), b)
+        back = sorted(last_end.values())[len(last_end) // 2]
+        resets = [(abs(reset - back), reset, name) for name, reset in near
+                  if reset > start and abs(reset - back) <= _QUOTA_RESET_NEAR_MS]
+        if resets:
+            _, end, window = min(resets)
+            wait = QuotaWait(start_ms=start, end_ms=end, reset_ms=end, window=window)
+        else:
+            wait = QuotaWait(start_ms=start, end_ms=back, window=near[-1][0])
+        waited = [
+            (agent, t) for agent, t in timed
+            if start <= t.start_ms < wait.end_ms
+            or (start - _QUOTA_JOIN_MS <= t.start_ms < start
+                and t.llm_end_ms > start + _QUOTA_JOIN_MS)
+        ]
+        wait.start_ms = min(t.start_ms for _, t in waited)
+        for _, t in waited:
+            t.quota_wait_ms = min(t.llm_end_ms, wait.end_ms) - t.start_ms
+            wait.held_ms += t.quota_wait_ms
+        wait.requests = len(waited)
+        wait.agents = len({agent for agent, _ in waited})
+        s.quota_waits.append(wait)
+    if not s.quota_waits:
+        return
+
+    # The time in which the run only waited: held requests, minus all work.
+    held = [(t.start_ms, t.start_ms + t.quota_wait_ms) for _, t in timed if t.quota_wait_ms]
+    llm_iv: list[tuple[int, int]] = []
+    tool_iv: list[tuple[int, int]] = []
+    _collect_time_intervals(s.conversation, llm_iv, tool_iv)
+    s.quota_wait_spans = _subtract_spans(_merge_spans(held), _merge_spans(llm_iv + tool_iv))
+    s.quota_wait_ms = sum(b - a for a, b in s.quota_wait_spans)
+    s.quota_idle_ms = sum(
+        _overlap_ms(t.wake.at_ms - t.wake.idle_ms, t.wake.at_ms, s.quota_wait_spans)
+        for t in s.conversation if t.wake is not None and t.wake.idle_ms
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -2211,6 +2441,31 @@ def _format_duration(ms: int) -> str:
     return f"{h}h{m:02d}m"
 
 
+def _format_active(total_ms: int, wait_ms: int, note: str = "with quota wait") -> str:
+    """A duration without the quota wait inside it. When there is one, the
+    total follows in brackets: `3h16m (6h01m with quota wait)`."""
+    if wait_ms <= 0:
+        return _format_duration(total_ms)
+    active = total_ms - wait_ms
+    shown = _format_duration(active) if active >= 1000 else "0s"
+    return f"{shown} ({_format_duration(total_ms)} {note})"
+
+
+def _format_clock(ms: int) -> str:
+    """Time of day (UTC, as the trace records it) of an epoch ms."""
+    return datetime.utcfromtimestamp(ms / 1000).strftime("%H:%M:%S") + "Z"
+
+
+def _quota_wait_text(w: QuotaWait) -> str:
+    """One quota wait in words, for the statistics and the tooltips."""
+    window = w.window.replace("_", "-") or "usage"
+    end = (f"reset of the {window} window at {_format_clock(w.reset_ms)}" if w.reset_ms
+           else f"{_format_clock(w.end_ms)} ({window} window)")
+    return (f"{_format_clock(w.start_ms)} → {end}: {_format_duration(w.end_ms - w.start_ms)}, "
+            f"{w.requests} requests of {w.agents} agent{'s' if w.agents != 1 else ''} "
+            f"held {_format_duration(w.held_ms)} in all")
+
+
 def _format_step_time(ms: int) -> str:
     """Duration of one step for tooltips: tenths of a second below 10 s,
     where most steps fall, else as _format_duration."""
@@ -2285,7 +2540,9 @@ def _apply_patch_files(patch_text: str) -> list[str]:
 #     but `main-idle` (see TraceParser._parse_conversation).
 #
 # Abbreviations printed:
-#   wall       root session wall clock
+#   wall       root session wall clock. With a quota wait: without the time
+#              in which the run only waited, then the full wall clock in
+#              brackets ("with quota wait")
 #   llm        Remote LLM Time, Σ over all agents (share of llm+tool)
 #   tool       Local Machine Time, Σ leaf tool intervals over all agents
 #   work/wall  (llm+tool)/wall — parallel speedup, 1.00x = fully serial.
@@ -2309,10 +2566,18 @@ def _apply_patch_files(patch_text: str) -> list[str]:
 #              its rounds, and after its last round), then the number of
 #              rounds that a waker started, when there are any. Idle time is
 #              in no other cell.
+#   quota-wait Claude only, shown when the run waited for a usage window to
+#              reset (see _mark_quota_waits): the wall-clock time in which no
+#              agent did anything but wait, then the number of waits, the
+#              number of requests that waited and the Σ of their waits. This
+#              time is in no other cell: `wall`, `llm`, the two ratios, the
+#              token rates and `main-idle` are all without it
 #   sub        the three longest sub-agents: label, duration, steps, llm share.
 #              A background sub-agent's duration runs to its task's end, not
 #              to the "launched" reply; "(stopped)" marks one that was
-#              stopped before it finished
+#              stopped before it finished. A sub-agent that waited for quota
+#              shows its duration without the wait, then the full one in
+#              brackets ("with wait")
 #
 # Generated tokens = output + reasoning as reported by the provider. Their split
 # is unreliable (opencode-go sometimes folds reasoning into output), the sum is
@@ -2328,13 +2593,22 @@ class TimeAttribution:
     gen_tokens: int        # Σ output(+reasoning) tokens over steps with timing
     decode_ms: int         # Σ decode time (steps with a streaming window)
     decode_tokens: int     # Σ generated tokens of those same steps
-    # (label, duration_ms, steps, llm_ms, tool_ms) for the longest sub-agents.
-    top_subagents: list[tuple[str, int, int, int, int]]
+    # (label, duration_ms, steps, llm_ms, tool_ms, quota_wait_ms) for the
+    # longest sub-agents; the duration includes the quota wait.
+    top_subagents: list[tuple[str, int, int, int, int, int]]
     # Sub-agents left out because they have no per-step timing.
     untimed_subagents: int = 0
     # Claude main agent: idle time (Session.main_idle_ms) and woken rounds.
     main_idle_ms: int = 0
     wakes: int = 0
+    # Claude quota waits (see _mark_quota_waits). `wall_ms`, the LLM cells
+    # and `main_idle_ms` are without them; `quota_wait_ms` is what came off
+    # the wall clock, `quota_held_ms` the Σ over the `quota_requests`
+    # requests that waited.
+    quota_waits: int = 0
+    quota_wait_ms: int = 0
+    quota_requests: int = 0
+    quota_held_ms: int = 0
 
 
 def _union_ms(intervals: list[tuple[int, int]]) -> int:
@@ -2365,7 +2639,9 @@ def _collect_time_intervals(
     for t in turns:
         llm_end = t.llm_end_ms
         if t.start_ms and llm_end > t.start_ms:
-            llm_iv.append((t.start_ms, llm_end))
+            # The time a request waited for a usage window is not LLM time.
+            if llm_end > t.start_ms + t.quota_wait_ms:
+                llm_iv.append((t.start_ms + t.quota_wait_ms, llm_end))
             if acc is not None:
                 gen = t.usage.output_tokens if t.usage else 0
                 acc["gen_tokens"] = acc.get("gen_tokens", 0) + gen
@@ -2408,8 +2684,8 @@ def _time_attribution(s: Session) -> Optional[TimeAttribution]:
     tool_iv: list[tuple[int, int]] = []
     acc: dict[str, int] = {}
     _collect_time_intervals(s.conversation, llm_iv, tool_iv, acc)
-    wall = s.wall_clock_ms
-    if not wall or not llm_iv:
+    wall = s.wall_clock_ms - s.quota_wait_ms
+    if wall <= 0 or not llm_iv:
         return None
     llm_ms = sum(b - a for a, b in llm_iv)
     tool_ms = sum(b - a for a, b in tool_iv)
@@ -2423,7 +2699,7 @@ def _time_attribution(s: Session) -> Optional[TimeAttribution]:
         llm_peak = max(llm_peak, active)
 
     # Longest sub-agents spawned by the main agent (direct children only).
-    subs: list[tuple[str, int, int, int, int]] = []
+    subs: list[tuple[str, int, int, int, int, int]] = []
     for t in s.conversation:
         for tu in t.tool_uses:
             start, end = _subagent_window(tu)
@@ -2441,8 +2717,9 @@ def _time_attribution(s: Session) -> Optional[TimeAttribution]:
                 len(tu.subagent.conversation),
                 sum(b - a for a, b in sub_llm),
                 sum(b - a for a, b in sub_tool),
+                _quota_wait_sum(tu.subagent.conversation),
             ))
-    subs.sort(key=lambda x: -x[1])
+    subs.sort(key=lambda x: x[5] - x[1])
 
     # Synthesized conversations (Claude workflow phases, nested synchronous
     # sub-agents) carry no timing.
@@ -2463,8 +2740,12 @@ def _time_attribution(s: Session) -> Optional[TimeAttribution]:
         gen_tokens=gen_tokens, decode_ms=acc.get("decode_ms", 0),
         decode_tokens=acc.get("decode_tokens", 0),
         untimed_subagents=untimed,
-        main_idle_ms=s.main_idle_ms,
+        main_idle_ms=s.main_idle_ms - s.quota_idle_ms,
         wakes=sum(1 for t in s.conversation if t.wake is not None),
+        quota_waits=len(s.quota_waits),
+        quota_wait_ms=s.quota_wait_ms,
+        quota_requests=sum(w.requests for w in s.quota_waits),
+        quota_held_ms=sum(w.held_ms for w in s.quota_waits),
     )
 
 
@@ -2474,7 +2755,7 @@ def _format_time_report(ta: TimeAttribution) -> list[str]:
     # `key=value` cells separated by " | " so a label cannot be mistaken for
     # belonging to the number on its left.
     cells = [
-        f"wall={_format_duration(ta.wall_ms)}",
+        f"wall={_format_active(ta.wall_ms + ta.quota_wait_ms, ta.quota_wait_ms)}",
         f"llm={_format_duration(ta.llm_ms)} ({100 * ta.llm_ms / work:.0f}%)",
         f"tool={_format_duration(ta.tool_ms)} ({100 * ta.tool_ms / work:.0f}%)",
         f"work/wall={work / ta.wall_ms:.2f}x",
@@ -2491,12 +2772,19 @@ def _format_time_report(ta: TimeAttribution) -> list[str]:
         if ta.wakes:
             cell += f" ({ta.wakes} wake{'s' if ta.wakes > 1 else ''})"
         cells.append(cell)
+    if ta.quota_waits:
+        cells.append(
+            f"quota-wait={_format_duration(ta.quota_wait_ms)} "
+            f"({ta.quota_waits} wait{'s' if ta.quota_waits > 1 else ''}, "
+            f"{ta.quota_requests} requests held {_format_duration(ta.quota_held_ms)})"
+        )
     lines = ["time: " + " | ".join(cells)]
     if ta.top_subagents:
         subs = []
-        for label, dur, steps, l_ms, t_ms in ta.top_subagents:
+        for label, dur, steps, l_ms, t_ms, wait_ms in ta.top_subagents:
             share = f"llm {100 * l_ms / (l_ms + t_ms):.0f}%" if l_ms + t_ms else "llm n/a"
-            subs.append(f"{label}: {_format_duration(dur)}, {steps} steps, {share}")
+            subs.append(f"{label}: {_format_active(dur, wait_ms, 'with wait')}, "
+                        f"{steps} steps, {share}")
         lines.append("sub: " + " | ".join(subs))
     return lines
 
@@ -2626,6 +2914,13 @@ def print_session_stats(sessions: list[Session]) -> None:
                 print(f"      cache_create:  {mu.cache_creation_tokens}")
                 print(f"      cost_usd:      ${mu.cost_usd:.4f}")
 
+        if s.quota_waits:
+            print(f"\n  --- Quota waits (not counted in the times below) ---")
+            for w in s.quota_waits:
+                print(f"    {_quota_wait_text(w)}")
+            print(f"    no agent at work: {_format_duration(s.quota_wait_ms)} "
+                  f"of the {_format_duration(s.wall_clock_ms)} wall clock")
+
         ta = _time_attribution(s)
         if ta is not None:
             print(f"\n  --- Time (remote LLM vs local tools) ---")
@@ -2692,6 +2987,9 @@ def _fmt_turns(turns: list[Turn], out: list[str], indent: str = "") -> None:
             idle = f" after {_format_duration(turn.wake.idle_ms)} idle" if turn.wake.idle_ms else ""
             out.append(f"{indent}⏰ New round{idle}, woken by {turn.wake.describe()}")
             out.append("")
+        if turn.quota_wait_ms:
+            out.append(f"{indent}⏸ Request held {_format_duration(turn.quota_wait_ms)}: "
+                       "waited for a usage window to reset")
         out.append(f"{indent}┌─ Turn {turn.turn_index} {'─' * max(0, 60 - len(indent) - 10)}")
 
         # Thinking blocks
@@ -2756,6 +3054,8 @@ def build_readable_history(sessions: list[Session]) -> str:
     for idx, s in enumerate(sessions, 1):
         r = s.result
         duration_s = f"{_session_duration_ms(s) / 1000:.1f}s" if r else "?"
+        if r and s.quota_wait_ms:
+            duration_s = _format_active(_session_duration_ms(s), s.quota_wait_ms)
         cost = f"${r.total_cost_usd:.4f}" if r else "?"
         all_cost, sub_count = _session_total_cost(s)
         header_cost = (
@@ -2966,6 +3266,12 @@ CAT_COLORS = {
     CAT_SUBAGENT: "#9b80c8",   # purple-grey
     CAT_OTHER:    "#a0a0a0",   # light grey
 }
+
+# A quota wait (see _mark_quota_waits) is not an activity, so it is not a
+# category of the context bar: it shows only on the time bar of the request
+# that waited, as a run of slashes in the color of `wait`, after the turn's
+# own time. A pause sign and the length of the wait follow the bar.
+CAT_QUOTA = "quota wait"
 
 # Dark theme palette
 _BG          = "#1e1e1e"
@@ -3346,14 +3652,27 @@ def _task_previews(tu: ToolUse) -> tuple[str, str, str]:
     return desc, prompt_preview, result_preview
 
 
-def _step_tip(cat: str, size: int, unit: str, ms: int, detail: str) -> str:
+def _step_tip(cat: str, size: int, unit: str, ms: int, detail: str,
+              wait_ms: int = 0) -> str:
     """Tooltip of one step, shared by its context segment and its time
     piece: `cat: size unit, time`, then what the step did. `ms` < 0 when the
-    source has no timing."""
+    source has no timing. `ms` is without `wait_ms`, the quota wait of the
+    step, which is named after it."""
     head = f"{cat}: {size:,} {unit}" if size else cat
     if ms >= 0:
         head += (", " if size else ": ") + _format_step_time(ms)
+    if wait_ms:
+        head += f" (+ {_format_duration(wait_ms)} quota wait)"
     return f"{head}\n{detail}" if detail else head
+
+
+def _quota_tip(turn: Turn) -> str:
+    """Tooltip of the quota-wait mark of a turn."""
+    return (f"quota wait: {_format_duration(turn.quota_wait_ms)}\n"
+            "the request waited for a usage window to reset before the model "
+            "answered; not counted in any time\n"
+            f"drawn after the turn's own time, to scale up to "
+            f"{_QUOTA_MAX_MS // 60_000} min")
 
 
 def _output_tip(turn: Turn) -> str:
@@ -3364,21 +3683,26 @@ def _output_tip(turn: Turn) -> str:
             previews.append("💭 " + b.thinking[:200].replace("\n", " "))
         elif b.type == "text" and b.text:
             previews.append("💬 " + b.text[:200].replace("\n", " "))
-    ms = turn.llm_end_ms - turn.start_ms if turn.start_ms and turn.llm_end_ms else -1
-    return _step_tip(CAT_OUTPUT, _output_size(turn), "chars", ms, "\n".join(previews[:4]))
+    ms = (turn.llm_end_ms - turn.start_ms - turn.quota_wait_ms
+          if turn.start_ms and turn.llm_end_ms else -1)
+    return _step_tip(CAT_OUTPUT, _output_size(turn), "chars", ms, "\n".join(previews[:4]),
+                     turn.quota_wait_ms)
 
 
 def _tool_step_tip(tu: ToolUse) -> str:
     """Tooltip of a tool call; the time of a sub-agent call is the
     sub-agent's whole run."""
+    wait_ms = 0
     if tu.name.lower() in _SUBAGENT_TOOLS and tu.subagent is not None:
         start, end = _subagent_window(tu)
+        wait_ms = _quota_wait_sum(tu.subagent.conversation)
     else:
         start, end = tu.start_ms, tu.end_ms
-    ms = end - start if start and end >= start else -1
+    ms = max(end - start - wait_ms, 0) if start and end >= start else -1
     # Synthesized steps (progress-only sub-agents) are sized by a token delta.
     unit = "tok" if tu.size_override is not None else "chars"
-    return _step_tip(_classify_tool(tu), _tool_size(tu), unit, ms, _tool_tip(tu))
+    return _step_tip(_classify_tool(tu), _tool_size(tu), unit, ms, _tool_tip(tu),
+                     wait_ms if ms >= 0 else 0)
 
 
 def _segment_turn(turn: Turn) -> list[_Segment]:
@@ -3506,6 +3830,12 @@ class _Group:
 _TIME_PX_PER_S = 0.6   # 1 min = 36 px
 _TIME_BAR_H = 4
 _TIME_MIN_PX = 6       # ≈10 s; a shorter time bar would read as a dot
+# A quota wait is on the same scale up to this length, about half the width
+# of the bar area: a wait must stand out, but most waits last hours and
+# would run off the page. A longer wait is drawn at this length with a break
+# in it; the tag after the bar gives the real length.
+_QUOTA_MAX_MS = 20 * 60_000
+_QUOTA_MAX_PX = _QUOTA_MAX_MS / 1000 * _TIME_PX_PER_S
 
 
 @dataclass
@@ -3520,11 +3850,15 @@ def _time_pieces(turn: Turn) -> list[_TimePiece]:
     """The turn's own wall time in order: the model's step, then the part of
     each leaf tool not covered by an earlier piece (parallel tools count
     once). A synchronous sub-agent call adds nothing: its rows show their own
-    time. Empty when the source has no timing."""
+    time. The quota wait of the turn's request, when it had one (CAT_QUOTA),
+    comes last although it came first in time: a long wait in front would
+    push the turn's own time out of sight. Empty when the source has no
+    timing."""
     if not turn.start_ms or not turn.end_ms:
         return []
     llm_end = turn.llm_end_ms
-    pieces = [_TimePiece(CAT_OUTPUT, llm_end - turn.start_ms, _output_tip(turn))]
+    pieces = [_TimePiece(CAT_OUTPUT, llm_end - turn.start_ms - turn.quota_wait_ms,
+                         _output_tip(turn))]
     cursor = llm_end
     timed = sorted((tu for tu in turn.tool_uses if tu.start_ms and tu.end_ms > tu.start_ms),
                    key=lambda tu: tu.start_ms)
@@ -3535,6 +3869,8 @@ def _time_pieces(turn: Turn) -> list[_TimePiece]:
         cursor = max(cursor, tu.end_ms)
         if ms > 0:
             pieces.append(_TimePiece(_classify_tool(tu), ms, _tool_step_tip(tu), tu.id))
+    if turn.quota_wait_ms:
+        pieces.append(_TimePiece(CAT_QUOTA, turn.quota_wait_ms, _quota_tip(turn)))
     return pieces
 
 
@@ -3545,7 +3881,8 @@ def _time_bar(x0: float, cy: float, pieces: list[tuple[str, float, str]],
     the background color around the whole bar separates it from any bar
     beneath, also from one of the same color. A piece
     under 1 px is merged into its neighbor; a bar past `x_limit` is cut
-    there and ends in a break mark."""
+    there and ends in a break mark. A quota wait is a run of slashes; one
+    drawn at _QUOTA_MAX_PX is longer in fact, and has a break near its end."""
     merged: list[list] = []
     for cat, w, tip in pieces:
         if merged and w < 1:
@@ -3566,8 +3903,24 @@ def _time_bar(x0: float, cy: float, pieces: list[tuple[str, float, str]],
         if w <= 0:
             break
         title = f"<title>{_svg_escape(tip)}</title>" if tip else ""
-        out.append(f'<g>{title}<rect x="{x:.2f}" y="{y:.1f}" width="{w:.2f}" '
-                   f'height="{h}" fill="{CAT_COLORS.get(cat, "#999999")}"/></g>')
+        if cat == CAT_QUOTA:
+            # Slashes drawn as strokes, not as a pattern fill: every renderer
+            # draws them the same. The transparent rect catches the hover.
+            count = max(int((w - 3) // 5), 1)
+            # The break of a wait longer than the scale shows: slashes left out.
+            gap = range(count - 6, count - 3) if w >= _QUOTA_MAX_PX - 0.5 else ()
+            slashes = "".join(
+                f"M {x + 1.5 + 5 * i:.2f} {y + h + 1.5:.1f} l 3 {-h - 3}"
+                for i in range(count) if i not in gap
+            )
+            out.append(
+                f'<g>{title}<rect x="{x:.2f}" y="{y - 3:.1f}" width="{w:.2f}" '
+                f'height="{h + 6}" fill="{_BG}" fill-opacity="0"/>'
+                f'<path d="{slashes}" fill="none" stroke="{CAT_COLORS[CAT_WAIT]}" '
+                f'stroke-width="1.8" stroke-linecap="round"/></g>')
+        else:
+            out.append(f'<g>{title}<rect x="{x:.2f}" y="{y:.1f}" width="{w:.2f}" '
+                       f'height="{h}" fill="{CAT_COLORS.get(cat, "#999999")}"/></g>')
         x += w
     if x0 + total > x_limit:
         # Two slanted cuts in the background color: the bar goes on.
@@ -3580,13 +3933,15 @@ def _time_bar(x0: float, cy: float, pieces: list[tuple[str, float, str]],
 
 def _turn_time_tip(turn: Turn) -> str:
     """Tooltip of a turn label: the turn's own time and its split."""
-    pieces = _time_pieces(turn)
+    pieces = [p for p in _time_pieces(turn) if p.category != CAT_QUOTA]
     if not pieces:
         return ""
     total = sum(p.ms for p in pieces)
     model = pieces[0].ms
     lines = [f"{_format_step_time(total)} (model {_format_step_time(model)}, "
              f"tools {_format_step_time(total - model)})"]
+    if turn.quota_wait_ms:
+        lines.append(f"after {_format_duration(turn.quota_wait_ms)} of quota wait, not counted")
     if turn.wake is not None and turn.wake.idle_ms:
         lines.append(f"started after {_format_duration(turn.wake.idle_ms)} idle")
     return "\n".join(lines)
@@ -3753,12 +4108,14 @@ def _format_session_summary(s: Session, s_idx: int) -> str:
         )
     # The wall clock (see Session.wall_clock_ms), plus api_ms as a "parallel
     # work" figure when parallel work compressed real time (api > 1.3× wall).
+    # Both are without quota waits; the full wall clock follows in brackets
+    # when there was one. Claude Code's api time counts every held request.
     if s.wall_clock_ms:
-        parts.append(_format_duration(s.wall_clock_ms))
-        if r is not None and r.duration_api_ms > s.wall_clock_ms * 13 // 10:
-            parts.append(
-                f"({_format_duration(r.duration_api_ms)} api, parallelized)"
-            )
+        parts.append(_format_active(s.wall_clock_ms, s.quota_wait_ms))
+        active_ms = s.wall_clock_ms - s.quota_wait_ms
+        api_ms = r.duration_api_ms - sum(w.held_ms for w in s.quota_waits) if r is not None else 0
+        if api_ms > active_ms * 13 // 10:
+            parts.append(f"({_format_duration(api_ms)} api, parallelized)")
     elif r is not None and r.duration_ms:
         parts.append(_format_duration(r.duration_ms))
     cost_label = _format_cost_label(s, tok["unclassified"])
@@ -3848,6 +4205,21 @@ def _linked_text_svg(cls: str, tip: str, x: str, y: float, color: str, text: str
     )
 
 
+def _quota_tag_svg(x: float, y: float, text: str, tip: str, font_size: int = 10) -> str:
+    """The quota-wait tag of a row whose top is `y`: a pause sign (drawn, so
+    it looks the same in every font) and `text`, with the escaped tooltip
+    `tip`. Grey like the slashes, but light enough to read."""
+    bars = "".join(
+        f'<rect x="{x + dx:.1f}" y="{y + 3.5:.1f}" width="2" height="7.5" fill="{_TEXT_DIM}"/>'
+        for dx in (0, 4)
+    )
+    return (
+        f'<g>{f"<title>{tip}</title>" if tip else ""}{bars}'
+        f'<text x="{x + 10:.1f}" y="{y + 10.5 + (font_size - 10) / 2:.1f}" fill="{_TEXT_DIM}" '
+        f'font-size="{font_size}">{_svg_escape(text)}</text></g>'
+    )
+
+
 def render_timeline_svg(sessions: list[Session]) -> str:
     rows, groups = _flatten_rows(sessions)
     if not rows:
@@ -3892,6 +4264,7 @@ def render_timeline_svg(sessions: list[Session]) -> str:
         f'font-family="ui-monospace, monospace" font-size="11">'
     )
     out.append(f'<rect width="{width}" height="{height}" fill="{_BG}"/>')
+    has_quota = any(s.quota_waits for s in sessions)
 
     title = "Trace timeline"
     out.append(
@@ -3918,6 +4291,14 @@ def render_timeline_svg(sessions: list[Session]) -> str:
         + _time_bar(legend_x, 57, [(CAT_OUTPUT, sample_w, "")], width)[0]
         + f'<text x="{legend_x + sample_w + 8}" y="62" fill="{_TEXT}">wall time</text>'
     )
+    if has_quota:
+        legend_x += sample_w + 8 + 7 * len("wall time") + 24
+        out.append(
+            _time_bar(legend_x, 57, [(CAT_QUOTA, sample_w, "")], width)[0]
+            + _quota_tag_svg(legend_x + sample_w + 8, 51,
+                             f"quota wait (not counted; drawn up to "
+                             f"{_QUOTA_MAX_MS // 60_000} min)", "", 11)
+        )
 
     # X-axis tick marks (rough scale guide). Anchored at where depth-0 bars
     # actually start (label_w + bar_inset), so the ticks line up with the
@@ -4210,17 +4591,25 @@ def render_timeline_svg(sessions: list[Session]) -> str:
                 x += seg_gap
         bar_end = x
         if row.turn is not None:
-            pieces = [(p.category, p.ms / 1000 * _TIME_PX_PER_S, p.tooltip)
+            pieces = [(p.category,
+                       min(p.ms / 1000 * _TIME_PX_PER_S,
+                           _QUOTA_MAX_PX if p.category == CAT_QUOTA else float("inf")),
+                       p.tooltip)
                       for p in _time_pieces(row.turn)]
             if sum(w for _, w, _ in pieces) >= _TIME_MIN_PX:
                 time_svg, time_end = _time_bar(bar_start, y + row_h / 2, pieces,
                                                width - 40)
                 out.append(time_svg)
                 bar_end = max(bar_end, time_end)
-        # Text after the bars: the wake tag, then the title of the only
-        # sub-agent this turn dispatched. About 6 px per char at size 10.
+        # Text after the bars: the quota-wait tag, the wake tag, then the
+        # title of the only sub-agent this turn dispatched. About 6 px per
+        # char at size 10.
         tx = bar_end + 8
         notes: list[tuple[str, str, str, str]] = []  # text, color, class, tooltip
+        if row.turn is not None and row.turn.quota_wait_ms:
+            text = f"{_format_duration(row.turn.quota_wait_ms)} quota wait"
+            out.append(_quota_tag_svg(tx, y, text, _svg_escape(_quota_tip(row.turn))))
+            tx += 9 + 6 * len(text) + 16
         if row.wake is not None:
             mark, tag, tag_color, cls, tip = wake_mark(idx)
             out.append(mark)
