@@ -328,6 +328,8 @@ mod tests {
                     "TMPDIR",
                     "CLAUDE_CODE_TMPDIR",
                     "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
+                    "CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS",
+                    "CLAUDE_CODE_RETRY_WATCHDOG",
                     "CLAUDE_CODE_EFFORT_LEVEL",
                     "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH"
                 ])

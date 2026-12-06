@@ -61,6 +61,26 @@ pub(crate) fn backend_env(invocation: &AgentInvocation<'_>, shell: Option<&Path>
     // ends keeps the process alive until that limit.
     env.defaults
         .push(("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "0".to_string()));
+    // When every account is at its limit, the proxy holds the requests, for hours if needed,
+    // until a limit window resets. By default Claude Code stops a background sub-agent that
+    // gets no progress from the model for 10 minutes, so each sub-agent that waits would be
+    // lost. With the stage time limit here, the bounds of the wait are the stage time limit and
+    // the time limit of each request.
+    env.defaults.push((
+        "CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS",
+        stall_timeout_ms(invocation.timeout_secs).to_string(),
+    ));
+    let ccr = claude_uses_ccr(invocation.model);
+    // By default Claude Code fails the turn when its retries of a rate-limit or overload error
+    // are used up. The retry watchdog, its mode for unattended sessions, keeps retrying, so the
+    // run waits in place until a window resets, within the stage time limit. Not through CCR:
+    // a provider that keeps failing would then hold the run until the stage time limit.
+    // `effective_subagent_model` makes the sub-agent model use CCR exactly when the main model
+    // does, so the main model decides it, as for ANTHROPIC_BASE_URL below.
+    if !ccr {
+        env.defaults
+            .push(("CLAUDE_CODE_RETRY_WATCHDOG", "1".to_string()));
+    }
     // Claude Code picks a sub-agent model from, in order: the Agent tool's
     // `model` parameter, the agent definition's frontmatter, then
     // CLAUDE_CODE_SUBAGENT_MODEL. With CLAUDE_CODE_SUBAGENT_MODEL_FORCE it
@@ -98,11 +118,21 @@ pub(crate) fn backend_env(invocation: &AgentInvocation<'_>, shell: Option<&Path>
         .push(("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", "1".to_string()));
     // CCR routes the run through its local proxy; a run-config value must
     // not redirect it.
-    if claude_uses_ccr(invocation.model) {
+    if ccr {
         env.overrides
             .push(("ANTHROPIC_BASE_URL", "http://127.0.0.1:3456".to_string()));
     }
     env
+}
+
+/// The largest value of `CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS` that Claude Code accepts.
+const MAX_STALL_TIMEOUT_MS: u64 = 2_147_483_647;
+
+/// The time without progress from the model after which Claude Code stops a background
+/// sub-agent: the stage time limit `timeout_secs`, in milliseconds, at most
+/// [`MAX_STALL_TIMEOUT_MS`].
+fn stall_timeout_ms(timeout_secs: u64) -> u64 {
+    timeout_secs.saturating_mul(1000).min(MAX_STALL_TIMEOUT_MS)
 }
 
 const TEAMCLAUDE: &str = "teamclaude";
@@ -500,6 +530,58 @@ mod tests {
                 (env.overrides.iter())
                     .any(|(name, value)| *name == "CLAUDE_CODE_EFFORT_LEVEL" && value == "medium")
             );
+        });
+    }
+
+    #[test]
+    fn stall_timeout_is_the_stage_time_limit_up_to_the_cap() {
+        assert_eq!(stall_timeout_ms(1), 1000);
+        assert_eq!(
+            stall_timeout_ms(crate::DEFAULT_AGENT_TIMEOUT_SECS),
+            172_800_000
+        );
+        assert_eq!(stall_timeout_ms(3_000_000), MAX_STALL_TIMEOUT_MS);
+        assert_eq!(stall_timeout_ms(u64::MAX), MAX_STALL_TIMEOUT_MS);
+    }
+
+    /// The run waits in place when every account is at its limit: the stall timeout of the
+    /// sub-agents is the stage time limit, and the retry watchdog is on except through CCR. A
+    /// value of the run config replaces the stall timeout.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn env_lets_the_run_wait_for_a_limit_window() {
+        let kind = harvest_core::config::AgentKind::Claude;
+        crate::prompt::tests::with_invocation(kind, None, false, |invocation| {
+            let value = |invocation: &AgentInvocation<'_>, name: &str| {
+                let env = backend_env(invocation, None);
+                (env.defaults.into_iter())
+                    .find(|(var, _)| *var == name)
+                    .map(|(_, value)| value)
+            };
+            let stall = "CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS";
+            let watchdog = "CLAUDE_CODE_RETRY_WATCHDOG";
+            let invocation = AgentInvocation {
+                timeout_secs: 7200,
+                ..*invocation
+            };
+            assert_eq!(value(&invocation, stall).as_deref(), Some("7200000"));
+            assert_eq!(value(&invocation, watchdog).as_deref(), Some("1"));
+            let ccr = AgentInvocation {
+                model: Some("openrouter,a/b"),
+                ..invocation
+            };
+            assert_eq!(value(&ccr, stall).as_deref(), Some("7200000"));
+            assert_eq!(value(&ccr, watchdog), None);
+
+            let config = std::collections::HashMap::from([(stall.to_owned(), "600000".to_owned())]);
+            let invocation = AgentInvocation {
+                extra_env: &config,
+                ..invocation
+            };
+            let env = (invocation.environment(None, &crate::prompt::RegistryLimits::default()))
+                .expect("environment");
+            let var = env.iter().find(|var| var.name == stall).expect(stall);
+            assert_eq!((var.value.as_str(), var.from_config), ("600000", true));
         });
     }
 

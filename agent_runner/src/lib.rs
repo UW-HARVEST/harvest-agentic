@@ -940,6 +940,8 @@ mod tests {
             ("RUSTUP_TOOLCHAIN", "1.99.0", false),
             ("CLAUDE_CODE_TMPDIR", &*tmp, false),
             ("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "0", false),
+            // A CCR run: no retry watchdog.
+            ("CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS", "1000", false),
             ("CLAUDE_CODE_SUBAGENT_MODEL", "openrouter,c/d", false),
             ("CLAUDE_CODE_SUBAGENT_MODEL_FORCE", "1", false),
             ("CLAUDE_CODE_SHELL_PREFIX", "/shell -c", false),
