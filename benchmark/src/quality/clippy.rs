@@ -67,7 +67,7 @@ pub fn measure(scratch: &ScratchArea, pkg: &Package) -> Result<ClippyReport, Mea
 }
 
 /// Runs `cargo clippy` over the package's default targets.
-pub(super) fn run(
+fn run(
     pkg: &Package,
     clippy_args: &[String],
     conf_dir: Option<&Path>,
@@ -114,7 +114,7 @@ fn count_lints(
 
 /// The failure of a clippy run, if any: the compile errors found in its
 /// diagnostics, or a cargo failure that left no diagnostics.
-pub(super) fn check_run(
+fn check_run(
     pkg: &Package,
     run: &super::scratch::CargoRun,
     errors: Vec<String>,

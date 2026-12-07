@@ -1,20 +1,16 @@
 //! Code quality of a translated crate, graded alongside its tests: safety
-//! (operations that require `unsafe`), clippy metrics (rustc warnings,
-//! clippy lints, cognitive complexity) and readability (counts of formal
-//! redundancy). Safety and the clippy metrics follow DARPA TRACTOR's
-//! automated metrics; see [`safety`], [`clippy`] and [`readability`] for the
-//! methods.
+//! (operations that require `unsafe`) and clippy metrics (rustc warnings,
+//! clippy lints, cognitive complexity). Both follow DARPA TRACTOR's
+//! automated metrics; see [`safety`] and [`clippy`] for the methods.
 //!
 //! Measurements run on scratch copies of the snapshot's package and never
-//! modify it. Each program gets `.harvest/quality.json` (the full report),
-//! `.harvest/unsafe_ops.tsv` (one row per unsafe operation, for audit) and
-//! `.harvest/readability_hits.tsv` (one row per readability hit);
+//! modify it. Each program gets `.harvest/quality.json` (the full report)
+//! and `.harvest/unsafe_ops.tsv` (one row per unsafe operation, for audit);
 //! the run root gets `quality.csv` with one headline row per program. A
 //! measurement that cannot be made is recorded as such and never affects the
 //! test grade.
 
 pub mod clippy;
-pub mod readability;
 mod report;
 pub mod safety;
 mod scratch;
@@ -22,7 +18,6 @@ pub mod source;
 mod strip;
 
 use clippy::ClippyReport;
-use readability::ReadabilityReport;
 use safety::SafetyReport;
 use serde::Serialize;
 use std::path::Path;
@@ -33,8 +28,6 @@ pub use report::{log_summary, write_summary_csv, QualitySummary};
 pub const REPORT_FILE: &str = "quality.json";
 /// Unsafe operations one per row, in the snapshot's `.harvest/`.
 pub const UNSAFE_OPS_FILE: &str = "unsafe_ops.tsv";
-/// Readability hits one per row, in the snapshot's `.harvest/`.
-pub const READABILITY_HITS_FILE: &str = "readability_hits.tsv";
 /// Headline row per program, at the run's output root.
 pub const SUMMARY_CSV: &str = "quality.csv";
 
@@ -114,7 +107,6 @@ pub struct QualityReport {
     pub rust_code_lines: usize,
     pub safety: Outcome<SafetyReport>,
     pub clippy: Outcome<ClippyReport>,
-    pub readability: ReadabilityReport,
 }
 
 impl QualityReport {
@@ -126,11 +118,10 @@ impl QualityReport {
 
 /// Measures the package of the snapshot program directory `program_dir`.
 pub fn measure(program_dir: &Path) -> QualityReport {
-    let (rust_code_lines, safety, clippy, syntax, types) = match prepare(program_dir) {
-        Err(e) => (0, Err(e.clone()), Err(e.clone()), Err(e.clone()), Err(e)),
+    let (rust_code_lines, safety, clippy) = match prepare(program_dir) {
+        Err(e) => (0, Err(e.clone()), Err(e)),
         Ok((scratch, pkg)) => {
             let clippy = clippy::measure(&scratch, &pkg);
-            let types = readability::types(&scratch, &pkg);
             // Only the files the crate compiles count: the package directory
             // also holds files it does not, such as agent tooling.
             let files = pkg.compiled_sources().and_then(|paths| {
@@ -148,23 +139,17 @@ pub fn measure(program_dir: &Path) -> QualityReport {
                     files.iter().map(|f| f.code_lines).sum(),
                     safety::measure(&scratch, &pkg, &files),
                     clippy,
-                    Ok(readability::syntax(&files)),
-                    types,
                 ),
-                Err(e) => (0, Err(e.clone()), clippy, Err(e), types),
+                Err(e) => (0, Err(e), clippy),
             }
         }
     };
     QualityReport {
-        schema_version: 2,
+        schema_version: 3,
         rustc: scratch::rustc_version(program_dir),
         rust_code_lines,
         safety: safety.into(),
         clippy: clippy.into(),
-        readability: ReadabilityReport {
-            syntax: syntax.into(),
-            types: types.into(),
-        },
     }
 }
 
@@ -221,15 +206,11 @@ mod tests {
     #[test]
     fn rates_are_per_thousand_code_lines() {
         let r = QualityReport {
-            schema_version: 2,
+            schema_version: 3,
             rustc: None,
             rust_code_lines: 2000,
             safety: Outcome::NotRun { reason: "x".into() },
             clippy: Outcome::NotRun { reason: "x".into() },
-            readability: ReadabilityReport {
-                syntax: Outcome::NotRun { reason: "x".into() },
-                types: Outcome::NotRun { reason: "x".into() },
-            },
         };
         assert_eq!(r.per_kloc(500), Some(250.0));
         let empty = QualityReport {
@@ -246,7 +227,5 @@ mod tests {
         let report = measure(dir.path());
         assert!(matches!(report.safety, Outcome::NotRun { .. }));
         assert!(matches!(report.clippy, Outcome::NotRun { .. }));
-        assert!(matches!(report.readability.syntax, Outcome::NotRun { .. }));
-        assert!(matches!(report.readability.types, Outcome::NotRun { .. }));
     }
 }
