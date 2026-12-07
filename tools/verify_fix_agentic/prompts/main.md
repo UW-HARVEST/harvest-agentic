@@ -67,14 +67,10 @@ chose not to write one; proceed without it.
 
 ## Step 1: Maintain `VERIFY.md`
 
-Verification work involves forming hypotheses about why the C and Rust outputs
-differ, then confirming or refuting them. Your context window is finite and
-will be **compacted** when it fills up; after a compaction your memory of which
-hypotheses you already investigated is **lost**, leading to "rediscover the
-same bug three times" loops that waste an entire run.
-
-To prevent this, you MUST maintain an append-only log of bug hypotheses in
-your state file `VERIFY.md`. The framework wrote the file. Its
+Verification work forms hypotheses about why the C and Rust outputs differ, and
+confirms or refutes them. Keep an append-only log of the hypotheses in your state
+file `VERIFY.md`: after a compaction, the log tells which hypotheses are done, so
+that you do not investigate one again. The framework wrote the file. Its
 `## Hypothesis log` section gives the format of an entry. **Read `VERIFY.md`
 now** (right after `PLAN.md`). When an earlier verification left entries in the
 log, continue that log. A rules section in an earlier `VERIFY.md` is out of date. Your rules
@@ -94,8 +90,8 @@ are only in the prompt files.
    If so, do not re-investigate it — read its current Status and proceed.
 5. The file is for **future-you across your own compactions**, not for
    sub-agents. Do not delegate; you maintain it yourself.
-6. **Delegate fixing work aggressively. Your context window is the
-   bottleneck — protect it.** Your job as the main agent is to OWN
+6. **Delegate fixing work.** Your context is for the hypotheses and the
+   results. Your job as the main agent is to OWN
    `VERIFY.md` and OWN execution: building C and Rust, running tests,
    running `nm`, comparing C-vs-Rust outputs, deciding which functions
    diverge. Almost everything else — reading large C source files to

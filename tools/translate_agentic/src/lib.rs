@@ -630,7 +630,7 @@ pub(crate) mod tests {
         "run.md",
         "runtime.md",
     ];
-    const MAIN_AGENT: [&str; 2] = ["git_main.md", "main_agent.md"];
+    const MAIN_AGENT: [&str; 3] = ["git_main.md", "main_agent.md", "resources.md"];
     const SUBAGENT: [&str; 2] = ["git_subagent.md", "subagent.md"];
 
     fn sorted(groups: &[&[&str]]) -> Vec<String> {
@@ -756,7 +756,7 @@ pub(crate) mod tests {
                 .filter(|(entry, _)| safe_wrapper || !entry.contains("safe_wrapper"))
                 {
                     let role: &[&str] = if entry == "translate/main.md" {
-                        &[MAIN_AGENT, SUBAGENT].concat()
+                        &[&MAIN_AGENT[..], &SUBAGENT[..]].concat()
                     } else {
                         &SUBAGENT
                     };
@@ -881,6 +881,7 @@ pub(crate) mod tests {
                 "## Codebase summary",
                 "## External dependencies",
                 "## Translation subtasks",
+                "## Smoke tests",
                 "## Notes for future-me",
             ] {
                 assert!(plan.contains(section), "{section}");

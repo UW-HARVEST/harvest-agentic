@@ -20,9 +20,10 @@ pub const PROMPTS_PATH: &str = "inputs/prompts";
 pub const READ_FIRST: &str = "Read these files first:";
 
 /// The prompt files of every HARVEST stage, by their name in `inputs/prompts/`.
-const HARVEST_FILES: [(&str, &str); 6] = [
+const HARVEST_FILES: [(&str, &str); 7] = [
     ("common.md", include_str!("../prompts/common.md")),
     ("main_agent.md", include_str!("../prompts/main_agent.md")),
+    ("resources.md", include_str!("../prompts/resources.md")),
     ("subagent.md", include_str!("../prompts/subagent.md")),
     ("git_main.md", include_str!("../prompts/git_main.md")),
     (
@@ -412,18 +413,18 @@ pub(crate) mod tests {
                 // Every agent reads the facts of the environment and the anti-cheating rules,
                 // which are shared files of the study.
                 let every_agent = ["anti_cheating.md", "environment.md", "run.md", "runtime.md"];
-                let with = |own: [&'static str; 3]| -> Vec<&'static str> {
-                    let mut all = [&own[..], &every_agent].concat();
+                let with = |own: &[&'static str]| -> Vec<&'static str> {
+                    let mut all = [own, &every_agent].concat();
                     all.sort();
                     all
                 };
                 assert_eq!(
                     read("main_agent.md"),
-                    with(["common.md", "git_main.md", "main_agent.md"])
+                    with(&["common.md", "git_main.md", "main_agent.md", "resources.md"])
                 );
                 assert_eq!(
                     read("subagent.md"),
-                    with(["common.md", "git_subagent.md", "subagent.md"])
+                    with(&["common.md", "git_subagent.md", "subagent.md"])
                 );
                 // A sub-agent without a role file starts at subagent.md, which lists all.
                 assert_eq!(

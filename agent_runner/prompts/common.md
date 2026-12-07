@@ -86,5 +86,5 @@ adds to it.
 
 ## Responses
 
-- Keep each response and each thinking block short. Plan one function or one step at a time, and
-  call a tool at least every 2000 tokens.
+- Work in small steps: plan one function or one step in a thinking block, then call a tool. Call a
+  tool at least every 2000 tokens.

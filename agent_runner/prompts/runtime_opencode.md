@@ -17,5 +17,5 @@ Main agent:
 
 ## Output limit
 
-Each model response has an output limit: the output limit that `inputs/prompts/run.md` gives. Thinking tokens count against the same limit. If one response uses the full limit before its first tool call, the turn ends as if it were complete and the session stops silently. A sub-agent that stops this way returns an empty result and writes no files.
-Therefore, keep thinking short. Do not draft a whole file in thinking. Write long files in parts, each well below that limit.
+Thinking counts against the output limit of one response (`inputs/prompts/run.md`). A response that reaches this limit before its first tool call ends the agent: a sub-agent then returns an empty result and writes no files.
+Therefore, think one step at a time, and do not draft a whole file in thinking. Write long files in parts, each well below that limit.

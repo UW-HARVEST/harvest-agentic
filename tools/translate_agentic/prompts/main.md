@@ -41,8 +41,7 @@ Things you keep:
 
 **Delegate aggressively to sub-agents.** Everything else — reading C source files in detail,
 writing the corresponding Rust modules, debugging a single backend, translating a self-contained
-primitive — goes to a sub-agent so the C code and the new Rust code never have to live in YOUR
-context.
+primitive — goes to a sub-agent. The C code and the new Rust code stay out of your context.
 
 Rule of thumb: delegate all work whose details you do not need for your own decisions. Your
 decisions are the plan, the merges, the routing of build errors, and the cross-module design.
@@ -58,18 +57,13 @@ decisions are the plan, the merges, the routing of build errors, and the cross-m
 `inputs/prompts/translate/safety_main.md` and the additional prompt files of this run (see
 `inputs/prompts/main_agent.md`) name more roles and more prompt files when this run uses them.
 
-## Step 0: Know yourself, the limits, and the code
+## Step 0: The limits of the sub-agents, and the code
 
 ### 0.1 Self-assessment
 
-Fill in the "Self-assessment" section of `PLAN.md` now, before you send the scouts:
-
-- Model: your model name as best you know it.
-- Window and output token limit: the context window and the output limit of the main agent in
-  `inputs/prompts/run.md`.
-- Sub-agents: their model, context window and output limit in `inputs/prompts/run.md`.
-
-Rule of thumb for the budget: ~4 chars per token; 200k tokens ≈ 800kB of text.
+Fill in the "Self-assessment" section of `PLAN.md` now, before you send the scouts: the model,
+context window and output limit of the sub-agents in `inputs/prompts/run.md`. You use them to
+size the tasks of scouts and translators. A token is about 4 bytes of text.
 
 ### 0.2 Send scouts to explore the C code
 
@@ -100,33 +94,29 @@ yourself: your context is for the plan and the build.
    and risks. The report gives the location and the users of the types and the functions that
    more than one file uses.
 
-### 0.3 Fill in `PLAN.md` BEFORE context fills up
+### 0.3 Fill in `PLAN.md`
 
-`PLAN.md` is your **lifeline across compactions**: after a compaction, you read it again to recover
-your state. It is a plain markdown file that you maintain yourself, not the TODO list of a tool.
+`PLAN.md` is the plan of the stage and your state: after a compaction, you continue from it. It
+is a plain markdown file that you maintain yourself, not the TODO list of a tool.
 
 When the scouts reply, immediately fill in its other sections: "Codebase
-summary", "External dependencies" and "Translation subtasks" (from the scout replies and your own
-analysis), and later "Notes for future-me". Each section of `PLAN.md` shows the form of its
+summary", "External dependencies", "Translation subtasks" and "Smoke tests" (from the scout replies
+and your own analysis), and later "Notes for future-me". Each section of `PLAN.md` shows the form of its
 entries. Merge the replies of all scouts, and number the subtasks T1, T2, .... You can split,
 merge or reorder subtasks for their size and their dependencies. All subtasks together must cover
 all of the C source. Make the dependencies between the subtasks of different scouts explicit:
 where a subtask uses files of another group ("uses from other groups"), add the subtasks of these
 files to its "depends on".
 
-- **Fill it in BEFORE your context fills up.** Its sections must be complete before the first
-  compaction.
+- Complete its sections before you send the first translator: the plan comes before the work.
 - **Each subtask has its own line with a checkbox in `PLAN.md` before you send it.** This applies
   to every subtask. Do not leave a group of subtasks as a note to fill in later.
-- **Update the checkboxes and "Notes for future-me" IMMEDIATELY after any work completes**,
-  whether it was you or a sub-agent. Mark a subtask `[x]` only after its branch is merged into
-  `main`.
+- Mark a subtask `[x]` only after its branch is merged into `main`.
 
 ### 0.4 Size of a subtask
 
-A subtask must fit in ONE uncompacted context window of the sub-agent: its input (C source to
-read) + output (Rust code to write) + tool overhead must not exceed **30%** of the sub-agent's
-usable context window. If it would, split the subtask. The output limit of one response does
+Size each subtask for one translator: its input (C source to read) + output (Rust code to write)
++ tool overhead is at most 30% of the sub-agent's context window. Split a larger subtask. The output limit of one response does
 not limit the size of a subtask: a sub-agent writes a long file in several parts.
 
 Merge a small subtask with closely related ones into one subtask for one sub-agent, up to at
@@ -198,8 +188,7 @@ Pre-inject dependencies into the sub-agent prompt. Before launching
 a sub-agent, think about what types, constants, or function signatures
 it will need from other modules. Either include the relevant type definitions directly in the
 sub-agent's prompt, or give it the section of `scout/REPORT_<n>.md` that it needs, or give it
-specific `grep` commands. When each sub-agent reads the same 500-line infrastructure file, each
-one uses thousands of tokens on the same input.
+specific `grep` commands.
 
 ## Step 2: Plan the translation
 
@@ -250,8 +239,15 @@ Send a fix that is larger than a small build fix to a sub-agent.
 
 When all subtasks are checked and every build is green, check the main points of the completion
 gate (`inputs/prompts/translate/completion_gate.md`) yourself: the `nm -D` comparison of the
-gate, and a quick `grep` of `src/` for the stub forms. Then send a review sub-agent with this
-prompt:
+gate, and a quick `grep` of `src/` for the stub forms. Then send a sub-agent with this prompt:
+
+```
+Read inputs/prompts/subagent.md first. Write the smoke tests of PLAN.md in smoke/, as item 4 of inputs/prompts/translate/completion_gate.md tells, with a script smoke/run.sh that runs all of them. Run it, and reply with the result of each test.
+```
+
+Send each failing test to a translator, with its input and both results, and run `smoke/run.sh`
+again. After two failed fixes, mark the test open in `PLAN.md`. Then send a review sub-agent with
+this prompt:
 
 ```
 Read inputs/prompts/translate/reviewer.md and do the task in it.
@@ -263,5 +259,5 @@ the fixes.
 Mark the whole plan complete in `PLAN.md`, with a final note, only after the findings are fixed.
 
 Your job ends when the translation passes the completion gate. A separate verification stage runs after
-you and does the thorough execution testing. Beyond the one smoke test, do not write test suites or
+you and does the thorough execution testing. Beyond the smoke tests, do not write test suites or
 differential tests here.

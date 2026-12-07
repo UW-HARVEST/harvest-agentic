@@ -547,6 +547,7 @@ mod tests {
                     "git_main.md",
                     "main_agent.md",
                     "quality/rules.md",
+                    "resources.md",
                     "run.md",
                     "runtime.md"
                 ]

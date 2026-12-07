@@ -4,9 +4,6 @@ This file is the working state of the main agent of the translation stage. It ho
 rules. The main agent fills in the sections and keeps them up to date.
 
 ## Self-assessment
-- Model: ...
-- Window: ...
-- Output token limit: ...
 - Sub-agents: model ..., window ..., output token limit ...
 
 ## Codebase summary
@@ -27,6 +24,11 @@ All subtasks together cover all of the C source. One line for each subtask:
 - [ ] T1: <name> — files/functions: <list> — estimated output: ~Nk tokens — depends on: <other Tx>
 - [ ] T2: ...
 - [x] T3: ...   <!-- mark done after its branch is merged into main -->
+
+## Smoke tests
+One line for each main feature of the completion gate:
+
+- <feature> — input: <...> — run-time files and environment: <..., or "none"> — result: <same as C, or the difference>
 
 ## Notes for future-me (post-compaction)
 - Decisions already made and why

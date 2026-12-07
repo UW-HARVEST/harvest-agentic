@@ -8,9 +8,10 @@ The translation is complete only when all of these are true:
    exports symbols of the C code with `driver`.
 3. There are no stubs (see "No stubs" in
    `inputs/prompts/translate/translation_rules.md`).
-4. The smoke test passes: one quick check on one simple input. For an
-   executable, run the Rust `driver` and its C executable once, and compare
-   the output and the exit status. For a library, call one basic public
-   function once in the Rust library and once in the C library (for example,
-   from a small C program in `scratch/`), and compare the results. When the
-   project has both, check the executable.
+4. The smoke tests pass: one simple input for each main feature of the
+   program, at most ten (the most central ones). Each test runs the C build
+   and the Rust build as a user runs the program, with its run-time files and
+   environment variables. For an executable, compare stdout, stderr, the exit
+   status and the written files. For a library, compare the results of calls
+   from a small C program. A test passes only when the results are the same
+   and the C side reports no error. When the project has both, test both.

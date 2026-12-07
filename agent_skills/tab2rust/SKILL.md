@@ -13,7 +13,7 @@ metadata:
 Large C tables cause two problems in a translation to Rust.
 
 1. **Errors.** An LLM that hand-writes hundreds of numbers often makes mistakes. 
-2. **Cost.** Hand-writing a table costs output tokens and time.
+2. **Effort.** Hand-writing a large table takes many responses. The tool writes it in one step.
 
 This skill gives you a symbolic program that detects large C tables and translates some of them. It also teaches you how to write a symbolic translator for the others.
 

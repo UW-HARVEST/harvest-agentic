@@ -62,6 +62,9 @@ Find these facts for the files of your group:
     code calls, and the `file:line` of its CMake link command and of the build option that selects
     it. If you built the C code for your task, also run `readelf -d` on the built library or
     program, and copy the `NEEDED` lines of the output into your report.
+11. Main features: at most 5 features of your group that a user uses most. For each one, one
+    simple input from the help text, the documentation or the public headers, and the run-time
+    files and environment variables that the program needs to run it.
 
 ## Propose subtasks
 
@@ -96,6 +99,7 @@ Reply with only these sections, in at most 80 lines.
 - Public API surface: <the public headers, and the count of the exported functions>
 - External dependencies: <each library with the functions that the code calls, or "none">
 - Dependency order: <the files from the bottom up, and the cycles>
+- Main features: <one per line: feature — input — run-time files and environment variables, or "none">
 
 ### Proposed subtasks
 

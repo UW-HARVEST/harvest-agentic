@@ -1079,6 +1079,7 @@ exit 86
                     "git_main.md",
                     "main_agent.md",
                     "output_spec.md",
+                    "resources.md",
                     "run.md",
                     "runtime.md",
                     "verify/verify_rules.md"
