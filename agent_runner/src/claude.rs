@@ -84,8 +84,7 @@ pub(crate) fn backend_env(invocation: &AgentInvocation<'_>, shell: Option<&Path>
     // Claude Code picks a sub-agent model from, in order: the Agent tool's
     // `model` parameter, the agent definition's frontmatter, then
     // CLAUDE_CODE_SUBAGENT_MODEL. With CLAUDE_CODE_SUBAGENT_MODEL_FORCE it
-    // drops the first two (and the Workflow tool's per-agent models), so the
-    // run's sub-agent model holds like OpenCode's.
+    // drops the first two, so the run's sub-agent model holds like OpenCode's.
     if let Some(sub) = invocation.subagent_model {
         env.defaults.extend([
             ("CLAUDE_CODE_SUBAGENT_MODEL", sub.to_string()),
@@ -111,11 +110,17 @@ pub(crate) fn backend_env(invocation: &AgentInvocation<'_>, shell: Option<&Path>
         .push(("CLAUDE_CODE_EFFORT_LEVEL", invocation.effort.to_string()));
     // Only the main agent sends sub-agents; a run-config value must not change
     // that. At depth 1 Claude Code removes the Agent tool from each sub-agent
-    // and refuses its calls (a sub-agent never gets the Workflow tool). A
-    // sub-agent that cannot finish its task reports that to the main agent,
-    // which splits it.
+    // and refuses its calls. A sub-agent that cannot finish its task reports
+    // that to the main agent, which splits it.
     env.overrides
         .push(("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", "1".to_string()));
+    // No agent gets the Workflow tool; a run-config value must not change
+    // that. A workflow runs many sub-agents as one background task, and their
+    // replies all come back in one notification when it ends: the main agent
+    // cannot act on each reply when it arrives, and the trace has no tool
+    // events of those sub-agents.
+    env.overrides
+        .push(("CLAUDE_CODE_DISABLE_WORKFLOWS", "1".to_string()));
     // CCR routes the run through its local proxy; a run-config value must
     // not redirect it.
     if ccr {

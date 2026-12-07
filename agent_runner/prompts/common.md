@@ -59,20 +59,10 @@ adds to it.
 
 - Give every command a time limit: the timeout of your shell tool (10 minutes, 600000 ms, when the
   tool takes one), or `timeout 600 <command>`.
-- Run a command that needs more than 10 minutes in the background, with its output in a log file
-  in `scratch/`. Then wait for it in steps:
-
-  ```
-  nohup sh -c '<command> > scratch/run.log 2>&1; echo "EXIT $?" >> scratch/run.log' > /dev/null 2>&1 &
-  timeout 240 sh -c 'until grep -q "^EXIT" scratch/run.log; do sleep 15; done'; tail -5 scratch/run.log
-  ```
-
-  Repeat the second line until the log has the `EXIT` line. Without a 10-minute tool timeout, use
-  `timeout 100` in place of `timeout 240`.
-- Find and wait for a process by its PID too: when you start it in the background, write
-  `$!` to a file in `scratch/` (the next command runs in a new shell). Wait with
-  `while kill -0 <pid>` or for a marker file as above, and stop it with `kill <pid>`. A pattern
-  of `pgrep -f`, `pkill -f` or `killall` can stop the work of other agents.
+- Run a command that needs more than 10 minutes in the background, with its log in `scratch/`, as
+  "Long commands" in `inputs/prompts/runtime.md` shows.
+- Stop a process by its PID. A pattern of `pgrep -f`, `pkill -f` or `killall` can stop the work of
+  other agents.
 - Do not get stuck on one command. When a command does not end in its time limit, do not run it
   again unchanged. Find the cause first.
 

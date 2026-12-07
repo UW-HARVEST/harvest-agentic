@@ -90,7 +90,7 @@ and `qflow.py` 10 minutes or more. So:
 
 - If your shell tool takes a timeout, give it 10 minutes (600000 ms) for `regress.py check`.
 - Run a command that can take longer than that in the background, as "Long commands" in
-  `inputs/prompts/common.md` shows. The command is `python3 S/<command>`.
+  `inputs/prompts/runtime.md` shows. The command is `python3 S/<command>`.
 
 ## Two kinds of change
 

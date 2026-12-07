@@ -7,7 +7,7 @@ The agent runtime of this run is Claude Code.
 When the main agent sends a sub-agent with `run_in_background: true`, the call ends at once,
 without the reply. When the sub-agent returns, a notification gives the reply to the main agent,
 in a new turn or during the current turn. The stage does not end while a background sub-agent
-runs, and this wait has no time limit.
+or a background command ("Long commands") runs, and this wait has no time limit.
 
 Main agent:
 
@@ -17,6 +17,26 @@ Main agent:
   ready. Do not wait for the other sub-agents.
 - When you have no work until the next notification, end your turn. Do not wait for it with
   `sleep`, do not check on a running sub-agent, and do not do its task.
+
+## Long commands
+
+Start a long command with the Bash tool, `run_in_background: true` and a `timeout` that covers
+its run time:
+
+```
+<command> > scratch/run.log 2>&1; echo "EXIT $?" >> scratch/run.log
+```
+
+A process that a command starts with `&` or `nohup` sends no notification, and the stage does not
+wait for it. Do not use them.
+
+Sub-agent: do not reply before a long command ends. Otherwise, your reply ends your task, and the
+main agent takes your unfinished work as your result. Repeat this command until the log has the
+`EXIT` line:
+
+```
+timeout 100 sh -c 'until grep -q "^EXIT" scratch/run.log; do sleep 15; done'; tail -5 scratch/run.log
+```
 
 ## Report-file guard
 

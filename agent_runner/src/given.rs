@@ -331,7 +331,8 @@ mod tests {
                     "CLAUDE_ASYNC_AGENT_STALL_TIMEOUT_MS",
                     "CLAUDE_CODE_RETRY_WATCHDOG",
                     "CLAUDE_CODE_EFFORT_LEVEL",
-                    "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH"
+                    "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH",
+                    "CLAUDE_CODE_DISABLE_WORKFLOWS"
                 ])
             );
             // What the run can take from the configuration of the user: hashes and names only.

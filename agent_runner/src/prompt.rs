@@ -62,8 +62,8 @@ pub fn tool_wishlist() -> AdditionalPrompt {
 
 fn runtime_notices(agent: AgentKind) -> &'static str {
     match agent {
-        // Background sub-agents, report-file guard, and the Agent tool's advice
-        // against sub-agents.
+        // Background sub-agents, long commands, report-file guard, and the Agent tool's
+        // advice against sub-agents.
         AgentKind::Claude => include_str!("../prompts/runtime_claude.md"),
         AgentKind::OpenCode => include_str!("../prompts/runtime_opencode.md"),
     }

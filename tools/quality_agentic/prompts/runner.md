@@ -25,10 +25,11 @@ wave). `S` below means `inputs/agent_skills/rust_quality/scripts`.
 ## Steps
 
 1. The command runs long (baseline: 10 to 40 minutes; integrate: about 5 minutes per branch). Run
-   it in the background, as "Long commands" in `inputs/prompts/common.md` shows:
+   it in the background, as "Long commands" in `inputs/prompts/runtime.md` shows, with this
+   command:
 
    ```
-   nohup sh -c 'python3 S/qflow.py <arguments> > scratch/qflow.log 2>&1; echo "EXIT $?" >> scratch/qflow.log' > /dev/null 2>&1 &
+   python3 S/qflow.py <arguments> > scratch/qflow.log 2>&1; echo "EXIT $?" >> scratch/qflow.log
    ```
 
    Then wait for the `EXIT` line, and read `tail -40 scratch/qflow.log`.

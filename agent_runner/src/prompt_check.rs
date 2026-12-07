@@ -166,7 +166,6 @@ pub const METHOD_WORDS: &[&str] = &[
     "subtask",
     "delegat",
     "parallel",
-    "workflow",
     "role file",
     "task message",
     "reviewer",
@@ -586,7 +585,7 @@ mod tests {
                         phase,
                         agent,
                         &arm_entries(&received),
-                        &["tab2rust", "stub", "invariant", "workflow"],
+                        &["tab2rust", "stub", "invariant"],
                     );
                     assert_eq!(found, [""; 0], "{profile} {phase:?} {agent:?}");
                     assert_eq!(received.system_prompt, None);
@@ -605,6 +604,7 @@ mod tests {
                             "CLAUDE_CODE_SHELL_PREFIX",
                             "CLAUDE_CODE_EFFORT_LEVEL",
                             "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH",
+                            "CLAUDE_CODE_DISABLE_WORKFLOWS",
                         ],
                         AgentKind::OpenCode => &["XDG_CONFIG_HOME"],
                     };
@@ -707,7 +707,7 @@ mod tests {
             .map(str::to_owned)
             .collect();
         let entries: Vec<&str> = entries.iter().map(|path| &**path).collect();
-        let own_words = ["tab2rust", "stub", "invariant", "workflow", "subtask"];
+        let own_words = ["tab2rust", "stub", "invariant", "subtask"];
         let check = |received: &Received| {
             check_baseline(received, Profile::Actor, phase, agent, &entries, &own_words)
         };
