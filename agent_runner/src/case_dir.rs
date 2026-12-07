@@ -236,7 +236,7 @@ impl CaseDir {
         for name in [BUILD_DIR, SCRATCH] {
             let dir = workspace.join(name);
             if dir.exists()
-                && let Err(e) = fs::remove_dir_all(&dir)
+                && let Err(e) = make_removable(&dir).and_then(|()| fs::remove_dir_all(&dir))
             {
                 warn!("Failed to remove {}: {e}", dir.display());
             }
@@ -342,10 +342,29 @@ fn set_writable(path: &Path, writable: bool) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
+/// Gives the owner read, write and execute permission on `path` and on every directory below
+/// it, so that `fs::remove_dir_all` can remove the tree. Symbolic links are not followed.
+fn make_removable(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    fs::set_permissions(
+        path,
+        fs::Permissions::from_mode(meta.permissions().mode() | 0o700),
+    )?;
+    for entry in fs::read_dir(path)? {
+        make_removable(&entry?.path())?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use harvest_core::config::Profile;
+    use std::os::unix::fs::PermissionsExt;
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
@@ -375,6 +394,13 @@ mod tests {
         fs::write(ws.join("shared/build.o"), "").unwrap();
         assert!(case.shared().join("build.o").exists());
         fs::write(case.scratch().join("x.o"), "").unwrap();
+        // Directories without permissions, with content, deep in scratch/: freeze removes them.
+        let locked = case.scratch().join("rev/w/tmp1/locked");
+        fs::create_dir_all(locked.join("sub")).unwrap();
+        fs::write(locked.join("sub/f"), "").unwrap();
+        for dir in [locked.join("sub"), locked] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o000)).unwrap();
+        }
         for dir in ["src", "target", ".opencode"] {
             fs::create_dir_all(ws.join(dir)).unwrap();
         }
