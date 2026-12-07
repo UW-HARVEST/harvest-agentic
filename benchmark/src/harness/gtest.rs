@@ -23,6 +23,7 @@
 //! effect immediately, workspace-style.
 
 use crate::error::HarvestResult;
+use crate::harness::exports::{self, ProgramExports};
 use crate::stats::{TestResult, TestType};
 use harvest_bench::{
     load_program, run_suite_streaming, Artifacts, Dimension, Event, InvocationMode, ProgramSpec,
@@ -38,6 +39,17 @@ pub const GTEST_SUITE_DIR: &str = full_source::TestSuiteKind::Gtest.dirs()[0];
 /// Where the suite is built, relative to the translated output directory
 const GTEST_BUILD_SUBDIR: &str = "target/gtest_build";
 
+/// The grade of a translated project against a GoogleTest suite.
+pub struct GtestGrade {
+    /// One `TestResult` per gtest test, with `filename` set to the full `Suite.Test` name, and
+    /// the error messages. An error when the crate or the suite could not be built or run.
+    pub tests: HarvestResult<(Vec<TestResult>, Vec<String>)>,
+    /// The exported symbols of the crate's artifacts against the C reference (see
+    /// [`exports`]): empty when they were not measured. They are measured before the suite is
+    /// built, so a suite that does not link still has them.
+    pub exports: ProgramExports,
+}
+
 /// Validates a translated Rust project by building and running a GoogleTest
 /// suite against its compiled artifacts.
 ///
@@ -47,22 +59,42 @@ const GTEST_BUILD_SUBDIR: &str = "target/gtest_build";
 /// Keeping the suite out of the crate directory is what stops a later stage
 /// from picking it up as crate content — for a suite that rounds 1 and 2 hold
 /// out, that would be a leak.
-///
-/// # Returns
-/// Tuple of (test_results, error_messages). One `TestResult` per gtest test,
-/// with `filename` set to the full `Suite.Test` name.
-pub fn run_gtest_validation(
+pub fn run_gtest_validation(suite_dir: &Path, output_dir: &Path, timeout: u64) -> GtestGrade {
+    exports::remove_report(output_dir);
+    let (program, artifacts) = match build_declared_artifacts(suite_dir, output_dir) {
+        Ok(built) => built,
+        Err(e) => {
+            return GtestGrade {
+                tests: Err(e),
+                exports: ProgramExports::default(),
+            }
+        }
+    };
+    let exports = exports::measure(output_dir, &program, &artifacts);
+    let tests = run_suite_on(suite_dir, output_dir, artifacts, timeout);
+    GtestGrade { tests, exports }
+}
+
+/// Reads the program that the suite declares and builds its artifacts from the crate.
+fn build_declared_artifacts(
     suite_dir: &Path,
     output_dir: &Path,
-    timeout: u64,
-) -> HarvestResult<(Vec<TestResult>, Vec<String>)> {
+) -> HarvestResult<(ProgramSpec, Artifacts)> {
     if !suite_dir.is_dir() {
         return Err(format!("gtest_suite directory not found at {}", suite_dir.display()).into());
     }
     let (_, program) = load_program(suite_dir).map_err(|e| e.to_string())?;
-
     let artifacts = build_artifacts(output_dir, &program)?;
+    Ok((program, artifacts))
+}
 
+/// Builds the suite against the artifacts and runs it.
+fn run_suite_on(
+    suite_dir: &Path,
+    output_dir: &Path,
+    artifacts: Artifacts,
+    timeout: u64,
+) -> HarvestResult<(Vec<TestResult>, Vec<String>)> {
     let config = RunConfig {
         suite_dir: suite_dir.to_path_buf(),
         artifacts,
@@ -332,6 +364,19 @@ mod tests {
             timeout_secs: 10,
             note: None,
         }
+    }
+
+    #[test]
+    fn a_grading_that_builds_nothing_leaves_no_export_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = harvest_core::stage_manifest::meta_dir(dir.path());
+        std::fs::create_dir_all(&meta).unwrap();
+        let stale = meta.join(exports::EXPORTS_FILE);
+        std::fs::write(&stale, "{}").unwrap();
+        let grade = run_gtest_validation(&dir.path().join("no_suite"), dir.path(), 10);
+        assert!(grade.tests.is_err());
+        assert_eq!(grade.exports, ProgramExports::default());
+        assert!(!stale.exists());
     }
 
     fn verdict(name: &str, status: TestStatus) -> TestVerdict {

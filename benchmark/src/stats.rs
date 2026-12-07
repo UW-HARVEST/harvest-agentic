@@ -1,3 +1,4 @@
+use crate::harness::exports::ProgramExports;
 use serde::Serialize;
 
 /// What a test exercises: the library or the executable.
@@ -29,6 +30,9 @@ pub struct ProgramEvalStats {
     pub error_message: Option<String>,
     // Store individual test results with filenames and pass/fail status
     pub test_results: Vec<TestResult>,
+    /// The exported symbols of each artifact against the C reference, when they were measured.
+    /// A report: no test result and no rate depends on it.
+    pub exports: ProgramExports,
 }
 
 impl ProgramEvalStats {
@@ -42,6 +46,7 @@ impl ProgramEvalStats {
             skipped_tests: 0,
             error_message: None,
             test_results: Vec::new(),
+            exports: ProgramExports::default(),
         }
     }
 

@@ -1,4 +1,5 @@
 use crate::error::HarvestResult;
+use crate::harness::exports::ExportCounts;
 use crate::stats::{ProgramEvalStats, SummaryStats, TestType};
 use std::fs::File;
 use std::io::Write;
@@ -40,12 +41,21 @@ pub fn write_csv_results(file_path: &PathBuf, results: &[ProgramEvalStats]) -> H
         "lib_passed",
         "bin_total",
         "bin_passed",
+        "lib_c_exports",
+        "lib_rust_exports",
+        "lib_missing_exports",
+        "lib_extra_exports",
+        "bin_c_exports",
+        "bin_rust_exports",
+        "bin_missing_exports",
+        "bin_extra_exports",
     ])?;
 
     // Write data
     for result in results {
         let (lib_total, lib_passed) = result.type_counts(TestType::Lib);
         let (bin_total, bin_passed) = result.type_counts(TestType::Bin);
+        let [lib_exports, bin_exports] = [result.exports.lib, result.exports.bin].map(export_cells);
         wtr.write_record([
             &result.program_name,
             &result.translation_success.to_string(),
@@ -59,11 +69,33 @@ pub fn write_csv_results(file_path: &PathBuf, results: &[ProgramEvalStats]) -> H
             &lib_passed.to_string(),
             &bin_total.to_string(),
             &bin_passed.to_string(),
+            &lib_exports[0],
+            &lib_exports[1],
+            &lib_exports[2],
+            &lib_exports[3],
+            &bin_exports[0],
+            &bin_exports[1],
+            &bin_exports[2],
+            &bin_exports[3],
         ])?;
     }
 
     wtr.flush()?;
     Ok(())
+}
+
+/// The four export columns of one artifact: "n/a" when the artifact was not compared.
+fn export_cells(counts: Option<ExportCounts>) -> [String; 4] {
+    match counts {
+        Some(c) => [
+            c.c_exports,
+            c.rust_exports,
+            c.missing_exports,
+            c.extra_exports,
+        ]
+        .map(|count| count.to_string()),
+        None => std::array::from_fn(|_| "n/a".to_string()),
+    }
 }
 
 /// Check that the input directory exists
@@ -219,5 +251,28 @@ mod tests {
             .map(|d| d.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
         assert_eq!(names, ["prog_a", "prog_b"]);
+    }
+
+    #[test]
+    fn csv_has_the_export_counts_of_each_artifact_or_not_applicable() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let mut library_only = ProgramEvalStats::new("library_only");
+        library_only.exports.lib = Some(ExportCounts {
+            c_exports: 116,
+            rust_exports: 120,
+            missing_exports: 1,
+            extra_exports: 5,
+        });
+        let path = dir.path().join("results.csv");
+        let not_measured = ProgramEvalStats::new("not_measured");
+        write_csv_results(&path, &[library_only, not_measured]).unwrap();
+        let text = std::fs::read_to_string(path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines[0].ends_with(
+            ",lib_c_exports,lib_rust_exports,lib_missing_exports,lib_extra_exports\
+             ,bin_c_exports,bin_rust_exports,bin_missing_exports,bin_extra_exports"
+        ));
+        assert!(lines[1].ends_with(",116,120,1,5,n/a,n/a,n/a,n/a"));
+        assert!(lines[2].ends_with(",n/a,n/a,n/a,n/a,n/a,n/a,n/a,n/a"));
     }
 }

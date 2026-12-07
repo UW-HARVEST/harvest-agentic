@@ -3,6 +3,7 @@
 /// Currently, that is just the MITLL tractor benchmarks.
 pub mod build_config;
 pub mod default_config;
+pub mod exports;
 pub mod gtest;
 pub mod library;
 

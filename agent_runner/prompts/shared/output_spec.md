@@ -4,10 +4,12 @@ The framework builds the result and runs tests against it. For this, the result 
 
 - The result is one Cargo package in the working directory: `Cargo.toml` and `src/`.
 - Library: when the C build makes a shared library, the package builds a `cdylib`. Tests load this
-  library and call its symbols directly. It must export each symbol that the C shared library
-  exports, not only the functions of the public headers. Each exported function has the final
-  linker name after all preprocessor renames, the C calling convention, and the exact C
-  signature. A public type has the C memory layout.
+  library and call its symbols directly. It must export the symbols that the C shared
+  library exports when the build files of the C code build it with their default settings (for
+  another configuration: with the options of that configuration). The public headers do not
+  decide this set. Each exported function has the final linker name after all preprocessor
+  renames, the C calling convention, and the exact C signature. A public type has the C memory
+  layout.
 - Program: when the C build makes an executable, the package has a `[[bin]]` target with the name
   `driver`. When `inputs/prompts/program.md` exists, it names a C build target: `driver` is the
   translation of the executable that this target makes. Tests run `driver` in place of the C

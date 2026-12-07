@@ -22,4 +22,5 @@
 ## Full public ABI
 - Every non-`static` function the C shared library exports must also be
   exported by the Rust crate (verified with `nm -D`); a missing symbol makes
-  the suite fail to link. Add any that are missing.
+  the suite fail to link. Add any that are missing. Compare the symbol names:
+  the symbol versions (`@@NODE`) of the C build are not part of the requirement.

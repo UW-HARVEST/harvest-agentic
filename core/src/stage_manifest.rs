@@ -25,6 +25,7 @@
 //!                                             each entry of the run directory with its hash),
 //!                                             files/ (a copy of each other given file)
 //!     results.err
+//!     exports.json                            exported symbols against the C build (benchmark)
 //!     quality.json  unsafe_ops.tsv            code-quality report (benchmark)
 //! ```
 //!

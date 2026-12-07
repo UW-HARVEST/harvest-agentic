@@ -96,7 +96,7 @@ The output directory structure of the `OUTPUT_DIR` of `benchmark` is as follows:
 ```
 
 - `output.log`: The raw output log, which includes the model used, the token budget, and fine-grained results (every test's result, including expected vs actual output).  
-- `results.csv`: Summary statistics for the run, like build success rate and test success rate.  
+- `results.csv`: Summary statistics for the run, like build success rate and test success rate. For a program with a GoogleTest suite, the columns `lib_c_exports`, `lib_rust_exports`, `lib_missing_exports` and `lib_extra_exports` compare the exported symbols of the Rust library with those of the C library, and the same columns with the prefix `bin_` compare the executables. The C side is the C source that the snapshot carries (`.harvest/c_src`), built with its own build files and their default settings. The executables are compared only when one of them exports a symbol. The columns are a report: no test result depends on them. The value is `n/a` where an artifact does not apply or was not measured. A crate that fails to build gives `n/a`; a crate that builds without a declared artifact counts every C symbol of that artifact as missing. Each program's `.harvest/exports.json` lists the missing and the extra symbols of each artifact.  
 - `quality.csv`: Code-quality summary, one row per program: unsafe operations (safety) and clippy lints / rustc warnings (clippy metrics). Each program's full report is in its `.harvest/quality.json`, with the unsafe operations listed in `.harvest/unsafe_ops.tsv`. See "Code quality metrics" in the root README.  
 - `Cargo.toml` and `src`: The translated rust code.   
 - `c_src`: The original C source code, exactly copied from the input.  

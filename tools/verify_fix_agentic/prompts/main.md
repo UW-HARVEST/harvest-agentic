@@ -206,7 +206,9 @@ tests on the inputs you happened to pick are not completion. Re-read this
 list after your last fix.
 
 - [ ] `ENTRY_POINTS.md` has no open missing-entry rows. For the library, the
-      `nm -D` symbol diff between the C `.so` and the Rust `.so` is empty.
+      `nm -D` symbol diff between the C `.so` and the Rust `.so` is empty. The
+      diff compares the symbol names: the symbol versions (`@@NODE`) of the C
+      build are not part of the requirement.
 - [ ] A reviewer compared `VERIFY.md`, the test files, and `ENTRY_POINTS.md`.
       It checked that every entry point has a test or a note with evidence,
       and that every `confirmed` or `fixed` hypothesis has a passing test. It

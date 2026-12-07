@@ -746,7 +746,9 @@ fn benchmark_single_program(
     let timeout = opts.timeout.unwrap_or(validation.default_timeout());
     let (test_results, error_messages) = match validation {
         ValidationHarness::Gtest { suite_dir } => {
-            match harness::gtest::run_gtest_validation(&suite_dir, &output_dir, timeout) {
+            let grade = harness::gtest::run_gtest_validation(&suite_dir, &output_dir, timeout);
+            result.exports = grade.exports;
+            match grade.tests {
                 Ok(r) => {
                     // gtest defines its own test set; the vector count no longer applies.
                     result.total_tests = r.0.len();
@@ -1039,7 +1041,9 @@ fn test_existing_program(
     let timeout = timeout.unwrap_or(validation.default_timeout());
     let (test_results, error_messages) = if let ValidationHarness::Gtest { suite_dir } = &validation
     {
-        match harness::gtest::run_gtest_validation(suite_dir, program_dir, timeout) {
+        let grade = harness::gtest::run_gtest_validation(suite_dir, program_dir, timeout);
+        result.exports = grade.exports;
+        match grade.tests {
             Ok(r) => {
                 result.rust_build_success = true;
                 // gtest defines its own test set; the vector count no longer applies.

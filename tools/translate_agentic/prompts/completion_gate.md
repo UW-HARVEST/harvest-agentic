@@ -5,7 +5,8 @@ The translation is complete only when all of these are true:
    configuration (see `inputs/prompts/cargo_features.md`).
 2. The exported symbols match the C build. Compare the `nm -D` output of each
    C shared library with the Rust library, and of each C executable that
-   exports symbols of the C code with `driver`.
+   exports symbols of the C code with `driver`. Compare the symbol names: the
+   symbol versions (`@@NODE`) of the C build are not part of the requirement.
 3. There are no stubs (see "No stubs" in
    `inputs/prompts/translate/translation_rules.md`).
 4. The smoke tests pass: one simple input for each main feature of the

@@ -33,8 +33,10 @@ cfg completeness check.
 
 The entry-point surface. For the library, run `nm -D` on
 both `.so` files, list every public symbol of the C `.so`, and mark every
-symbol the Rust `.so` does not export. For the executable, list every
-option, subcommand, and in-program command from the C argument parser and
+symbol the Rust `.so` does not export. Compare the symbol names: the symbol
+versions (`@@NODE`) of the C build are not part of the requirement. For the
+executable, list every option, subcommand, and in-program command from the C
+argument parser and
 help text, and mark every one the Rust executable does not accept. For
 each missing entry, record which case holds: the implementation exists in
 Rust but is not reachable (not exported, not wired to the parser), or the
