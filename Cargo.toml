@@ -21,7 +21,7 @@ translate_agentic = { path = "tools/translate_agentic" }
 verify_fix_agentic = { path = "tools/verify_fix_agentic" }
 quality_agentic = { path = "tools/quality_agentic" }
 conform_agentic = { path = "tools/conform_agentic" }
-harvest-bench = { git = "https://github.com/UW-HARVEST/harvest-bench", rev = "15906a6a1171529bc1c5e9bcc84546943fc28aac" }
+harvest-bench = { git = "https://github.com/UW-HARVEST/harvest-bench", rev = "fa2aaf6ccc15de0af68607e37094868fec8d3999" }
 libc = "0.2.177"
 log = "0.4.28"
 serde = { version = "1.0.228", features = ["derive"] }

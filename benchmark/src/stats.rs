@@ -60,14 +60,14 @@ impl ProgramEvalStats {
         self.evaluated_tests().saturating_sub(self.passed_tests)
     }
 
-    /// (total, passed) over the test results of one type, counted like
-    /// `total_tests` and `passed_tests`: total includes skips, passed does not.
+    /// (evaluated, passed) over the test results of one type, counted like
+    /// `evaluated_tests` and `passed_tests`: a skipped test is in neither.
     pub fn type_counts(&self, test_type: TestType) -> (usize, usize) {
         let tests = self
             .test_results
             .iter()
-            .filter(|t| t.test_type == test_type);
-        let passed = tests.clone().filter(|t| t.passed && !t.skipped).count();
+            .filter(|t| t.test_type == test_type && !t.skipped);
+        let passed = tests.clone().filter(|t| t.passed).count();
         (tests.count(), passed)
     }
 
@@ -223,9 +223,13 @@ mod tests {
             test(true, true, TestType::Lib),
             test(false, false, TestType::Bin),
         ];
-        // Skips count in the total, not as passes.
-        assert_eq!(p.type_counts(TestType::Lib), (2, 1));
+        // A skip is left out of the counts, as from `evaluated_tests`.
+        assert_eq!(p.type_counts(TestType::Lib), (1, 1));
         assert_eq!(p.type_counts(TestType::Bin), (1, 0));
+        let (lib, lib_passed) = p.type_counts(TestType::Lib);
+        let (bin, bin_passed) = p.type_counts(TestType::Bin);
+        assert_eq!(lib + bin, p.evaluated_tests());
+        assert_eq!(lib_passed + bin_passed, p.passed_tests);
     }
 
     #[test]
