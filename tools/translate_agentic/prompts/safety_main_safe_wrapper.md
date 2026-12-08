@@ -18,11 +18,12 @@ only a file that defines an exported symbol goes to a unit.
 - When one scout explored all of the code, send one designer, with the unit `all`.
 - Otherwise, divide the design into units by the file groups and the dependency order of the scout
   replies, and record the units and their order in "Notes for future-me". First find which file
-  groups really use the types of each other, then divide the units so that many designers can work
-  at the same time. Give each C file to one unit. Make each unit small enough for the limits of
+  groups really use the types of each other. Give each C file to one unit. Make each unit small enough for the limits of
   one designer (step 0.1): split a large file group into several units. Send at the same time only
   designers whose units do not use the types of each other (for example bundled libraries, leaf
-  modules). Send a designer that builds on other units after their design files exist. Send last
+  modules). Send a designer that builds on other units after their design files exist. When a
+  unit needs an interface that no design file has yet, send the designer that makes it first, and
+  keep the unit waiting. Send last
   the designer for the types and the interfaces that use the types of several groups (global
   state, the interfaces between modules).
 
@@ -32,7 +33,7 @@ Give each designer this prompt:
 Read inputs/prompts/translate/safe_wrapper_designer.md and do the task in it.
 Unit: <name>. Scope: <the C files, types and exported symbols of this unit, or "all">.
 Scout report sections: <sections of scout/REPORT_<n>.md>.
-Design files to build on: <scout/safe_wrapper/DESIGN_<unit>.md of earlier units, or "none">.
+Design files to build on: <scout/safe_wrapper/DESIGN_<unit>.md of earlier units and the types that this unit uses from each, or "none">.
 Context window: <sub-agent window from 0.1>. Output token limit: <sub-agent output limit from 0.1>.
 ```
 

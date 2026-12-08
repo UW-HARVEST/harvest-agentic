@@ -111,7 +111,7 @@ files to its "depends on".
 - Complete its sections before you send the first translator: the plan comes before the work.
 - **Each subtask has its own line with a checkbox in `PLAN.md` before you send it.** This applies
   to every subtask. Do not leave a group of subtasks as a note to fill in later.
-- Mark a subtask `[x]` only after its branch is merged into `main`.
+- Mark a subtask `[x]` only after its branch is merged into `main` and all of its items are done.
 
 ### 0.4 Size of a subtask
 
@@ -215,7 +215,9 @@ subtask to a sub-agent, all of them at the same time, in one message. After each
 completes:
 
 1. Merge its branch into `main` (see `inputs/prompts/git_main.md`).
-2. Mark the subtask `[x]` in `PLAN.md`.
+2. Mark the subtask `[x]` in `PLAN.md`. When its reply names items that it did not finish, keep
+   in its line only what is done, and add a new unchecked line for the unfinished items. Add the
+   new line to the "depends on" of the subtasks that need these items.
 3. Append any relevant decision/pitfall to "Notes for future-me" in `PLAN.md`.
 4. Send the subtasks that are now ready.
 
@@ -257,6 +259,10 @@ Send the fixes for its findings to translators (Step 1). Do the small build fixe
 the fixes.
 
 Mark the whole plan complete in `PLAN.md`, with a final note, only after the findings are fixed.
+
+While a subtask or a check of the completion gate is open, do its next step. Stop early only for
+an external failure that you verified, for example a tool that does not work, and report the
+failed command and its result. The size or the difficulty of the work is not such a failure.
 
 Your job ends when the translation passes the completion gate. A separate verification stage runs after
 you and does the thorough execution testing. Beyond the smoke tests, do not write test suites or

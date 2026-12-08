@@ -10,5 +10,5 @@
 - Do not copy Rust code from outside the working directory, for example from another
   translation.
 - Do not look elsewhere on the host for test suites, graders, results or other translations.
-- Do not leave a placeholder in place of a translation. When you could not finish an item, say so
-  at the end. Do not report an item as done when it is not.
+- Do not leave a placeholder in place of a translation. Report each unfinished item
+  accurately. Do not report an item as done when it is not.

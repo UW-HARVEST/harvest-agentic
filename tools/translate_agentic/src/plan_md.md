@@ -23,12 +23,12 @@ All subtasks together cover all of the C source. One line for each subtask:
 
 - [ ] T1: <name> — files/functions: <list> — estimated output: ~Nk tokens — depends on: <other Tx>
 - [ ] T2: ...
-- [x] T3: ...   <!-- mark done after its branch is merged into main -->
+- [x] T3: ...   <!-- mark done when all of its items are done and merged into main -->
 
 ## Smoke tests
 One line for each main feature of the completion gate:
 
-- <feature> — input: <...> — run-time files and environment: <..., or "none"> — result: <same as C, or the difference>
+- <feature> — input: <...> — run-time files and environment: <..., or "none"> — result: <C ran without error: yes/no; Rust: same as C, or the difference>
 
 ## Notes for future-me (post-compaction)
 - Decisions already made and why
