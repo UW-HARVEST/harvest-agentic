@@ -9,6 +9,7 @@ without the allowlist. `--probe` prints the Landlock ABI version (0: not availab
 """
 import ctypes
 import os
+import signal
 import struct
 import sys
 
@@ -87,6 +88,9 @@ def main():
         home = os.path.join(CASE_DIR, "home")
         os.makedirs(home, exist_ok=True)
         os.environ.update(HOME=home, CARGO_HOME=CARGO_HOME, RUSTUP_HOME=RUSTUP_HOME)
+    # Python ignores SIGXFSZ, and an ignored signal stays ignored across exec. Restore it, so
+    # that a process which writes past the file-size limit stops instead of going on.
+    signal.signal(signal.SIGXFSZ, signal.SIG_DFL)
     os.execv("/bin/bash", ["/bin/bash", "-c", sys.argv[1]])
 
 

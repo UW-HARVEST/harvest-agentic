@@ -15,6 +15,10 @@
 //! their results, the home directory) are not reachable. The allowlist names
 //! what a command needs, not what to hide, so it works on any Linux host with
 //! Landlock (>= 5.13); without Landlock the command runs as before.
+//!
+//! All runs share the disk of the case directory. `harvest-shell-inner` thus limits each file
+//! that a command writes to [`FILE_LIMIT_GIB`], and stops a command that is still running when
+//! that disk has less than 20 GiB free (checked every 30 s). The agent is told why in both cases.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -29,10 +33,15 @@ const HARVEST_SANDBOX: &str = include_str!("agent_env/harvest-sandbox");
 /// The limits of the slice of a run: all agent commands of the run together.
 const SLICE_MEMORY_GIB: u32 = 5;
 const SLICE_SWAP_GIB: u32 = 5;
+/// The largest file that one agent command can write (`file_limit_gib` in `harvest-shell-inner`).
+const FILE_LIMIT_GIB: u32 = 4;
 
 /// The limits of the agent commands of a run, for `run.md`.
 pub(crate) fn run_limits() -> String {
-    format!("{SLICE_MEMORY_GIB} GiB of memory and {SLICE_SWAP_GIB} GiB of swap")
+    format!(
+        "{SLICE_MEMORY_GIB} GiB of memory and {SLICE_SWAP_GIB} GiB of swap; each file a command \
+         writes is limited to {FILE_LIMIT_GIB} GiB"
+    )
 }
 
 /// The slice of the agent commands of the run in `case_root`: `harvest_` and the name of the
@@ -227,6 +236,11 @@ mod tests {
         assert!(!other.path().join("marker").exists());
         // The shell of the agent commands starts the script in the same way.
         assert!(HARVEST_SHELL_INNER.contains("python3 -I \"$here/harvest-sandbox\""));
+    }
+
+    #[test]
+    fn the_shell_and_run_md_give_the_same_file_limit() {
+        assert!(HARVEST_SHELL_INNER.contains(&format!("\nfile_limit_gib={FILE_LIMIT_GIB}\n")));
     }
 
     #[test]

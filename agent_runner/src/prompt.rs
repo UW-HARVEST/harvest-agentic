@@ -492,8 +492,9 @@ pub(crate) mod tests {
                 "\n## Machine resources\n\n",
                 "- CPUs available to the agent commands: ",
                 " in total, ",
-                "- The agent commands of this run share 5 GiB of memory and 5 GiB of swap. Other \
-                 runs on this machine have their own limits.\n",
+                "- The agent commands of this run share 5 GiB of memory and 5 GiB of swap; each \
+                 file a command writes is limited to 4 GiB. Other runs on this machine have their \
+                 own limits.\n",
                 "- `inputs/prompts/verify/method.md`: the test method\n",
                 "- `inputs/prompts/tool_wishlist.md`: ",
                 "\n## External test suite\n\n- `inputs/suite/`\n",

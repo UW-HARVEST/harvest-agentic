@@ -2,7 +2,14 @@
 # Runs one agent command inside its scope, under the file-system allowlist of
 # harvest-sandbox, and tells the agent when the memory limit of its run stopped
 # or slowed it. Stays small, so the OOM killer picks the command.
+# All runs share the disk of the case directory, so two guards protect it: no file
+# of a command grows past file_limit_gib, and a command that is still running is
+# stopped when that disk has less than disk_floor_gib free.
 set -uo pipefail
+
+file_limit_gib=4
+disk_floor_gib=20
+disk_check_s=30
 
 here="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 
@@ -14,16 +21,42 @@ slice="${cg%/*}"
 trap 'echo 1 > "$cg/cgroup.kill"' TERM INT HUP
 # A background job reads /dev/null unless stdin is passed on explicitly.
 exec 3<&0
+# In KiB. Without -S or -H, ulimit sets the hard limit too: the command cannot raise it.
+ulimit -f $(( file_limit_gib << 20 ))
 # -I: Python does not look for modules in the directory of the script, which the agent can write.
 python3 -I "$here/harvest-sandbox" "$1" <&3 3<&- &
 child=$!
 while :; do
+  # The timer of the disk check. It does not hold the output of the command open.
+  [[ -v timer ]] || { sleep "$disk_check_s" &>/dev/null 3<&- & timer=$!; }
   # The redirect drops bash's own "Killed" job report, not the command's stderr.
-  wait "$child" 2>/dev/null
+  wait -n -p ended "$child" "$timer" 2>/dev/null
   rc=$?
-  kill -0 "$child" 2>/dev/null || break  # else a trapped signal cut the wait short
+  if [[ ${ended-} == "$timer" ]]; then
+    unset timer
+    read -r blocks block_size < <(stat -f -c '%a %S' "$(dirname "$here")")
+    if (( (disk_free_gib = blocks * block_size >> 30) < disk_floor_gib )); then
+      # Not cgroup.kill: that would also kill this script, which must tell the agent.
+      while mapfile -t pids < "$cg/cgroup.procs"; [[ ${pids[*]} != "$$" ]]; do
+        for pid in "${pids[@]}"; do (( pid == $$ )) || kill -KILL "$pid" 2>/dev/null; done
+      done
+      disk_full=1
+    fi
+  elif ! kill -0 "$child" 2>/dev/null; then
+    break
+  fi  # else a trapped signal cut the wait short
 done
+kill "$timer" 2>/dev/null
+wait "$timer" 2>/dev/null
 
+if [[ -n ${disk_full-} ]]; then
+  echo "[harvest] killed: the disk of this run had only $disk_free_gib GiB free, less than" \
+    "$disk_floor_gib GiB, so this command was stopped. Delete the large files that the commands" \
+    "of this run wrote (for example in \$TMPDIR or scratch/) before you run more commands." >&2
+elif (( rc == 128 + 25 )); then  # SIGXFSZ
+  echo "[harvest] killed: a process of this command wrote a file past the $file_limit_gib GiB" \
+    "file-size limit of agent commands." >&2
+fi
 mem_mb=$(( $(< "$slice/memory.max") >> 20 ))
 if (( $(awk '$1 == "oom_kill" { print $2 }' "$cg/memory.events.local") > 0 )); then
   echo "[harvest] killed: the agent commands of this run together used up their" \
