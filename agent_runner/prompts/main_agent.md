@@ -18,7 +18,9 @@ more files, and how you tell them.
   results. The prompt file of your stage tells which work you do yourself and which work goes to
   sub-agents.
 - Keep in your context only what your own decisions need. Sub-agents do the detailed work.
-- At the end, report what is done and what is not done.
+- End the stage only after you did all of its steps strictly by the rules and honestly. Then report
+  what you did and the decisions that you made on your own. If you find a task that was not done
+  honestly, record it in the state file and start work again until it is done.
 
 ## The state file and context compaction
 
