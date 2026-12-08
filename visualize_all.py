@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""visualize_all.py — Run parse_trace.py -v on all trace_* files in the current
-directory, several at a time.
+"""visualize_all.py — Run parse_trace.py -v -m on all trace_* files in the
+current directory, several at a time: each trace gets its timeline SVG and its
+small JSON summary (<trace>_meta.json, written first).
 
-    ./visualize_all.py               render stale SVGs once, in parallel
-    ./visualize_all.py --force       re-render every SVG
+    ./visualize_all.py               render stale traces once, in parallel
+    ./visualize_all.py --force       re-render every trace
     ./visualize_all.py --watch       keep rendering as traces change (used by
                                      auto_visualize_all.bash)
     -j N                             max concurrent renders (default: 8)
@@ -54,8 +55,8 @@ def list_traces() -> list[Path]:
     for f in sorted(Path().glob("trace_*")):
         if f.suffix in (".svg", ".json"):
             continue  # already-generated outputs
-        # Skip derived files (_readable.txt, _file_io.json, etc.)
-        if "_readable" in f.stem or "_file_io" in f.stem:
+        # Skip derived files (_readable.txt, _file_io.json, _meta.json, etc.)
+        if "_readable" in f.stem or "_file_io" in f.stem or f.stem.endswith("_meta"):
             continue
         out.append(f)
     return out
@@ -63,6 +64,10 @@ def list_traces() -> list[Path]:
 
 def svg_for(f: Path) -> Path:
     return f.parent / (f.stem + "_timeline.svg")
+
+
+def meta_for(f: Path) -> Path:
+    return f.parent / (f.stem + "_meta.json")
 
 
 def needs_render(f: Path, launched_mtime: dict[Path, float]) -> bool:
@@ -75,8 +80,9 @@ def needs_render(f: Path, launched_mtime: dict[Path, float]) -> bool:
     if f in launched_mtime and mtime > launched_mtime[f]:
         return True
     svg = svg_for(f)
-    if not svg.exists() or svg.stat().st_mtime < mtime:
-        return True
+    for out in (svg, meta_for(f)):
+        if not out.exists() or out.stat().st_mtime < mtime:
+            return True
     now = time.time()
     return (
         now - mtime < LIVE_MAX_AGE_S
@@ -91,7 +97,7 @@ class Job:
         self.started = time.time()
         self.stderr = tempfile.TemporaryFile()
         self.proc = subprocess.Popen(
-            [sys.executable, str(SCRIPT), str(f), "-v"],
+            [sys.executable, str(SCRIPT), str(f), "-v", "-m"],
             stdout=subprocess.DEVNULL, stderr=self.stderr,
         )
 
@@ -99,7 +105,8 @@ class Job:
         """Report the result of a process that has exited."""
         elapsed = time.time() - self.started
         if self.proc.returncode == 0:
-            print(f"  {self.f.name} -> {svg_for(self.f).name}  ({elapsed:.1f}s)", flush=True)
+            print(f"  {self.f.name} -> {svg_for(self.f).name}, {meta_for(self.f).name}  "
+                  f"({elapsed:.1f}s)", flush=True)
         else:
             print(f"  {self.f.name} FAILED ({elapsed:.1f}s)", flush=True)
             self.stderr.seek(0)
@@ -155,11 +162,12 @@ def run(jobs: int, force: bool, watch: bool, interval: float) -> int:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Render trace_* timelines in parallel.")
+    ap = argparse.ArgumentParser(
+        description="Render trace_* timelines and JSON summaries in parallel.")
     ap.add_argument("-j", "--jobs", type=int, default=min(8, os.cpu_count() or 1),
                     help="max concurrent renders (default: %(default)s)")
     ap.add_argument("--force", action="store_true",
-                    help="re-render every SVG, not only stale ones")
+                    help="re-render every trace, not only stale ones")
     ap.add_argument("--watch", action="store_true",
                     help="keep running and re-render traces as they change")
     ap.add_argument("--interval", type=float, default=10.0,

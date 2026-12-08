@@ -295,11 +295,12 @@ to `parse_trace.py`, live or after the run.
 ### Using parse_trace.py
 
 ```
-python3 parse_trace.py <file> [-v] [-r] [-f] [--format auto|claude|opencode]
+python3 parse_trace.py <file> [-v] [-r] [-f] [-m] [--format auto|claude|opencode]
 
   <file>          Path to the trace file (trace_*.txt or output.log)
   (no flags)      Print session statistics (turns, tools, sub-agents, tokens, cost)
   -v, --visualize Generate <file>_timeline.svg, the SVG timeline
+  -m, --meta      Generate <file>_meta.json, a small JSON summary of the run
   -r, --readable  Generate a human-readable text transcript
   -f, --file-io   Generate a per-file I/O analysis JSON
   --format        Force the trace format (default: auto-detect)

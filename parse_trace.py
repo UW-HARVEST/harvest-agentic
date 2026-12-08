@@ -43,7 +43,7 @@ import sys
 import tempfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Iterator, Literal, Optional
 
 
@@ -66,6 +66,9 @@ class TokenUsage:
     cache_creation_tokens: int
     cache_read_tokens: int
     reasoning_tokens: int = 0
+    # Claude: the part of `cache_creation_tokens` written with the 1-hour
+    # lifetime (the rest has the 5-minute one); billed at a higher rate.
+    cache_creation_1h_tokens: int = 0
 
 
 @dataclass
@@ -151,6 +154,9 @@ class SubAgent:
     # OpenCode child sessions, whose cost is billed per session and is not in
     # the parent's total. None when the trace does not give it separately.
     cost_usd: float | None = None
+    # OpenCode child sessions: the session's own usage per model (as
+    # Session.result.model_usage), for the cost at list prices.
+    model_usage: dict[str, "ModelUsage"] = field(default_factory=dict)
 
     @property
     def stopped(self) -> bool:
@@ -330,6 +336,9 @@ class Turn:
     # only waited for a usage window to reset (see _mark_quota_waits). It is
     # dead time, not model time, and no time cell counts it.
     quota_wait_ms: int = 0
+
+    # Claude Code: the model that answered (`message.model`); "" when unknown.
+    model: str = ""
 
     @property
     def llm_end_ms(self) -> int:
@@ -630,6 +639,8 @@ def _parse_token_usage(raw: dict) -> TokenUsage:
         cache_creation_tokens=raw.get("cache_creation_input_tokens", 0),
         cache_read_tokens=raw.get("cache_read_input_tokens", 0),
         reasoning_tokens=raw.get("reasoning_tokens", 0),
+        cache_creation_1h_tokens=(raw.get("cache_creation") or {}).get(
+            "ephemeral_1h_input_tokens", 0) or 0,
     )
 
 
@@ -979,6 +990,7 @@ class TraceParser:
                 raw_usage = msg.get("usage")
                 if raw_usage:
                     turn.usage = _parse_token_usage(raw_usage)
+                turn.model = msg.get("model") or turn.model
                 for block in msg.get("content", []):
                     btype = block.get("type")
                     if btype == "thinking":
@@ -1996,6 +2008,7 @@ def _attach_opencode_child_sessions(
                 cost_usd=(
                     child_session.result.total_cost_usd if child_session.result else None
                 ),
+                model_usage=(child_session.result.model_usage if child_session.result else {}),
             )
             child_sids.add(child_sid)
 
@@ -2453,7 +2466,7 @@ def _format_active(total_ms: int, wait_ms: int, note: str = "with quota wait") -
 
 def _format_clock(ms: int) -> str:
     """Time of day (UTC, as the trace records it) of an epoch ms."""
-    return datetime.utcfromtimestamp(ms / 1000).strftime("%H:%M:%S") + "Z"
+    return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%H:%M:%S") + "Z"
 
 
 def _quota_wait_text(w: QuotaWait) -> str:
@@ -2927,6 +2940,238 @@ def print_session_stats(sessions: list[Session]) -> None:
             for line in _format_time_report(ta):
                 print(f"    {line}")
         print()
+
+
+# ---------------------------------------------------------------------------
+# Output: JSON summary (-m, <trace>_meta.json)
+# ---------------------------------------------------------------------------
+#
+# One small JSON document with the numbers of the session banner and the time
+# report, for scripts that collect results (the SVG is slow to open). Times
+# are in seconds. Per session:
+#   time      wall_s: wall clock; active_s: the wall clock without the quota
+#             waits (see _mark_quota_waits); the other cells as in the time
+#             report (llm_s, tool_s, ratios, main_idle_s, ...)
+#   tokens    totals over all agents: input (not from the cache), output
+#             (reasoning included), cache_read, cache_write (5-minute and
+#             1-hour parts); output_exact is false when the source has only
+#             partial output counts (a Claude session without a result)
+#   cost      reported_usd: what the provider or Claude Code reports;
+#             list_usd: the tokens at the list prices of _LIST_PRICES, for the
+#             models that table has (null when it has none of them), and
+#             unpriced_usd: the reported cost of the models it does not have
+#   models    the same token and cost cells per model
+# The top-level "total" sums the sessions.
+
+# List prices in USD per million tokens, for a cost that does not depend on
+# the account or plan that served a run. Claude Sonnet 5.5: the Claude API
+# list prices, the table that Claude Code itself uses for its cost (its
+# reported cost equals these prices times the tokens). DeepSeek V4.1 Flash
+# (model DeepSeek-V4.1-Flash-1017): the DeepSeek API off-peak prices, half of
+# the peak ones; DeepSeek has no cache-write price (input that is not a
+# cache hit is a cache miss), so a cache write is priced as input.
+_LIST_PRICES: dict[str, dict[str, float]] = {
+    "claude-sonnet-5-5": {"input": 2.0, "output": 10.0, "cache_read": 0.1,
+                          "cache_write_5m": 2.5, "cache_write_1h": 4.0},
+    "deepseek-v4.1-flash": {"input": 0.15, "output": 0.6, "cache_read": 0.003,
+                            "cache_write_5m": 0.15, "cache_write_1h": 0.15},
+}
+_TOKEN_KEYS = ("input", "output", "cache_read", "cache_write_5m", "cache_write_1h")
+# Other ids of the same snapshots.
+_PRICE_ALIASES = {"deepseek-v4.1-flash-1017": "deepseek-v4.1-flash"}
+
+
+def _price_key(model: str) -> Optional[str]:
+    """The _LIST_PRICES key of a model id, or None. Provider prefixes
+    (`opencode-go/`, `deepseek/`) and context suffixes (`[1m]`) do not change
+    the model."""
+    name = model.rsplit("/", 1)[-1].split("[", 1)[0].strip().lower()
+    name = _PRICE_ALIASES.get(name, name)
+    return name if name in _LIST_PRICES else None
+
+
+def _model_tokens(s: Session) -> tuple[dict[str, dict], bool]:
+    """Tokens and reported cost per model over every agent of the session,
+    and whether the output counts are exact.
+
+    Claude: the result's modelUsage (process-wide, exact). It does not split
+    the cache writes by lifetime; the per-response counts in the stream do.
+    The 1-hour writes are taken from the stream as they are: they come from
+    the main agent, whose responses are all in the stream (the stream can
+    miss some sub-agent responses, so a share would be wrong). A session
+    without a result: the stream's responses, whose output counts are
+    partial. OpenCode: each session's own
+    usage (the main session and every child session); a session known only
+    from its JSONL stream counts its steps under the model "unknown"."""
+    def entry() -> dict:
+        return {k: 0 for k in _TOKEN_KEYS} | {"reasoning": 0, "reported_usd": 0.0}
+
+    def add_usage(d: dict, u) -> None:
+        write_1h = getattr(u, "cache_creation_1h_tokens", 0)
+        d["input"] += u.input_tokens
+        d["output"] += u.output_tokens
+        d["cache_read"] += u.cache_read_tokens
+        d["cache_write_5m"] += u.cache_creation_tokens - write_1h
+        d["cache_write_1h"] += write_1h
+        d["reasoning"] += u.reasoning_tokens
+
+    models: dict[str, dict] = defaultdict(entry)
+    if s.agent_type == "claude":
+        streamed: dict[str, dict] = defaultdict(entry)
+        default = s.init.model if s.init else "unknown"
+        for sa_turns in [s.conversation] + [sa.conversation for sa in _iter_subagents(s.conversation)]:
+            for t in sa_turns:
+                if t.usage is not None:
+                    add_usage(streamed[t.model or default], t.usage)
+        if s.result is None:
+            return dict(streamed), False
+        for name, mu in s.result.model_usage.items():
+            d = models[name]
+            add_usage(d, mu)
+            st = streamed.get(name)
+            if st:
+                d["cache_write_1h"] = min(st["cache_write_1h"], mu.cache_creation_tokens)
+                d["cache_write_5m"] = mu.cache_creation_tokens - d["cache_write_1h"]
+            d["reported_usd"] += mu.cost_usd
+        return dict(models), True
+
+    def add_session(usage: dict, turns: list[Turn], cost: Optional[float]) -> None:
+        if usage:
+            for name, mu in usage.items():
+                add_usage(models[name], mu)
+                models[name]["reported_usd"] += mu.cost_usd
+            return
+        d = models["unknown"]
+        for t in turns:
+            if t.usage is not None:
+                add_usage(d, t.usage)
+        d["reported_usd"] += cost or 0.0
+
+    r = s.result
+    add_session(r.model_usage if r else {}, s.conversation, r.total_cost_usd if r else None)
+    for sa in _iter_subagents(s.conversation):
+        add_session(sa.model_usage, sa.conversation, sa.cost_usd)
+    return {k: v for k, v in models.items() if any(v[x] for x in _TOKEN_KEYS) or v["reported_usd"]}, True
+
+
+def _list_cost(model: str, tok: dict) -> Optional[float]:
+    key = _price_key(model)
+    if key is None:
+        return None
+    price = _LIST_PRICES[key]
+    return sum(tok[k] * price[k] for k in _TOKEN_KEYS) / 1e6
+
+
+def _session_summary(s: Session) -> dict:
+    """The JSON summary of one session (see the section comment)."""
+    def sec(ms: int) -> float:
+        return round(ms / 1000, 1)
+
+    models, exact = _model_tokens(s)
+    tokens = {k: sum(m[k] for m in models.values()) for k in _TOKEN_KEYS + ("reasoning",)}
+    tokens["cache_write"] = tokens["cache_write_5m"] + tokens["cache_write_1h"]
+    tokens["output_exact"] = exact
+    reported, sub_count = _session_total_cost(s)
+    list_usd: Optional[float] = None
+    unpriced = 0.0
+    per_model = {}
+    for name, m in sorted(models.items()):
+        cost = _list_cost(name, m) if exact else None
+        if cost is not None:
+            list_usd = (list_usd or 0.0) + cost
+        else:
+            unpriced += m["reported_usd"]
+        per_model[name] = {k: m[k] for k in _TOKEN_KEYS + ("reasoning",)} | {
+            "reported_usd": round(m["reported_usd"], 4),
+            "list_usd": None if cost is None else round(cost, 4),
+        }
+
+    ta = _time_attribution(s)
+    wall = s.wall_clock_ms
+    time_cells: dict = {
+        "wall_s": sec(wall),
+        "active_s": sec(wall - s.quota_wait_ms),
+        "quota_wait_s": sec(s.quota_wait_ms),
+        "process_wall_s": sec(s.process_wall_ms),
+        "stall_s": sec(_stall_gap_ms(s)),
+    }
+    if ta is not None:
+        work = ta.llm_ms + ta.tool_ms
+        time_cells |= {
+            "llm_s": sec(ta.llm_ms),
+            "tool_s": sec(ta.tool_ms),
+            "work_per_active": round(work / ta.wall_ms, 3),
+            "llm_concurrency_avg": round(ta.llm_ms / ta.llm_cov_ms, 3) if ta.llm_cov_ms else None,
+            "llm_concurrency_peak": ta.llm_peak,
+            "main_idle_s": sec(ta.main_idle_ms),
+            "wakes": ta.wakes,
+            "untimed_subagents": ta.untimed_subagents,
+            "overall_tok_per_s": round(1000 * ta.gen_tokens / ta.llm_ms, 1) if ta.gen_tokens else None,
+            "decode_tok_per_s": (round(1000 * ta.decode_tokens / ta.decode_ms, 1)
+                                 if ta.decode_ms and ta.decode_tokens else None),
+        }
+    time_cells["quota_waits"] = [
+        {"start": _format_clock(w.start_ms), "end": _format_clock(w.end_ms),
+         "reset": _format_clock(w.reset_ms) if w.reset_ms else None,
+         "window": w.window or None, "requests": w.requests, "agents": w.agents,
+         "held_s": sec(w.held_ms)}
+        for w in s.quota_waits
+    ]
+
+    subagents = list(_iter_subagents(s.conversation))
+    all_turns = len(s.conversation) + sum(len(sa.conversation) for sa in subagents)
+    r = s.result
+    return {
+        "stage": s.phase,
+        "agent": s.agent_type,
+        "source": s.data_source if s.agent_type == "opencode" else None,
+        "session_id": s.session_id,
+        "model": s.init.model if s.init else (next(iter(models), None)),
+        "claude_code_version": s.init.claude_code_version if s.init else None,
+        "ended": _session_ended(s),
+        "is_error": r.is_error if r else None,
+        "time": time_cells,
+        "turns": {"main": len(s.conversation), "all": all_turns},
+        "subagents": {
+            "count": len(subagents),
+            "progress_only": sum(1 for sa in subagents if sa.progress_only),
+            "stopped": sum(1 for sa in subagents if sa.stopped),
+            "frozen": sum(1 for tu in _iter_tool_uses(s.conversation) if tu.frozen),
+            "separately_billed": sub_count,
+        },
+        "compactions": len(s.compact_events) + sum(len(sa.compact_events) for sa in subagents),
+        "rounds": len(s.results) if s.agent_type == "claude" else None,
+        "tokens": tokens,
+        "cost": {
+            "reported_usd": round(reported, 4),
+            "list_usd": None if list_usd is None else round(list_usd, 4),
+            "unpriced_usd": round(unpriced, 4),
+        },
+        "models": per_model,
+    }
+
+
+def build_summary(path: str, sessions: list[Session]) -> dict:
+    """The JSON summary of a trace: one entry per session and their sums."""
+    items = [_session_summary(s) for s in sessions]
+    total: dict = {
+        k: round(sum(it["time"][k] for it in items), 1)
+        for k in ("wall_s", "active_s", "quota_wait_s")
+    }
+    for k in ("input", "output", "cache_read", "cache_write", "cache_write_5m", "cache_write_1h"):
+        total[k] = sum(it["tokens"][k] for it in items)
+    total["output_exact"] = all(it["tokens"]["output_exact"] for it in items)
+    total["reported_usd"] = round(sum(it["cost"]["reported_usd"] for it in items), 4)
+    listed = [it["cost"]["list_usd"] for it in items]
+    total["list_usd"] = (None if any(v is None for v in listed) or not listed
+                         else round(sum(listed), 4))
+    total["unpriced_usd"] = round(sum(it["cost"]["unpriced_usd"] for it in items), 4)
+    return {
+        "trace": os.path.basename(path),
+        "format": sessions[0].agent_type if sessions else None,
+        "sessions": items,
+        "total": total,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -4673,12 +4918,14 @@ def _write_atomic(path: str, content: str) -> None:
 if __name__ == "__main__":
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help"):
-        print("Usage: parse_trace.py <file> [-v] [-r] [-f] [--readable] [--visualize] [--file-io] [--format auto|claude|opencode]")
+        print("Usage: parse_trace.py <file> [-v] [-r] [-f] [-m] [--readable] [--visualize] [--file-io] [--meta] [--format auto|claude|opencode]")
         print("")
         print("  <file>          Path to the trace file to parse")
         print("  -v, --visualize Generate SVG timeline visualization")
         print("  -r, --readable  Generate human-readable text history")
         print("  -f, --file-io   Generate file I/O analysis JSON")
+        print("  -m, --meta      Generate <file>_meta.json, a small JSON summary (times, tokens,")
+        print("                  costs, turns, sub-agents, concurrency); written before the SVG")
         print("  --format        Force trace format: auto (default), claude, or opencode")
         print("")
         print("If no output flags are given, prints session statistics.")
@@ -4710,10 +4957,17 @@ if __name__ == "__main__":
     readable = "r" in flags or "--readable" in flags
     visualize = "v" in flags or "--visualize" in flags
     file_io = "f" in flags or "--file-io" in flags
+    meta = "m" in flags or "--meta" in flags
 
     sessions = parse_trace_file(path, fmt)
     detected = sessions[0].agent_type if sessions else "unknown"
     print(f"Detected format: {detected}")
+
+    # First: it is quick, and a live loop then has it before the slow SVG.
+    if meta:
+        out_path = path.rsplit(".", 1)[0] + "_meta.json"
+        _write_atomic(out_path, json.dumps(build_summary(path, sessions), indent=1) + "\n")
+        print(f"Written to {out_path}")
 
     if readable:
         out_path = path.rsplit(".", 1)[0] + "_readable.txt"
@@ -4735,5 +4989,5 @@ if __name__ == "__main__":
             json.dump(report, f, indent=2)
         print(f"Written to {out_path}")
 
-    if not readable and not visualize and not file_io:
+    if not readable and not visualize and not file_io and not meta:
         print_session_stats(sessions)
