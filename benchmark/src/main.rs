@@ -606,9 +606,6 @@ fn pipeline_overrides(
             effective_overrides.push("tools.verify_fix_agentic.fuzz=false".to_owned());
         }
     }
-    if opts.has(Stage::Quality) {
-        stage_overrides(&mut effective_overrides, "quality_agentic", Stage::Quality);
-    }
     if opts.has(Stage::Conform) {
         stage_overrides(&mut effective_overrides, "conform_agentic", Stage::Conform);
     }
@@ -682,7 +679,7 @@ fn benchmark_single_program(
     std::fs::create_dir_all(stage_manifest::meta_dir(&output_dir)).ok();
     let effective_overrides = pipeline_overrides(program_run, output_root_dir, &output_dir, opts);
 
-    // Run the stage pipeline (translate/verify/quality/conform, or the non-agentic
+    // Run the stage pipeline (translate/verify/conform, or the non-agentic
     // translators), starting from the C source or the snapshot.
     let translation_result =
         translate_c_directory_to_rust_project(program_run, &output_dir, &effective_overrides, opts);

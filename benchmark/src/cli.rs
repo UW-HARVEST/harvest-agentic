@@ -57,12 +57,12 @@ pub enum TestPart {
     about = "Runs benchmarks by translating C projects to Rust and validating them with test suites.\n\
              The agentic pipeline is stage-composable: --agentic[=STAGES] selects which stages run,\n\
              and INPUT_DIR is whatever the first selected stage consumes (a bench test-case root for\n\
-             translate; a previous run's output root for verify/quality/conform)."
+             translate; a previous run's output root for verify/conform)."
 )]
 pub struct Args {
     /// Input directory. Its meaning follows the first stage of the run:
     /// for translate (and the non-agentic modes) it is a bench test-case root;
-    /// for verify/quality/conform it is a previous run's output root, whose program
+    /// for verify/conform it is a previous run's output root, whose program
     /// directories are self-contained snapshots (see .harvest/). With --test
     /// it is the output to re-grade: an output root, or one program snapshot.
     pub input_dir: PathBuf,
@@ -107,11 +107,10 @@ pub struct Args {
     pub modular: bool,
 
     /// Run the agentic pipeline. The optional value selects the stages, in
-    /// pipeline order (aliases: t, v, q, c): `--agentic=translate` freezes a
+    /// pipeline order (aliases: t, v, c): `--agentic=translate` freezes a
     /// translator snapshot, `--agentic=verify` resumes from one,
-    /// `--agentic=quality` refactors toward safe, idiomatic Rust under the
-    /// verify stage's tests, `--agentic=conform` refines against the external
-    /// suite. Bare `--agentic` means translate,verify.
+    /// `--agentic=conform` refines against the external suite. Bare
+    /// `--agentic` means translate,verify.
     #[arg(
         long,
         conflicts_with = "modular",
@@ -392,23 +391,6 @@ mod tests {
     }
 
     #[test]
-    fn quality_stage_resumes() {
-        let args = parse(&["bench", "--agentic=q,v", "in", "out"]).unwrap();
-        assert_eq!(args.stages(), [Stage::Verify, Stage::Quality]);
-        args.validate_stages(&args.stages()).unwrap();
-        let args = parse(&[
-            "bench",
-            "--agentic=quality",
-            "--test-case",
-            "tc",
-            "in",
-            "out",
-        ])
-        .unwrap();
-        args.validate_stages(&args.stages()).unwrap();
-    }
-
-    #[test]
     fn space_separated_stage_value_is_rejected() {
         // require_equals: `--agentic verify` must not swallow a positional.
         let args = parse(&["bench", "--agentic", "in", "out"]).unwrap();
@@ -425,7 +407,7 @@ mod tests {
 
     #[test]
     fn tool_wishlist_requires_translate_or_verify_stage() {
-        for spec in ["--agentic=t", "--agentic=v", "--agentic=t,v,q"] {
+        for spec in ["--agentic=t", "--agentic=v", "--agentic=t,v,c"] {
             let args = parse(&["bench", spec, "--tool-wishlist", "in", "out"]).unwrap();
             args.validate_stages(&args.stages()).unwrap();
         }
@@ -510,7 +492,7 @@ mod tests {
             );
             check(&["bench", &stages, &baseline, "in", "out"]).unwrap();
             // Bare --agentic is translate,verify; no baseline has the later stages.
-            let all = check(&["bench", "--agentic=t,v,q,c", &baseline, "in", "out"]);
+            let all = check(&["bench", "--agentic=t,v,c", &baseline, "in", "out"]);
             assert!(all.unwrap_err().contains("baseline has no"));
             for option in [
                 &["--no-tab2rust"][..],
@@ -560,7 +542,7 @@ mod tests {
             args.validate_stages(&args.stages()).map(|()| args.dry_run)
         };
         assert_eq!(check(&["bench", "--agentic=t", "in", "out"]), Ok(false));
-        for stage in ["t", "v", "q", "c"] {
+        for stage in ["t", "v", "c"] {
             let stage = format!("--agentic={stage}");
             assert_eq!(
                 check(&["bench", &stage, "--dry-run", "in", "out"]),

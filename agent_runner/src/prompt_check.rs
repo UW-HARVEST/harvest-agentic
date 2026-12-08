@@ -151,7 +151,6 @@ impl Received {
 pub const METHOD_WORDS: &[&str] = &[
     "plan.md",
     "hypothes",
-    "quality.md",
     "conform.md",
     "state file",
     "plan file",

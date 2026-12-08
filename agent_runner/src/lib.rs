@@ -37,7 +37,6 @@ pub use toolchain::{RustToolchainContext, detect_rust_toolchain_context, locate_
 pub enum AgentPhase {
     Translate,
     Verify,
-    Quality,
     /// Third-stage refinement: an already-translated project is given the
     /// external test suite (gtest / tractor vectors) and refined until every
     /// external test passes. Runs standalone, decoupled from translate/verify.
@@ -49,7 +48,6 @@ impl AgentPhase {
         match self {
             AgentPhase::Translate => "translation",
             AgentPhase::Verify => "verification",
-            AgentPhase::Quality => "quality",
             AgentPhase::Conform => "conformance",
         }
     }
@@ -58,7 +56,6 @@ impl AgentPhase {
         match self {
             AgentPhase::Translate => "translation.log",
             AgentPhase::Verify => "verify.log",
-            AgentPhase::Quality => "quality.log",
             AgentPhase::Conform => "conform.log",
         }
     }
@@ -68,7 +65,6 @@ impl AgentPhase {
         match self {
             AgentPhase::Translate => "translate",
             AgentPhase::Verify => "verify",
-            AgentPhase::Quality => "quality",
             AgentPhase::Conform => "conform",
         }
     }
@@ -80,7 +76,6 @@ impl AgentPhase {
         let state: &[&str] = match self {
             AgentPhase::Translate => &["PLAN.md"],
             AgentPhase::Verify => &["PLAN.md", "VERIFY.md"],
-            AgentPhase::Quality => &["QUALITY.md"],
             AgentPhase::Conform => &["CONFORM.md"],
         };
         let rules = [

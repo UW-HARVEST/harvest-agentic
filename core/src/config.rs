@@ -16,15 +16,12 @@ pub enum AgentKind {
 }
 
 /// One agentic pipeline stage. Stages compose in pipeline order
-/// (translate < verify < quality < conform); a run executes an ordered subset.
+/// (translate < verify < conform); a run executes an ordered subset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Stage {
     Translate,
     Verify,
-    /// Safety and idiomaticity refactoring of a translated crate, guarded by the regression tests
-    /// of the verify stage when the crate has them.
-    Quality,
     Conform,
 }
 
@@ -33,7 +30,6 @@ impl fmt::Display for Stage {
         match self {
             Stage::Translate => write!(f, "translate"),
             Stage::Verify => write!(f, "verify"),
-            Stage::Quality => write!(f, "quality"),
             Stage::Conform => write!(f, "conform"),
         }
     }
@@ -70,10 +66,9 @@ impl FromStr for Stage {
         match s.to_lowercase().as_str() {
             "translate" | "t" => Ok(Stage::Translate),
             "verify" | "v" => Ok(Stage::Verify),
-            "quality" | "q" => Ok(Stage::Quality),
             "conform" | "c" => Ok(Stage::Conform),
             other => Err(format!(
-                "unknown stage: {other} (expected: translate/t, verify/v, quality/q, conform/c)"
+                "unknown stage: {other} (expected: translate/t, verify/v, conform/c)"
             )),
         }
     }
@@ -108,12 +103,7 @@ impl Profile {
     /// The stages that a run with this profile can have.
     pub fn stages(self) -> &'static [Stage] {
         match self {
-            Profile::Harvest => &[
-                Stage::Translate,
-                Stage::Verify,
-                Stage::Quality,
-                Stage::Conform,
-            ],
+            Profile::Harvest => &[Stage::Translate, Stage::Verify, Stage::Conform],
             Profile::Actor => &[Stage::Translate, Stage::Verify],
             Profile::Vanilla | Profile::C2rust => &[Stage::Translate],
         }
@@ -397,7 +387,7 @@ mod tests {
 
     #[test]
     fn profile_names_and_stage_rules() {
-        use Stage::{Conform, Quality, Translate, Verify};
+        use Stage::{Conform, Translate, Verify};
         assert_eq!(Profile::default(), Profile::Harvest);
         for profile in Profile::BASELINES.into_iter().chain([Profile::Harvest]) {
             assert_eq!(profile.to_string().parse::<Profile>(), Ok(profile));
@@ -411,7 +401,7 @@ mod tests {
         // HARVEST has every stage, and also the non-agentic translators.
         Profile::Harvest.check_stages(&[]).unwrap();
         Profile::Harvest
-            .check_stages(&[Translate, Verify, Quality, Conform])
+            .check_stages(&[Translate, Verify, Conform])
             .unwrap();
         Profile::Actor.check_stages(&[Translate, Verify]).unwrap();
         Profile::Actor.check_stages(&[Verify]).unwrap();
@@ -426,9 +416,7 @@ mod tests {
                 )
             );
         }
-        for stage in [Quality, Conform] {
-            assert!(Profile::Actor.check_stages(&[stage]).is_err());
-        }
+        assert!(Profile::Actor.check_stages(&[Conform]).is_err());
         let err = Profile::Vanilla.check_stages(&[]).unwrap_err();
         assert!(err.contains("--agentic"), "{err}");
     }

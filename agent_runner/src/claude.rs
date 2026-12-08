@@ -451,14 +451,6 @@ mod tests {
             )
         );
         assert_eq!(
-            compaction_hint(AgentPhase::Quality),
-            format!(
-                "After any context compaction, the main agent of the stage MUST first read \
-                 inputs/prompts/main_agent.md, inputs/prompts/quality/main.md and \
-                 QUALITY.md.{subagent}"
-            )
-        );
-        assert_eq!(
             compaction_hint(AgentPhase::Conform),
             format!(
                 "After any context compaction, the main agent of the stage MUST first read \
