@@ -16,14 +16,15 @@ target has and that define no exported symbol). Of the files that only an execut
 only a file that defines an exported symbol goes to a unit.
 
 - When one scout explored all of the code, send one designer, with the unit `all`.
-- Otherwise, divide the design into units by the file groups and the dependency order of the
-  scout replies, and record the units and their order in "Notes for future-me". Give each C file
-  to one unit. Make each unit small enough for the limits of one designer (step 0.1): split a
-  large file group into several units. Send at the same time only designers whose units do not
-  use the types of each other (for example bundled libraries, leaf modules). Send a designer that
-  builds on other units after their design files exist. Send last the designer for the types and
-  the interfaces that use the types of several groups (global state, the interfaces between
-  modules).
+- Otherwise, divide the design into units by the file groups and the dependency order of the scout
+  replies, and record the units and their order in "Notes for future-me". First find which file
+  groups really use the types of each other, then divide the units so that many designers can work
+  at the same time. Give each C file to one unit. Make each unit small enough for the limits of
+  one designer (step 0.1): split a large file group into several units. Send at the same time only
+  designers whose units do not use the types of each other (for example bundled libraries, leaf
+  modules). Send a designer that builds on other units after their design files exist. Send last
+  the designer for the types and the interfaces that use the types of several groups (global
+  state, the interfaces between modules).
 
 Give each designer this prompt:
 

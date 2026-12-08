@@ -1,6 +1,6 @@
 # Resources of the run
 
-The only resource limit is in `inputs/prompts/run.md`. No other resource has a limit. You could use unlimited resources:
+The only resource limit is in `inputs/prompts/run.md`. It limits the memory of the commands that the agents run, not the number of sub-agents. No other resource has a limit. You could use unlimited resources:
 
 - Time: tens of hours or days are normal.
 - Tokens and quota: the user provides unlimited tokens, waiting for quota reset is automatically handled by the framework.
