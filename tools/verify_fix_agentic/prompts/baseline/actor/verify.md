@@ -41,6 +41,15 @@ Your task:
    always load the Rust .so via libloading and call its exported symbols,
    exactly as an external caller would. This tests the `#[no_mangle]`
    export wrappers too.
+
+   Your tests find the artifacts of the default configuration through environment
+   variables. When a variable is not set, a test uses the default path:
+   - `C_LIB_PATH`: the C shared library (default: in `scratch/build/`).
+   - `RUST_LIB_PATH`: the Rust shared library (default: `target/release/lib<name>.so`).
+   - For a program with an executable, `C_BIN_PATH` and `RUST_BIN_PATH` (default: the C
+     executable in `scratch/build/` and the Rust executable in `target/release/`).
+
+   `cargo test --release` runs all the tests.
 5. Start with the lowest-level functions and work upward to higher-level ones.
    Look at the C headers to identify the public API and function call hierarchy.
 6. For each function: create test inputs, call both C and Rust via their .so

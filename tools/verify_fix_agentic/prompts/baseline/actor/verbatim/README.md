@@ -16,3 +16,6 @@ the same name in the parent directory. `diff -r . ..` shows each difference:
 - `CMAKE_BUILD_FLAGS` is removed. The framework of ACTOR put the CMake flags of the graded
   configuration there, and nothing for a case without flags. Here no arm is told the graded
   configuration.
+- Step 4 tells how the tests find the C and Rust artifacts (environment variables with default
+  paths) and that `cargo test --release` runs all the tests. With this interface, a tool outside
+  the run can run the same tests again against other builds.
