@@ -1,9 +1,20 @@
 use std::{
     fs::{create_dir, metadata, read_dir, remove_dir_all, remove_file},
     io::{self, ErrorKind::NotFound},
-    path::Path,
+    path::{Path, PathBuf},
 };
 use thiserror::Error;
+
+/// The directory for large temporary files: `$TMPDIR` when it names a directory, else
+/// `/var/tmp`. This is systemd's "temporary-large" path (`systemd-path temporary-large`).
+/// `/tmp` is often a small tmpfs in memory with a per-user quota; `/var/tmp` is on disk.
+/// systemd-tmpfiles removes entries of `/var/tmp` that are unused for 30 days.
+pub fn large_temp_dir() -> PathBuf {
+    match std::env::var_os("TMPDIR").map(PathBuf::from) {
+        Some(dir) if dir.is_absolute() && dir.is_dir() => dir,
+        _ => PathBuf::from("/var/tmp"),
+    }
+}
 
 /// Sets up an empty, writable directory at the given path. Used to create the output directory and
 /// diagnostics directory (if specified on the command line). If the directory:

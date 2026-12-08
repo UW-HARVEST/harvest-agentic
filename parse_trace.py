@@ -2021,7 +2021,12 @@ def _export_opencode_session_live(session_id: str, timeout_s: int = 30) -> Optio
     is captured through a pipe. Mirror the Rust-side workaround: redirect stdout
     to a temporary file, then read that file.
     """
-    with tempfile.NamedTemporaryFile(prefix="opencode-export-", suffix=".json") as tmp:
+    # Large temporary file: $TMPDIR when it names a directory, else /var/tmp (on disk), as in
+    # the framework. /tmp is often a small tmpfs with a per-user quota.
+    tmpdir = os.environ.get("TMPDIR", "")
+    if not (os.path.isabs(tmpdir) and os.path.isdir(tmpdir)):
+        tmpdir = "/var/tmp"
+    with tempfile.NamedTemporaryFile(prefix="opencode-export-", suffix=".json", dir=tmpdir) as tmp:
         try:
             result = subprocess.run(
                 ["opencode", "export", session_id],

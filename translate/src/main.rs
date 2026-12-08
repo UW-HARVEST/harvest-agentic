@@ -2,7 +2,7 @@ use clap::Parser;
 use harvest_core::utils::empty_writable_dir;
 use harvest_translate::cli::{Args, initialize};
 use harvest_translate::transpile;
-use harvest_translate::util::set_user_only_umask;
+use harvest_translate::util::{set_large_temp_dir, set_user_only_umask};
 use std::sync::Arc;
 
 fn main() {
@@ -14,6 +14,8 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     set_user_only_umask();
+    // Safety: the process has not started a thread yet.
+    unsafe { set_large_temp_dir() };
     let args: Arc<Args> = Args::parse().into();
     harvest_translate::cli::check_profile_override(args.baseline, &args.config)?;
     harvest_translate::cli::check_no_dry_run_key(&args.config)?;

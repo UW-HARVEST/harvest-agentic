@@ -208,7 +208,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn a_module_beside_the_sandbox_script_does_not_run() {
-        let root = crate::case_dir::large_temp_dir();
+        let root = harvest_core::utils::large_temp_dir();
         let case = tempfile::tempdir_in(&root).unwrap();
         let other = tempfile::tempdir_in(&root).unwrap();
         // The script imports ctypes. This one would run with the rights of the framework.
@@ -232,7 +232,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn the_shell_puts_a_command_in_the_slice_of_its_run() {
-        let root = crate::case_dir::large_temp_dir();
+        let root = harvest_core::utils::large_temp_dir();
         let case = tempfile::Builder::new()
             .prefix(".a-b.c")
             .tempdir_in(&root)
@@ -262,7 +262,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn sandbox_allows_the_case_directory_and_nothing_else_of_the_host() {
-        let root = crate::case_dir::large_temp_dir();
+        let root = harvest_core::utils::large_temp_dir();
         let case = tempfile::tempdir_in(&root).unwrap();
         let probe = sandboxed(case.path(), "--probe");
         if String::from_utf8_lossy(&probe.stdout).trim() == "0" {

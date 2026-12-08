@@ -32,6 +32,7 @@ use harvest_core::fs::{
     RawDir, ReferenceGuard, collect_symlinks, remove_hidden_entries, remove_worktree_dir,
 };
 use harvest_core::stage_manifest::{BUILD_DIR, C_SOURCE_DIR};
+use harvest_core::utils::large_temp_dir;
 use tracing::{info, warn};
 
 pub const WORKSPACE: &str = "workspace";
@@ -285,17 +286,6 @@ fn create_areas(root: &Path) -> io::Result<()> {
         fs::create_dir(root.join(area))?;
     }
     fs::DirBuilder::new().mode(0o700).create(root.join(TMP))
-}
-
-/// The directory for large temporary files: `$TMPDIR` when it names a directory, else
-/// `/var/tmp`. This is systemd's "temporary-large" path (`systemd-path temporary-large`).
-/// `/tmp` is often a small tmpfs in memory with a per-user quota; `/var/tmp` is on disk.
-/// systemd-tmpfiles removes entries of `/var/tmp` that are unused for 30 days.
-pub fn large_temp_dir() -> PathBuf {
-    match std::env::var_os("TMPDIR").map(PathBuf::from) {
-        Some(dir) if dir.is_absolute() && dir.is_dir() => dir,
-        _ => PathBuf::from("/var/tmp"),
-    }
 }
 
 /// The space that an unprivileged user can use in the file system of `path`. A per-user quota

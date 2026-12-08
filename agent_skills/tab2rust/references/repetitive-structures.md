@@ -42,7 +42,7 @@ gives the procedure and some templates.
    count. Do not compare by eye.
 6. **Translate the odd items by hand**, if there are only a few.
 
-Keep the scripts out of the crate, for example in `/tmp` or in a `tools/`
+Keep the scripts out of the crate, for example in `scratch/` or in a `tools/`
 directory that the build does not use.
 
 ## Values from the compiled C

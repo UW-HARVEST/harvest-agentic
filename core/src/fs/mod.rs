@@ -35,7 +35,7 @@ use std::io::{self, ErrorKind};
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use tempfile::{TempDir, tempdir};
+use tempfile::TempDir;
 use thiserror::Error;
 
 pub use dir::{Dir, DirEntry, ResolvedEntry};
@@ -274,7 +274,7 @@ impl DiagnosticsDir {
         // is probably the most compatible representation.
         let (path, tempdir) = match path {
             None => {
-                let tempdir = tempdir()?;
+                let tempdir = tempfile::Builder::new().tempdir_in(crate::utils::large_temp_dir())?;
                 (canonicalize(tempdir.path())?, Some(tempdir))
             }
             Some(path) => {
@@ -728,6 +728,7 @@ mod test_util {
 mod tests {
     use super::*;
     use std::fs::{create_dir, read, write};
+    use tempfile::tempdir;
 
     /// Warning: If this test fails, check your /tmp. There's probably a bunch of leftover
     /// temporary directories there that you will need to manually delete. Sorry.

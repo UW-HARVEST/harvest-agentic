@@ -187,6 +187,11 @@ fn sorted_entries(dir: &Path) -> HarvestResult<Vec<PathBuf>> {
     Ok(entries)
 }
 
+/// Where a vector runs: `/tmp`, not `TMPDIR`. A tested program such as SQLite syncs its files,
+/// which on a tmpfs costs nothing and on a disk can make a vector 20-80 times slower, past its
+/// timeout.
+const RUN_DIR_PARENT: &str = "/tmp";
+
 /// Prepares a fresh working directory for one vector, as the Test-Corpus runner does: a
 /// directory vector's `setup` script runs first, with `DEFAULT_RUN_DIR` (the fresh directory),
 /// `WORKING_DIR_FILE` (where it may write another directory to run in) and, when the vector has
@@ -196,7 +201,7 @@ pub fn prepare_run_dir(
     vectors_dir: &Path,
     test_case: &TestCase,
 ) -> HarvestResult<(tempfile::TempDir, PathBuf)> {
-    let run_dir = tempfile::tempdir()?;
+    let run_dir = tempfile::tempdir_in(RUN_DIR_PARENT)?;
     let run_path = run_dir.path().to_path_buf();
     // The script runs in the fresh directory: a relative path would not resolve there.
     let vector = std::path::absolute(vectors_dir.join(&test_case.filename))?;
@@ -212,7 +217,7 @@ pub fn prepare_run_dir(
         .and_then(|line| line.strip_prefix("#!"))
         .ok_or_else(|| format!("{} has no #! line", setup.display()))?
         .split_whitespace();
-    let working_dir_file = tempfile::NamedTempFile::new()?;
+    let working_dir_file = tempfile::NamedTempFile::new_in(RUN_DIR_PARENT)?;
     let mut cmd = Command::new(interpreter.next().unwrap_or("/bin/sh"));
     cmd.args(interpreter)
         .arg(&setup)

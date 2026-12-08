@@ -25,7 +25,10 @@ use harvest_core::config::{AgentKind, Profile, Stage};
 use harvest_core::stage_manifest::{self, RunRecord, StageManifest};
 use harvest_core::utils::get_version;
 use harvest_core::HarvestIR;
-use harvest_translate::{transpile, util::set_user_only_umask};
+use harvest_translate::{
+    transpile,
+    util::{set_large_temp_dir, set_user_only_umask},
+};
 use regex::Regex;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -862,6 +865,8 @@ fn dry_run_all(
 
 fn main() -> HarvestResult<()> {
     set_user_only_umask();
+    // Safety: the process has not started a thread yet.
+    unsafe { set_large_temp_dir() };
     let args = Args::parse();
     // Check the arguments before anything is created on disk: an invalid command leaves no
     // output directory and no output.log behind.

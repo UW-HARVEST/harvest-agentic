@@ -95,7 +95,7 @@ fn extract_session_ids_from_log(log_path: &Path) -> Vec<String> {
 /// piped, but works correctly when redirected to a file.  We work around this
 /// by redirecting stdout to a temp file instead of capturing it via pipe.
 fn export_opencode_session(session_id: &str) -> Result<String, Box<dyn std::error::Error>> {
-    let tmp = tempfile::NamedTempFile::new()?;
+    let tmp = tempfile::NamedTempFile::new_in(harvest_core::utils::large_temp_dir())?;
     let status = Command::new("opencode")
         .args(["export", session_id])
         .stdout(std::fs::File::create(tmp.path())?)

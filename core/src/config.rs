@@ -212,7 +212,8 @@ pub struct Config {
     pub output: PathBuf,
 
     /// Path to the diagnostics directory, if you want diagnostics output. If you do not specify a
-    /// diagnostics path, a temporary directory will be created (so that working directories can be
+    /// diagnostics path, a temporary directory will be created in
+    /// [`large_temp_dir`](crate::utils::large_temp_dir) (so that working directories can be
     /// created for tools) and cleaned up when translate completes.
     pub diagnostics_dir: Option<PathBuf>,
 
