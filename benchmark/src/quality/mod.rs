@@ -18,6 +18,7 @@ pub mod source;
 mod strip;
 
 use clippy::ClippyReport;
+use harvest_core::stage_manifest::c_source_dir;
 use safety::SafetyReport;
 use serde::Serialize;
 use std::path::Path;
@@ -101,19 +102,42 @@ pub struct QualityReport {
     pub schema_version: u32,
     /// `rustc --version` the measurement compiled with.
     pub rustc: Option<String>,
+    /// Code lines of the C sources and headers that the snapshot translated
+    /// (`.harvest/c_src`), as cloc counts them (see
+    /// [`harvest_bench::c_code_lines`]): the denominator of the
+    /// per-1000-lines rates, the same for every translation of one C source.
+    /// None when the snapshot has no C source or cloc is not available.
+    pub c_code_lines: Option<usize>,
+    /// The program that counted `c_code_lines` and its version, for example
+    /// `cloc 2.06`.
+    pub c_code_lines_counter: Option<String>,
     /// Lines carrying code in the files the library, binaries and build
-    /// script compile, each file once (comments and blank lines excluded):
-    /// the denominator of the per-1000-lines rates.
+    /// script compile, each file once (comments and blank lines excluded).
     pub rust_code_lines: usize,
     pub safety: Outcome<SafetyReport>,
     pub clippy: Outcome<ClippyReport>,
 }
 
 impl QualityReport {
-    /// `count` per 1000 code lines.
-    pub fn per_kloc(&self, count: usize) -> Option<f64> {
-        (self.rust_code_lines > 0).then(|| count as f64 * 1000.0 / self.rust_code_lines as f64)
+    /// `count` per 1000 C code lines; None without a C count.
+    pub fn per_1000_c_lines(&self, count: usize) -> Option<f64> {
+        per_1000_lines(count, self.c_code_lines?)
     }
+
+    /// Rust code lines divided by C code lines; None without a C count.
+    pub fn rust_lines_per_c_line(&self) -> Option<f64> {
+        ratio(self.rust_code_lines, self.c_code_lines?)
+    }
+}
+
+/// `count` per 1000 of `lines`; None when there are no lines.
+fn per_1000_lines(count: usize, lines: usize) -> Option<f64> {
+    ratio(count, lines).map(|per_line| per_line * 1000.0)
+}
+
+/// `count / lines`; None when there are no lines.
+fn ratio(count: usize, lines: usize) -> Option<f64> {
+    (lines > 0).then(|| count as f64 / lines as f64)
 }
 
 /// Measures the package of the snapshot program directory `program_dir`.
@@ -144,13 +168,27 @@ pub fn measure(program_dir: &Path) -> QualityReport {
             }
         }
     };
+    let c_code_lines = count_c_code_lines(program_dir);
     QualityReport {
-        schema_version: 3,
+        schema_version: 4,
         rustc: scratch::rustc_version(program_dir),
+        c_code_lines: c_code_lines.as_ref().map(|c| c.count),
+        c_code_lines_counter: c_code_lines.map(|c| c.counter),
         rust_code_lines,
         safety: safety.into(),
         clippy: clippy.into(),
     }
+}
+
+/// The C code lines of the C source the snapshot carries, counted by cloc.
+/// Without a C source or without cloc there is no count; the reason is
+/// logged.
+fn count_c_code_lines(program_dir: &Path) -> Option<harvest_bench::CCodeLines> {
+    harvest_bench::c_code_lines(&c_source_dir(program_dir))
+        .inspect_err(|e| {
+            log::warn!("  C code lines not counted, so no rates per 1000 C code lines: {e}")
+        })
+        .ok()
 }
 
 /// The scratch area and the untouched copy of the package every
@@ -204,20 +242,26 @@ mod tests {
     }
 
     #[test]
-    fn rates_are_per_thousand_code_lines() {
+    fn rates_are_per_thousand_c_code_lines() {
         let r = QualityReport {
-            schema_version: 3,
+            schema_version: 4,
             rustc: None,
-            rust_code_lines: 2000,
+            c_code_lines: Some(2000),
+            c_code_lines_counter: None,
+            rust_code_lines: 3000,
             safety: Outcome::NotRun { reason: "x".into() },
             clippy: Outcome::NotRun { reason: "x".into() },
         };
-        assert_eq!(r.per_kloc(500), Some(250.0));
-        let empty = QualityReport {
-            rust_code_lines: 0,
-            ..r
-        };
-        assert_eq!(empty.per_kloc(5), None);
+        assert_eq!(r.per_1000_c_lines(500), Some(250.0));
+        assert_eq!(r.rust_lines_per_c_line(), Some(1.5));
+        for c_code_lines in [None, Some(0)] {
+            let no_c = QualityReport {
+                c_code_lines,
+                ..r.clone()
+            };
+            assert_eq!(no_c.per_1000_c_lines(5), None);
+            assert_eq!(no_c.rust_lines_per_c_line(), None);
+        }
     }
 
     #[test]

@@ -66,14 +66,14 @@ def summary_text(t, rows):
         '# qscan summary', '',
         f"- Rust code lines: {t['code_lines']}; functions: {t['functions']} "
         f"({t['exported_functions']} exported, {t['unsafe_functions']} `unsafe fn`)",
-        f"- Unsafe operations: {t['unsafe_ops']} ({t['unsafe_ops_per_kloc']} per 1000 lines); "
+        f"- Unsafe operations: {t['unsafe_ops']} ({t['unsafe_ops_per_1000_rust_lines']} per 1000 Rust code lines); "
         f"in exported functions {t['unsafe_ops_exported']}, internal {t['unsafe_ops_internal']}, "
         f"outside functions {t['unsafe_ops_outside_fn']}; by kind: {kinds}",
         f"- `unsafe {{}}` blocks: {t['unsafe_blocks']}; share of function lines in fully safe functions: "
         f"{100 * t['safe_function_share']:.1f}%",
         f"- Suspected pseudo-safe functions (safe signature, raw pointer parameter used in an unsafe block): "
         f"{t['pseudo_safe_functions']}",
-        f"- Lints (allows ignored): DARPA groups {t['darpa_lints']} ({t['darpa_lints_per_kloc']} per 1000 lines), "
+        f"- Lints (allows ignored): DARPA groups {t['darpa_lints']} ({t['darpa_lints_per_1000_rust_lines']} per 1000 Rust code lines), "
         f"rustc warnings {t['rustc_warnings']}, extra C-style lints {t['extra_lints']}; by group: {groups}",
         f"- `missing_safety_doc` lints (an `unsafe fn` without `# Safety` docs): {t['lints_by_name'].get('missing_safety_doc', 0)}; "
         f"`# Safety` texts shared by more than 3 functions (boilerplate): {sum(n for n, _ in t.get('repeated_safety_docs', []))}",
