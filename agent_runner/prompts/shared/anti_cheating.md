@@ -1,5 +1,8 @@
 # Anti-cheating rules
 
+After the run, a large external test suite with high coverage evaluates the result. Every
+shortcut, omission or imitation will be found.
+
 - The library and the program that `cargo build --release` makes must not contain compiled C
   code. They must not link compiled C code, other than external libraries: the libraries that
   the C code links and whose source is not in `inputs/c_src`.
