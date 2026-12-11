@@ -16,7 +16,7 @@ pub(crate) fn load_registry(
 ) -> Result<(RegistryLimits, Vec<ModelEffort>), Box<dyn std::error::Error>> {
     let mut efforts = Vec::new();
     let mut load = |model: &str| -> Result<ModelLimits, Box<dyn std::error::Error>> {
-        let (limits, entry) = load_opencode_model(model)?;
+        let (limits, entry) = load_opencode_model(model, run_opencode_models)?;
         efforts.extend(model_effort(model, &entry, invocation.effort));
         Ok(limits)
     };
@@ -46,42 +46,46 @@ pub(crate) fn output_cap(limits: &RegistryLimits) -> Option<u64> {
 /// The limits of `model` and its registry entry.
 fn load_opencode_model(
     model: &str,
+    list_models: impl Fn(Option<&str>) -> Result<String, Box<dyn std::error::Error>>,
 ) -> Result<(ModelLimits, serde_json::Value), Box<dyn std::error::Error>> {
-    let (provider, metadata_id) = parse_opencode_model(model)?;
-    let provider_output = run_opencode_models(Some(&provider))?;
-    if let Some(found) = extract_model_from_output(&provider_output, &provider, &metadata_id) {
-        info!(
-            "Resolved OpenCode model limits from provider listing (provider={provider}, id={metadata_id}): context={}, output={:?}",
-            found.0.context, found.0.output,
-        );
-        return Ok(found);
+    let (provider, id) = parse_opencode_model(model)?;
+    let mut resolved = None;
+    for (listing, filter) in [("provider", Some(provider.as_str())), ("global", None)] {
+        let output = match list_models(filter) {
+            Ok(output) => output,
+            Err(_) if resolved.is_some() => break,
+            Err(error) => return Err(error),
+        };
+        if let Some(entry) = extract_model_from_output(&output, &provider, &id) {
+            resolved = Some((entry, listing, id.as_str()));
+            break;
+        }
+        // Some registry IDs include a suffix such as `:free`. Use the base ID only
+        // as a fallback for routing hints such as `:floor` without their own entry.
+        if resolved.is_none()
+            && let Some((base_id, _)) = id.split_once(':')
+        {
+            resolved = extract_model_from_output(&output, &provider, base_id)
+                .map(|entry| (entry, listing, base_id));
+        }
     }
 
-    let all_output = run_opencode_models(None)?;
-    if let Some(found) = extract_model_from_output(&all_output, &provider, &metadata_id) {
-        info!(
-            "Resolved OpenCode model limits from global listing (provider={provider}, id={metadata_id}): context={}, output={:?}",
-            found.0.context, found.0.output,
-        );
-        return Ok(found);
-    }
-
-    Err(format!(
+    let (entry, listing, metadata_id) = resolved.ok_or_else(|| format!(
         "OpenCode model metadata not found for {model}; run `opencode models --verbose` and verify the model exists with a limit.context field"
-    ).into())
+    ))?;
+    info!(
+        "Resolved OpenCode model limits from {listing} listing (provider={provider}, id={metadata_id}): context={}, output={:?}",
+        entry.0.context, entry.0.output,
+    );
+    Ok(entry)
 }
 
 pub(super) fn parse_opencode_model(
     model: &str,
 ) -> Result<(String, String), Box<dyn std::error::Error>> {
-    // Split "provider/id" or "provider/id:suffix"
-    // The colon suffix (e.g. ":floor") is a provider-specific routing hint
-    // that must be passed to OpenCode as-is, but stripped when matching
-    // model metadata (limit.context etc.) from the registry.
     match model.split_once('/') {
-        Some((provider, raw_id)) if !provider.is_empty() && !raw_id.is_empty() => {
-            let metadata_id = raw_id.split_once(':').map(|(id, _)| id).unwrap_or(raw_id);
-            Ok((provider.to_string(), metadata_id.to_string()))
+        Some((provider, id)) if !provider.is_empty() && !id.is_empty() => {
+            Ok((provider.to_string(), id.to_string()))
         }
         _ => Err(format!("OpenCode model must be in provider/model format, got: {model}").into()),
     }
@@ -275,6 +279,37 @@ mod tests {
         assert!(
             extract_model_limits_from_output(sample, "other-provider", "mimo-v2.5-pro").is_none()
         );
+    }
+
+    #[test]
+    fn registry_prefers_the_full_model_id_over_a_base_id() {
+        let base =
+            r#"{"id":"meta/muse-ember-1.1","providerID":"openrouter","limit":{"context":8192}}"#;
+        let free = r#"{"id":"meta/muse-ember-1.1:free","providerID":"openrouter","limit":{"context":1048576,"output":524288}}"#;
+        let (actual, _) = load_opencode_model("openrouter/meta/muse-ember-1.1:free", |filter| {
+            Ok(match filter {
+                Some("openrouter") => base.to_owned(),
+                None => free.to_owned(),
+                Some(other) => panic!("unexpected provider: {other}"),
+            })
+        })
+        .unwrap();
+        assert_eq!(actual, limits(1_048_576, Some(524_288)));
+    }
+
+    #[test]
+    fn registry_falls_back_to_the_base_id_for_a_routing_hint() {
+        let base = r#"{"id":"meta/muse-ember","providerID":"openrouter","limit":{"context":8192}}"#;
+        let (actual, _) = load_opencode_model("openrouter/meta/muse-ember:floor", |filter| {
+            Ok(if filter == Some("openrouter") {
+                base
+            } else {
+                ""
+            }
+            .to_owned())
+        })
+        .unwrap();
+        assert_eq!(actual, limits(8192, None));
     }
 
     #[test]

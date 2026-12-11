@@ -21,12 +21,13 @@ Pipeline:
      ToolUse, where ToolUse.subagent nests a sub-agent's own Turns.
   2. Name each root session's stage and get its process wall time from the
      agent_runner "Invoking … agent" markers.
-  3. Render from the IR: session statistics (default), readable transcript
-     (-r), SVG timeline (-v), per-file I/O report (-f).
+  3. Render from the IR: a chunked HTML timeline by default, SVG timeline
+     (--svg), readable transcript (-r), or per-file I/O report (-f).
 
 Usage:
-    python3 parse_trace.py trace.txt              # print statistics
-    python3 parse_trace.py trace.txt -vr          # SVG + readable transcript
+    python3 parse_trace.py trace.txt              # HTML timeline + statistics
+    python3 parse_trace.py trace.txt -vr          # HTML + readable transcript
+    python3 parse_trace.py trace.txt --svg        # standalone SVG timeline
     python3 parse_trace.py trace.txt --format claude
 """
 
@@ -2026,8 +2027,8 @@ def _export_opencode_session_live(session_id: str, timeout_s: int = 30) -> Optio
     tmpdir = os.environ.get("TMPDIR", "")
     if not (os.path.isabs(tmpdir) and os.path.isdir(tmpdir)):
         tmpdir = "/var/tmp"
-    with tempfile.NamedTemporaryFile(prefix="opencode-export-", suffix=".json", dir=tmpdir) as tmp:
-        try:
+    try:
+        with tempfile.NamedTemporaryFile(prefix="opencode-export-", suffix=".json", dir=tmpdir) as tmp:
             result = subprocess.run(
                 ["opencode", "export", session_id],
                 stdout=tmp,
@@ -2035,15 +2036,12 @@ def _export_opencode_session_live(session_id: str, timeout_s: int = 30) -> Optio
                 timeout=timeout_s,
                 check=False,
             )
-        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-            return None
-
-        if result.returncode != 0:
-            return None
-
-        tmp.flush()
-        tmp.seek(0)
-        data = tmp.read().decode("utf-8", errors="replace")
+            if result.returncode != 0:
+                return None
+            tmp.seek(0)
+            data = tmp.read().decode("utf-8", errors="replace")
+    except (subprocess.TimeoutExpired, OSError):
+        return None
 
     if not data.strip():
         return None
@@ -4654,10 +4652,34 @@ def _quota_tag_svg(x: float, y: float, text: str, tip: str, font_size: int = 10)
     )
 
 
-def render_timeline_svg(sessions: list[Session]) -> str:
+@dataclass
+class _TimelineDrawing:
+    width: int
+    height: int
+    live_subagents: int = 0
+    # Each fragment stays in SVG paint order. Its y ranges identify which
+    # chunks need it. Fragments without ranges define shared styles or gradients.
+    fragments: list[tuple[str, tuple[tuple[float, float], ...]]] = field(default_factory=list)
+
+    def add(self, markup: str, *ranges: tuple[float, float]) -> None:
+        self.fragments.append((markup, ranges))
+
+    def live_marker(self) -> str:
+        return f'<!-- harvest-live: in_flight_subagents={self.live_subagents} -->'
+
+    def open_svg(self, y: int, height: int) -> str:
+        return (
+            f'<svg xmlns="http://www.w3.org/2000/svg" '
+            f'width="{self.width}" height="{height}" '
+            f'viewBox="0 {y} {self.width} {height}" '
+            f'font-family="ui-monospace, monospace" font-size="11">'
+        )
+
+
+def _draw_timeline(sessions: list[Session]) -> _TimelineDrawing:
     rows, groups = _flatten_rows(sessions)
     if not rows:
-        return '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="20"/>'
+        return _TimelineDrawing(100, 20)
 
     max_total = max(
         (sum(seg.size for seg in row.segments) for row in rows), default=1
@@ -4687,52 +4709,44 @@ def render_timeline_svg(sessions: list[Session]) -> str:
     height = pad_top + total_rows_height + grand_total_extra + pad_bottom
     width = label_w + max_depth * indent_px + bar_inset + bar_w + 40
 
-    out: list[str] = []
-    out.append('<?xml version="1.0" encoding="UTF-8"?>')
-    # Read by visualize_all.py (first line after the XML declaration).
-    out.append(f'<!-- harvest-live: in_flight_subagents={_count_live_subagents(sessions)} -->')
-    out.append(
-        f'<svg xmlns="http://www.w3.org/2000/svg" '
-        f'width="{width}" height="{height}" '
-        f'viewBox="0 0 {width} {height}" '
-        f'font-family="ui-monospace, monospace" font-size="11">'
-    )
-    out.append(f'<rect width="{width}" height="{height}" fill="{_BG}"/>')
+    out = _TimelineDrawing(width, height, _count_live_subagents(sessions))
+    out.add(f'<rect width="{width}" height="{height}" fill="{_BG}"/>', (0, height))
+    header = (0, pad_top)
     wait_kinds = {w.kind for s in sessions for w in s.waits}
 
     title = "Trace timeline"
-    out.append(
+    out.add(
         f'<text x="20" y="28" font-size="16" font-weight="bold" fill="{_TITLE}">'
-        f'{_svg_escape(title)}</text>'
+        f'{_svg_escape(title)}</text>', header,
     )
 
     legend_x = 20
     # Square + gap + longest label (about 7 px per char at font-size 11) + gap.
     legend_step = max(80, 20 + 7 * max(len(cat) for cat in CAT_COLORS) + 16)
     for cat, color in CAT_COLORS.items():
-        out.append(
+        out.add(
             f'<rect x="{legend_x}" y="50" width="14" height="14" '
-            f'fill="{color}"/>'
+            f'fill="{color}"/>', header,
         )
-        out.append(
-            f'<text x="{legend_x + 20}" y="62" fill="{_TEXT}">{cat}</text>'
+        out.add(
+            f'<text x="{legend_x + 20}" y="62" fill="{_TEXT}">{cat}</text>', header,
         )
         legend_x += legend_step
     # The time overlay, drawn as on a row: a thin bar over a context block.
     sample_w = 60 * _TIME_PX_PER_S
-    out.append(
+    out.add(
         f'<rect x="{legend_x}" y="50" width="16" height="14" fill="{CAT_COLORS[CAT_OUTPUT]}"/>'
         + _time_bar(legend_x, 57, [(CAT_OUTPUT, sample_w, "")], width)[0]
-        + f'<text x="{legend_x + sample_w + 8}" y="62" fill="{_TEXT}">wall time</text>'
+        + f'<text x="{legend_x + sample_w + 8}" y="62" fill="{_TEXT}">wall time</text>', header,
     )
     if wait_kinds:
         legend_x += sample_w + 8 + 7 * len("wall time") + 24
         names = " / ".join(_WAIT_NAMES[k] for k in ("quota", "stall") if k in wait_kinds)
-        out.append(
+        out.add(
             _time_bar(legend_x, 57, [(CAT_QUOTA, sample_w, "")], width)[0]
             + _quota_tag_svg(legend_x + sample_w + 8, 51,
                              f"{names} (not counted; drawn up to "
-                             f"{_QUOTA_MAX_MS // 60_000} min)", "", 11)
+                             f"{_QUOTA_MAX_MS // 60_000} min)", "", 11), header,
         )
 
     # X-axis tick marks (rough scale guide). Anchored at where depth-0 bars
@@ -4741,13 +4755,13 @@ def render_timeline_svg(sessions: list[Session]) -> str:
     tick_origin = label_w + bar_inset
     for frac in (0.25, 0.5, 0.75, 1.0):
         x = tick_origin + bar_w * frac
-        out.append(
+        out.add(
             f'<line x1="{x}" y1="{pad_top - 6}" x2="{x}" y2="{height - pad_bottom}" '
-            f'stroke="{_GRID}" stroke-dasharray="2,3"/>'
+            f'stroke="{_GRID}" stroke-dasharray="2,3"/>', (pad_top - 7, height - pad_bottom + 1),
         )
-        out.append(
+        out.add(
             f'<text x="{x}" y="{pad_top - 10}" text-anchor="middle" '
-            f'fill="{_TEXT_DIM}" font-size="10">{int(max_total * frac):,}</text>'
+            f'fill="{_TEXT_DIM}" font-size="10">{int(max_total * frac):,}</text>', header,
         )
 
     # Sub-agent group guide lines: a purple vertical stroke spanning all
@@ -4774,7 +4788,7 @@ def render_timeline_svg(sessions: list[Session]) -> str:
     link_ids |= {r.wake.tool_use_id for r in rows if r.wake is not None and r.wake.tool_use_id}
     link_class = {tid: f"lk{i}" for i, tid in enumerate(sorted(link_ids))}
     if link_class:
-        out.append("<style>" + "".join(
+        out.add("<style>" + "".join(
             f"svg:has(.{k}:hover) .{k} .hl{{stroke-opacity:1}}"
             f"svg:has(.{k}:hover) .{k} .ht{{fill:{_TITLE}}}"
             for k in link_class.values()
@@ -4829,11 +4843,11 @@ def render_timeline_svg(sessions: list[Session]) -> str:
                 for y0 in (gy2 - 14, gy2 - 9, gy2 - 4)
             ]
         group_tip[grp.tool_use.id] = tooltip
-        out.append(f'<g class="{link_class[grp.tool_use.id]}"><title>{tooltip}</title>'
-                   f'{"".join(parts)}</g>')
+        out.add(f'<g class="{link_class[grp.tool_use.id]}"><title>{tooltip}</title>'
+                f'{"".join(parts)}</g>', (gy1 - 16, gy2 + 4))
 
     if fade_defs:
-        out.append("<defs>" + "".join(fade_defs) + "</defs>")
+        out.add("<defs>" + "".join(fade_defs) + "</defs>")
 
     # Wake marks. The first turn of a woken round of the main agent gets an
     # arrow from the narrow lane between the labels and the depth-0 bars,
@@ -4893,9 +4907,8 @@ def render_timeline_svg(sessions: list[Session]) -> str:
             near_wakes.add(i)
             near_spans.append((a, b))
 
-    def wake_mark(idx: int) -> tuple[str, str, str, str, str]:
-        """SVG of the wake mark of row `idx`, its tag text, its color, and
-        the class and escaped tooltip that the tag shares."""
+    def wake_mark(idx: int, row_bounds: tuple[float, float]) -> tuple[str, str, str, str]:
+        """Draw the wake mark, including a source that can be in another chunk."""
         ev = rows[idx].wake
         mid = row_y[idx] + row_h / 2
         lane, bar0 = wake_lane, label_w + bar_inset
@@ -4903,11 +4916,13 @@ def render_timeline_svg(sessions: list[Session]) -> str:
         to_row = f" L {lane} {mid - 3} Q {lane} {mid} {lane + 3} {mid}"
         paths: list[tuple[str, bool]] = []  # (path, dotted)
         extra = ""
+        source_y = None
         grp, src = wake_source(idx)
         if grp is not None:
             color = CAT_COLORS[CAT_SUBAGENT]
             gx = label_w + grp.depth * indent_px + 3
             gy = row_y[grp.end_idx] + row_heights[grp.end_idx] - 1
+            source_y = gy
             hook = (f"M {gx} {gy} Q {gx} {gy + 6} {gx - 8} {gy + 6} "
                     f"L {lane + 4} {gy + 6}")
             if idx in near_wakes:
@@ -4920,6 +4935,7 @@ def render_timeline_svg(sessions: list[Session]) -> str:
         elif src is not None:
             color = CAT_COLORS[CAT_EXEC]
             ys = row_y[src] + row_h / 2
+            source_y = ys
             depart = f"M {bar0 - 2} {ys} Q {lane} {ys} {lane} {ys + 4}"
             if idx in near_wakes:
                 paths = [(depart + to_row, False)]
@@ -4950,34 +4966,43 @@ def render_timeline_svg(sessions: list[Session]) -> str:
             f'fill="{color}" stroke-width="1"/>'
         )
         g = f'<g class="{cls}">' if cls else "<g>"
-        return f'{g}<title>{tooltip}</title>{svg}</g>', tag, color, cls, tooltip
+        bounds = [row_bounds]
+        if source_y is not None:
+            if idx in near_wakes:
+                bounds = [(source_y - 4, row_bounds[1])]
+            else:
+                bounds.append((source_y - 4, source_y + 14))
+        out.add(f'{g}<title>{tooltip}</title>{svg}</g>', *bounds)
+        return tag, color, cls, tooltip
 
     for idx, row in enumerate(rows):
         y = row_y[idx]
         rh = row_heights[idx]
+        # Allow for ink above the text baselines and stroke widths at row edges.
+        row_bounds = (y - 12, y + rh + 8)
 
         # Spacer: blank vertical gap (a full row between sessions). A header
         # spacer carries the title of one sub-agent of a batch.
         if row.spacer:
             if row.header:
-                out.append(_linked_text_svg(
+                out.add(_linked_text_svg(
                     link_class.get(row.title_tool_use_id, ""),
                     group_tip.get(row.title_tool_use_id, ""),
                     label_w + row.depth * indent_px + bar_inset, y + rh - 3,
                     CAT_COLORS[CAT_SUBAGENT], row.header,
-                ))
+                ), row_bounds)
             continue
 
         # Session summary banner: end-of-session stats (turns, sub-agents,
         # compactions, tokens, duration, cost). Spans the full width.
         if row.summary_text is not None:
-            out.append(_band_svg(label_w, width - 40, y, rh, row.summary_text,
-                                 not row.summary_minor))
+            out.add(_band_svg(label_w, width - 40, y, rh, row.summary_text,
+                              not row.summary_minor), row_bounds)
             continue
 
         # Compaction divider: full-width band with a label.
         if row.compact is not None:
-            out.append(_compaction_svg(row.compact, label_w, width - 40, y + row_h / 2))
+            out.add(_compaction_svg(row.compact, label_w, width - 40, y + row_h / 2), row_bounds)
             continue
 
         # `gutter_x` is where the group guide line lives; bars start
@@ -4988,20 +5013,20 @@ def render_timeline_svg(sessions: list[Session]) -> str:
             # Start the zebra stripe at bar_start (not gutter_x) so the
             # `bar_inset` gap stays clear and doesn't paint over the
             # purple group guide line.
-            out.append(
+            out.add(
                 f'<rect x="{bar_start}" y="{y}" '
                 f'width="{width - bar_start - 40}" '
-                f'height="{row_h}" fill="{_ROW_ALT}"/>'
+                f'height="{row_h}" fill="{_ROW_ALT}"/>', row_bounds,
             )
         # Labels of all sub-agent rows share one column left of the first
         # guide line, so no label crosses a guide line of any depth.
         label_fill = (_TEXT, _TEXT_DIM, _TEXT_DIMMER)[min(row.depth, 2)]
         label_x = label_w + min(row.depth, 1) * indent_px - 5
         time_tip = _turn_time_tip(row.turn) if row.turn is not None else ""
-        out.append(
+        out.add(
             f'<g>{f"<title>{_svg_escape(time_tip)}</title>" if time_tip else ""}'
             f'<text x="{label_x}" y="{y + 11}" text-anchor="end" '
-            f'fill="{label_fill}">{_svg_escape(row.label)}</text></g>'
+            f'fill="{label_fill}">{_svg_escape(row.label)}</text></g>', row_bounds,
         )
         x = float(bar_start)
         seg_gap = 2.0  # px gap between adjacent segments so equal-color blocks read separately
@@ -5016,10 +5041,10 @@ def render_timeline_svg(sessions: list[Session]) -> str:
             k = link_class.get(seg.tool_use_id) if seg.tool_use_id else None
             cls = f' class="{k}"' if k else ""
             outline = f' {halo} stroke-width="1.5"' if k else ""
-            out.append(
+            out.add(
                 f'<g{cls}><title>{tooltip}</title>'
                 f'<rect{outline} x="{x:.2f}" y="{y + 1}" width="{w:.2f}" '
-                f'height="{row_h - 2}" fill="{color}"{faded}/></g>'
+                f'height="{row_h - 2}" fill="{color}"{faded}/></g>', row_bounds,
             )
             x += w
             if i < len(row.segments) - 1:
@@ -5034,7 +5059,7 @@ def render_timeline_svg(sessions: list[Session]) -> str:
             if sum(w for _, w, _ in pieces) >= _TIME_MIN_PX:
                 time_svg, time_end = _time_bar(bar_start, y + row_h / 2, pieces,
                                                width - 40)
-                out.append(time_svg)
+                out.add(time_svg, row_bounds)
                 bar_end = max(bar_end, time_end)
         # Text after the bars: the quota-wait tag, the wake tag, then the
         # title of the only sub-agent this turn dispatched. About 6 px per
@@ -5043,18 +5068,17 @@ def render_timeline_svg(sessions: list[Session]) -> str:
         notes: list[tuple[str, str, str, str]] = []  # text, color, class, tooltip
         if row.turn is not None and row.turn.wait_ms:
             text = f"{_format_duration(row.turn.wait_ms)} {_WAIT_NAMES[row.turn.wait_kind]}"
-            out.append(_quota_tag_svg(tx, y, text, _svg_escape(_quota_tip(row.turn))))
+            out.add(_quota_tag_svg(tx, y, text, _svg_escape(_quota_tip(row.turn))), row_bounds)
             tx += 9 + 6 * len(text) + 16
         if row.wake is not None:
-            mark, tag, tag_color, cls, tip = wake_mark(idx)
-            out.append(mark)
+            tag, tag_color, cls, tip = wake_mark(idx, row_bounds)
             notes.append((tag, tag_color, cls, tip))
         if row.dispatch_note:
             notes.append((row.dispatch_note, CAT_COLORS[CAT_SUBAGENT],
                           link_class.get(row.title_tool_use_id, ""),
                           group_tip.get(row.title_tool_use_id, "")))
         for text, color, cls, tip in notes:
-            out.append(_linked_text_svg(cls, tip, f"{tx:.1f}", y + 10.5, color, text))
+            out.add(_linked_text_svg(cls, tip, f"{tx:.1f}", y + 10.5, color, text), row_bounds)
             tx += 6 * len(text) + 16
 
     # Grand total across all sessions.
@@ -5073,10 +5097,120 @@ def render_timeline_svg(sessions: list[Session]) -> str:
             grand_text += f"   ${grand_cost:.2f}"
             if grand["unclassified"] > 0:
                 grand_text += " (main only)"
-        out.append(_band_svg(label_w, width - 40, grand_y, row_h, grand_text, True))
+        out.add(_band_svg(label_w, width - 40, grand_y, row_h, grand_text, True),
+                (grand_y - 12, grand_y + row_h + 8))
 
-    out.append('</svg>')
-    return "\n".join(out)
+    return out
+
+
+def render_timeline_svg(sessions: list[Session]) -> str:
+    drawing = _draw_timeline(sessions)
+    if not drawing.fragments:
+        return '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="20"/>'
+    return "\n".join([
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        drawing.live_marker(),
+        drawing.open_svg(0, drawing.height),
+        *(markup for markup, _ in drawing.fragments),
+        '</svg>',
+    ])
+
+
+_TIMELINE_CHUNK_HEIGHT = 2048
+_TIMELINE_GRADIENT_REF_RE = re.compile(r'(\bid="|\bstroke="url\(#)(gfade\d+)')
+
+_TIMELINE_VIEWER = """<script>
+const timeline = document.getElementById('timeline');
+const chunkHeight = Number(timeline.dataset.chunkHeight);
+const chunkCount = Math.ceil(timeline.clientHeight / chunkHeight);
+const preloadMargin = 256;
+const mounted = new Map();
+let frame = 0;
+
+function updateChunks() {
+  frame = 0;
+  const top = window.scrollY;
+  const first = Math.max(0, Math.floor((top - preloadMargin) / chunkHeight));
+  const last = Math.min(chunkCount - 1,
+    Math.floor((top + window.innerHeight + preloadMargin) / chunkHeight));
+
+  for (const [index, svg] of mounted) {
+    if (index < first || index > last) {
+      svg.remove();
+      mounted.delete(index);
+    }
+  }
+  for (let index = first; index <= last; index++) {
+    if (mounted.has(index)) continue;
+    const chunk = document.getElementById(`chunk-${index}`);
+    if (!chunk) continue;
+    timeline.insertAdjacentHTML('beforeend', chunk.textContent.trim());
+    const svg = timeline.lastElementChild;
+    svg.style.top = `${index * chunkHeight}px`;
+    mounted.set(index, svg);
+  }
+}
+
+function scheduleUpdate() {
+  if (!frame) frame = requestAnimationFrame(updateChunks);
+}
+
+window.addEventListener('scroll', scheduleUpdate, { passive: true });
+window.addEventListener('resize', scheduleUpdate);
+window.addEventListener('pageshow', scheduleUpdate);
+document.addEventListener('DOMContentLoaded', scheduleUpdate);
+</script>"""
+
+
+def render_timeline_html(sessions: list[Session]) -> str:
+    drawing = _draw_timeline(sessions)
+    chunk_height = _TIMELINE_CHUNK_HEIGHT
+    chunk_count = (drawing.height + chunk_height - 1) // chunk_height
+    chunks: list[list[str]] = [[] for _ in range(chunk_count)]
+    styles: list[str] = []
+    definitions: list[str] = []
+
+    for markup, ranges in drawing.fragments:
+        if not ranges:
+            if markup.startswith('<style>'):
+                styles.append(markup.removeprefix('<style>').removesuffix('</style>')
+                              .replace('svg:has(', '#timeline:has('))
+            else:
+                definitions.append(markup)
+            continue
+        # Keep full coordinates for guides that cross a boundary, so the
+        # viewport clips them without changing dash phase or gradients.
+        indices: set[int] = set()
+        for top, bottom in ranges:
+            first = max(0, int(top // chunk_height))
+            last = min(chunk_count - 1, int(bottom // chunk_height))
+            indices.update(range(first, last + 1))
+        for index in indices:
+            chunks[index].append(markup)
+
+    out = [
+        '<!doctype html>', drawing.live_marker(), '<html lang="en">', '<head>',
+        '<meta charset="utf-8">', '<title>Trace timeline</title>', '<style>',
+        'body { margin: 0 }',
+        f'#timeline {{ position: relative; width: {drawing.width}px; height: {drawing.height}px; '
+        f'background: {_BG if drawing.fragments else "transparent"}; overflow-anchor: none }}',
+        '#timeline > svg { position: absolute; left: 0; display: block; overflow: hidden }',
+        *styles, '</style>', '</head>', '<body>',
+        f'<main id="timeline" data-chunk-height="{chunk_height}" aria-label="Trace timeline"></main>',
+        _TIMELINE_VIEWER,
+    ]
+    for index, fragments in enumerate(chunks):
+        y = index * chunk_height
+        svg = '\n'.join([
+            drawing.open_svg(y, min(chunk_height, drawing.height - y)),
+            *definitions, *fragments, '</svg>',
+        ])
+        if definitions:
+            svg = _TIMELINE_GRADIENT_REF_RE.sub(rf'\g<1>chunk-{index}-\g<2>', svg)
+        # The drawing escapes trace text. Inert script elements keep the SVG
+        # contents as text until their chunk enters the visible scroll window.
+        out.extend([f'<script type="text/plain" id="chunk-{index}">', svg, '</script>'])
+    return '\n'.join([*out, '</body>', '</html>', ''])
 
 
 # ---------------------------------------------------------------------------
@@ -5090,7 +5224,7 @@ def _write_atomic(path: str, content: str) -> None:
     d, base = os.path.split(os.path.abspath(path))
     fd, tmp = tempfile.mkstemp(prefix=f".{base}.", dir=d)
     try:
-        with os.fdopen(fd, "w") as f:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(content)
         umask = os.umask(0)
         os.umask(umask)
@@ -5108,22 +5242,23 @@ def _write_atomic(path: str, content: str) -> None:
 if __name__ == "__main__":
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help"):
-        print("Usage: parse_trace.py <file> [-v] [-r] [-f] [-m] [--readable] [--visualize] [--file-io] [--meta] [--format auto|claude|opencode]")
+        print("Usage: parse_trace.py <file> [-v] [--svg] [-r] [-f] [-m] [--format auto|claude|opencode]")
         print("")
         print("  <file>          Path to the trace file to parse")
-        print("  -v, --visualize Generate SVG timeline visualization")
+        print("  -v, --visualize Generate <file>_timeline.html")
+        print("  --svg           Generate <file>_timeline.svg as the timeline format")
         print("  -r, --readable  Generate human-readable text history")
         print("  -f, --file-io   Generate file I/O analysis JSON")
         print("  -m, --meta      Generate <file>_meta.json, a small JSON summary (times, tokens,")
-        print("                  costs, turns, sub-agents, concurrency); written before the SVG")
+        print("                  costs, turns, sub-agents, concurrency); written before the timeline")
         print("  --format        Force trace format: auto (default), claude, or opencode")
         print("")
-        print("If no output flags are given, prints session statistics.")
+        print("If no output flags are given, writes an HTML timeline and prints session statistics.")
         sys.exit(0)
 
     path = args[0]
 
-    # Parse flags: -v, -r, -f, --readable, --visualize, --file-io, --format
+    # Collect short (including bundled) and long flags.
     flags: set[str] = set()
     fmt = "auto"
     i = 1
@@ -5146,14 +5281,16 @@ if __name__ == "__main__":
 
     readable = "r" in flags or "--readable" in flags
     visualize = "v" in flags or "--visualize" in flags
+    svg = "--svg" in flags
     file_io = "f" in flags or "--file-io" in flags
     meta = "m" in flags or "--meta" in flags
+    default_output = not (readable or visualize or svg or file_io or meta)
 
     sessions = parse_trace_file(path, fmt)
     detected = sessions[0].agent_type if sessions else "unknown"
     print(f"Detected format: {detected}")
 
-    # First: it is quick, and a live loop then has it before the slow SVG.
+    # Write the small summary first so the live board can use it during rendering.
     if meta:
         out_path = path.rsplit(".", 1)[0] + "_meta.json"
         _write_atomic(out_path, json.dumps(build_summary(path, sessions), indent=1) + "\n")
@@ -5166,9 +5303,10 @@ if __name__ == "__main__":
             f.write(content)
         print(f"Written to {out_path}  ({len(content):,} chars)")
 
-    if visualize:
-        out_path = path.rsplit(".", 1)[0] + "_timeline.svg"
-        content = render_timeline_svg(sessions)
+    if visualize or svg or default_output:
+        extension = "svg" if svg else "html"
+        out_path = path.rsplit(".", 1)[0] + f"_timeline.{extension}"
+        content = render_timeline_svg(sessions) if svg else render_timeline_html(sessions)
         _write_atomic(out_path, content)
         print(f"Written to {out_path}  ({len(content):,} chars)")
 
@@ -5179,5 +5317,5 @@ if __name__ == "__main__":
             json.dump(report, f, indent=2)
         print(f"Written to {out_path}")
 
-    if not readable and not visualize and not file_io and not meta:
+    if default_output:
         print_session_stats(sessions)

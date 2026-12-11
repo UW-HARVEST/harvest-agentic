@@ -216,16 +216,24 @@ impl CaseDir {
     }
 
     /// Freezes the workspace after a successful run and removes case_dir. Before the freeze it
-    /// removes the hidden entries of the agent runtime (except the git work record), the links
-    /// `inputs` and `shared`, `target/`, `scratch/` and the git worktrees, and reports changes to
-    /// `inputs/` (one file each in `audit_dir`, when given). Tool-specific cleanup comes before
-    /// this call.
+    /// gives the owner access to everything in the workspace (agents can leave directories or
+    /// files without permissions, see [`give_owner_access`]), removes the hidden entries of the
+    /// agent runtime (except the git work record), the links `inputs` and `shared`, `target/`,
+    /// `scratch/` and the git worktrees, and reports changes to `inputs/` (one file each in
+    /// `audit_dir`, when given). A failed removal is only logged. Tool-specific cleanup comes
+    /// before this call.
     pub fn freeze(
         self,
         guard: &ReferenceGuard,
         audit_dir: Option<&Path>,
     ) -> Result<RawDir, Box<dyn std::error::Error>> {
         let workspace = self.workspace();
+        if let Err(e) = give_owner_access(&workspace) {
+            warn!(
+                "Failed to give the owner access to {}: {e}",
+                workspace.display()
+            );
+        }
         remove_hidden_entries(&workspace)?;
         guard.audit(&self.inputs(), audit_dir)?;
         for name in [INPUTS, SHARED] {
@@ -237,7 +245,7 @@ impl CaseDir {
         for name in [BUILD_DIR, SCRATCH] {
             let dir = workspace.join(name);
             if dir.exists()
-                && let Err(e) = make_removable(&dir).and_then(|()| fs::remove_dir_all(&dir))
+                && let Err(e) = fs::remove_dir_all(&dir)
             {
                 warn!("Failed to remove {}: {e}", dir.display());
             }
@@ -332,20 +340,29 @@ fn set_writable(path: &Path, writable: bool) -> io::Result<()> {
     fs::set_permissions(path, fs::Permissions::from_mode(mode))
 }
 
-/// Gives the owner read, write and execute permission on `path` and on every directory below
-/// it, so that `fs::remove_dir_all` can remove the tree. Symbolic links are not followed.
-fn make_removable(path: &Path) -> io::Result<()> {
+/// Gives the owner access to `path` and to everything below it: each directory gets read, write
+/// and execute permission (so that its entries can be read and removed), each regular file gets
+/// read and write permission (so that it can be copied into the frozen output). Other permission
+/// bits stay as they are. Symbolic links are not followed, so the read-only `inputs/` behind the
+/// links stays read-only.
+fn give_owner_access(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let meta = fs::symlink_metadata(path)?;
-    if !meta.is_dir() {
+    let bits = if meta.is_dir() {
+        0o700
+    } else if meta.is_file() {
+        0o600
+    } else {
         return Ok(());
+    };
+    let mode = meta.permissions().mode();
+    if mode & bits != bits {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode | bits))?;
     }
-    fs::set_permissions(
-        path,
-        fs::Permissions::from_mode(meta.permissions().mode() | 0o700),
-    )?;
-    for entry in fs::read_dir(path)? {
-        make_removable(&entry?.path())?;
+    if meta.is_dir() {
+        for entry in fs::read_dir(path)? {
+            give_owner_access(&entry?.path())?;
+        }
     }
     Ok(())
 }
@@ -407,6 +424,84 @@ mod tests {
         assert_eq!(names, ["PLAN.md", "src"]);
         assert_eq!(fs::read_dir(report.path()).unwrap().count(), 0);
         assert!(!root.exists());
+    }
+
+    /// Removes `root` when a test ends without a successful freeze, after giving the owner access
+    /// to the entries that the test made inaccessible.
+    struct RemoveOnDrop(PathBuf);
+
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            if self.0.exists() {
+                let _ = give_owner_access(&self.0);
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A sub-agent's worktree with a directory without permissions in its scratch/.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn freezes_with_a_locked_directory_in_a_worktree() {
+        let case = CaseDir::new().unwrap();
+        let _cleanup = RemoveOnDrop(case.root().to_path_buf());
+        let guard = case.lock_inputs().unwrap();
+        let ws = case.workspace();
+        let locked = ws.join("wt/t-io/scratch/probe/run1/d");
+        fs::create_dir_all(locked.join("sub")).unwrap();
+        fs::write(locked.join("sub/f"), "x").unwrap();
+        set_mode(&locked, 0o000);
+        fs::create_dir_all(ws.join("src")).unwrap();
+        fs::write(ws.join("src/lib.rs"), "").unwrap();
+        let dir = case.freeze(&guard, None).unwrap();
+        let names: Vec<_> = dir.toplevel_entries().collect();
+        assert_eq!(names, ["src"]);
+    }
+
+    /// A directory and a file without permissions in the frozen part of the workspace: freeze
+    /// keeps them, with the content of the file.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn freezes_locked_entries_in_the_crate() {
+        let case = CaseDir::new().unwrap();
+        let _cleanup = RemoveOnDrop(case.root().to_path_buf());
+        let guard = case.lock_inputs().unwrap();
+        let ws = case.workspace();
+        let locked = ws.join("tests/data/locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("in.txt"), "inside").unwrap();
+        fs::write(ws.join("tests/data/secret.txt"), "content").unwrap();
+        set_mode(&ws.join("tests/data/secret.txt"), 0o000);
+        set_mode(&locked, 0o000);
+        let dir = case.freeze(&guard, None).unwrap();
+        assert_eq!(
+            dir.get_file("tests/data/secret.txt").unwrap(),
+            b"content".as_slice()
+        );
+        assert_eq!(
+            dir.get_file("tests/data/locked/in.txt").unwrap(),
+            b"inside".as_slice()
+        );
+    }
+
+    /// The links to the read-only inputs are not followed.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn owner_access_keeps_the_inputs_read_only() {
+        let case = CaseDir::new().unwrap();
+        fs::create_dir_all(case.c_src()).unwrap();
+        fs::write(case.c_src().join("a.c"), "int a;").unwrap();
+        let _guard = case.lock_inputs().unwrap();
+        give_owner_access(&case.workspace()).unwrap();
+        for path in [case.c_src(), case.c_src().join("a.c")] {
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o222, 0, "{}", path.display());
+        }
+        case.finish();
     }
 
     /// Two stages in a row: the links are in git, so a worktree has them; the next stage

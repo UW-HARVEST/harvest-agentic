@@ -263,8 +263,8 @@ one.
 ## Trace capture and visualization
 
 `parse_trace.py` parses agent traces (both Claude Code (`stream-json`) and
-OpenCode (JSONL + session exports) formats, auto-detected) and can render an
-SVG timeline of the whole run: one lane per session, turns with their tool
+OpenCode (JSONL + session exports) formats, auto-detected) and renders a
+timeline of the whole run: one lane per session, turns with their tool
 calls, sub-agent brackets, context-compaction markers, and per-session /
 grand-total token usage and cost.
 
@@ -286,11 +286,12 @@ to `parse_trace.py`, live or after the run.
 ### Using parse_trace.py
 
 ```
-python3 parse_trace.py <file> [-v] [-r] [-f] [-m] [--format auto|claude|opencode]
+python3 parse_trace.py <file> [-v] [--svg] [-r] [-f] [-m] [--format auto|claude|opencode]
 
   <file>          Path to the trace file (trace_*.txt or output.log)
-  (no flags)      Print session statistics (turns, tools, sub-agents, tokens, cost)
-  -v, --visualize Generate <file>_timeline.svg, the SVG timeline
+  (no output flags) Generate <file>_timeline.html and print session statistics
+  -v, --visualize Generate <file>_timeline.html, the chunked HTML timeline
+  --svg           Select <file>_timeline.svg as the timeline format
   -m, --meta      Generate <file>_meta.json, a small JSON summary of the run
   -r, --readable  Generate a human-readable text transcript
   -f, --file-io   Generate a per-file I/O analysis JSON
@@ -307,10 +308,10 @@ To keep visualizations up to date during long runs:
 ```bash
 ./auto_visualize_all.bash   # re-renders stale trace_* files as they change
 ./serve.bash                # serves the directory at http://localhost:8000
-./visualize_all.py --force  # re-renders every SVG in
+./visualize_all.py --force  # re-renders every timeline
 ```
 
-Open the generated `trace_*_timeline.svg` in a browser tab and refresh to
+Open the generated `trace_*_timeline.html` in a browser tab and refresh to
 follow the run's progress in real time.
 
 <details>

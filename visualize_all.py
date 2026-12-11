@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """visualize_all.py — Run parse_trace.py -v -m on all trace_* files in the
-current directory, several at a time: each trace gets its timeline SVG and its
+current directory, several at a time: each trace gets its HTML timeline and its
 small JSON summary (<trace>_meta.json, written first).
 
     ./visualize_all.py               render stale traces once, in parallel
@@ -12,6 +12,10 @@ small JSON summary (<trace>_meta.json, written first).
 Each trace renders in its own process. In --watch mode a slow render (a live
 OpenCode trace can spend tens of seconds in `opencode export`) only occupies
 its own slot: other traces keep being scheduled, and nothing waits for it.
+
+If note/eval_board.py exists (a local status board, not part of this
+repository), it also runs: every BOARD_S seconds in --watch mode (the board
+shows live machine and quota numbers), once at the end otherwise.
 """
 
 import argparse
@@ -30,7 +34,7 @@ if not SCRIPT.exists():
 
 # A live OpenCode trace does not grow while a sub-agent runs (sub-agents are
 # opaque in the parent's JSONL), but re-parsing pulls the child sessions via
-# live-export. parse_trace.py marks such SVGs with the in-flight count; re-render
+# live-export. parse_trace.py marks such timelines with the in-flight count; re-render
 # them on a timer while the trace was touched recently (a killed run keeps its
 # in-flight marker forever, hence the age cap).
 LIVE_REFRESH_S = 10
@@ -40,10 +44,13 @@ _LIVE_RE = re.compile(rb"<!-- harvest-live: in_flight_subagents=(\d+) -->")
 RENDER_TIMEOUT_S = 300
 POLL_S = 0.5
 
+BOARD = SCRIPT.parent / "note" / "eval_board.py"
+BOARD_S = 15
 
-def live_subagents(svg: Path) -> int:
+
+def live_subagents(timeline: Path) -> int:
     try:
-        with open(svg, "rb") as fh:
+        with open(timeline, "rb") as fh:
             m = _LIVE_RE.search(fh.read(256))
     except OSError:
         return 0
@@ -53,7 +60,7 @@ def live_subagents(svg: Path) -> int:
 def list_traces() -> list[Path]:
     out = []
     for f in sorted(Path().glob("trace_*")):
-        if f.suffix in (".svg", ".json"):
+        if f.suffix in (".html", ".svg", ".json"):
             continue  # already-generated outputs
         # Skip derived files (_readable.txt, _file_io.json, _meta.json, etc.)
         if "_readable" in f.stem or "_file_io" in f.stem or f.stem.endswith("_meta"):
@@ -62,8 +69,8 @@ def list_traces() -> list[Path]:
     return out
 
 
-def svg_for(f: Path) -> Path:
-    return f.parent / (f.stem + "_timeline.svg")
+def timeline_for(f: Path) -> Path:
+    return f.parent / (f.stem + "_timeline.html")
 
 
 def meta_for(f: Path) -> Path:
@@ -76,18 +83,18 @@ def needs_render(f: Path, launched_mtime: dict[Path, float]) -> bool:
     except OSError:
         return False  # trace vanished
     # A trace that grew while it was being rendered is stale even though the
-    # SVG was written after the trace's new mtime.
+    # timeline was written after the trace's new mtime.
     if f in launched_mtime and mtime > launched_mtime[f]:
         return True
-    svg = svg_for(f)
-    for out in (svg, meta_for(f)):
+    timeline = timeline_for(f)
+    for out in (timeline, meta_for(f)):
         if not out.exists() or out.stat().st_mtime < mtime:
             return True
     now = time.time()
     return (
         now - mtime < LIVE_MAX_AGE_S
-        and now - svg.stat().st_mtime >= LIVE_REFRESH_S
-        and live_subagents(svg) > 0
+        and now - timeline.stat().st_mtime >= LIVE_REFRESH_S
+        and live_subagents(timeline) > 0
     )
 
 
@@ -105,7 +112,7 @@ class Job:
         """Report the result of a process that has exited."""
         elapsed = time.time() - self.started
         if self.proc.returncode == 0:
-            print(f"  {self.f.name} -> {svg_for(self.f).name}, {meta_for(self.f).name}  "
+            print(f"  {self.f.name} -> {timeline_for(self.f).name}, {meta_for(self.f).name}  "
                   f"({elapsed:.1f}s)", flush=True)
         else:
             print(f"  {self.f.name} FAILED ({elapsed:.1f}s)", flush=True)
@@ -116,6 +123,33 @@ class Job:
         self.stderr.close()
 
 
+class Board:
+    """The board script in the background, one at a time. A failure is
+    reported once per distinct error, not on every refresh."""
+
+    def __init__(self):
+        self.proc: subprocess.Popen | None = None
+        self.next_start = 0.0
+        self.last_error = ""
+
+    def tick(self, now: float) -> None:
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                if now - self.started > RENDER_TIMEOUT_S:
+                    self.proc.kill()
+                return
+            err = self.proc.stderr.read().decode(errors="replace").strip()
+            if self.proc.returncode != 0 and err != self.last_error:
+                print(f"  {BOARD.name} FAILED\n    {err[-300:]}", file=sys.stderr, flush=True)
+            self.last_error = err if self.proc.returncode != 0 else ""
+            self.proc = None
+        if now >= self.next_start and BOARD.exists():
+            self.started = now
+            self.next_start = now + BOARD_S
+            self.proc = subprocess.Popen([sys.executable, str(BOARD)],
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+
 def run(jobs: int, force: bool, watch: bool, interval: float) -> int:
     running: dict[Path, Job] = {}
     launched_mtime: dict[Path, float] = {}
@@ -123,10 +157,13 @@ def run(jobs: int, force: bool, watch: bool, interval: float) -> int:
     first_pass = True
     next_scan = 0.0
     queue: list[Path] = []
+    board = Board()
 
     while True:
         now = time.time()
-        if now >= next_scan:
+        if watch:
+            board.tick(now)
+        if now >= next_scan and (first_pass or watch):
             pending = set(queue)
             for f in list_traces():
                 if f in running or f in pending:
@@ -157,6 +194,8 @@ def run(jobs: int, force: bool, watch: bool, interval: float) -> int:
                 del running[f]
 
         if not watch and not queue and not running:
+            if BOARD.exists():
+                failures += subprocess.run([sys.executable, str(BOARD)]).returncode != 0
             return 1 if failures else 0
         time.sleep(POLL_S)
 
