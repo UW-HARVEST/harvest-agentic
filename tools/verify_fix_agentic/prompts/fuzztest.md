@@ -27,6 +27,9 @@ under test has them:
   different code paths. Give the parameter a domain (below) so the fuzzer varies it and
   the coverage guidance can drive each branch.
 - **Any other parameter that is fuzzable** — any additional inputs that the API consumes and that can vary in a meaningful way.
+- **A sequence of operations on one object** — where an object lives across calls, a property
+  over a generated list of operations (configure, use, reset, use again) on one object of each
+  side, compared after each step.
 - **The executable's argv, stdin, and input files** — build a `harvest::Run`
   from the property's parameters and compare `harvest::RunBoth`. The child
   processes give the fuzzer no coverage feedback, so this property generates
@@ -126,7 +129,8 @@ Two build modes (use separate build directories — do not toggle the flag in pl
 Running discipline of the main agent — a `FUZZ_TEST` is not exercised until you run a real
 campaign:
 
-- When the tests of a group pass, build with `verify_env/build_fuzz.sh`, and run the campaigns
+- After the first coverage run of all tests (`inputs/prompts/verify/method_gtest.md`), when the
+  tests of a group pass, build with `verify_env/build_fuzz.sh`, and run the campaigns
   of the properties of the groups whose tests pass with `verify_env/run_fuzz_all.py` (see its
   `--help`). Do not write your own loop of `run_fuzz.sh` calls.
 - `run_fuzz_all.py` chooses how many campaigns run at once. Start it without `--jobs`. When

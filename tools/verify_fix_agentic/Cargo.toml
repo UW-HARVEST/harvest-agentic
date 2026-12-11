@@ -12,6 +12,7 @@ serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tracing.workspace = true
+translate_agentic.workspace = true
 
 [dev-dependencies]
 agent_runner = { workspace = true, features = ["test-support"] }

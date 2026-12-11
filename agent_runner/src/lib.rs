@@ -28,7 +28,9 @@ pub use claude::claude_uses_teamclaude;
 pub use dry_run::DryRun;
 pub use given::hash_file;
 use prompt::RegistryLimits;
-pub use prompt::{AdditionalPrompt, PROMPTS_PATH, StageFact, main_prompt, tool_wishlist};
+pub use prompt::{
+    AdditionalPrompt, COMPLETENESS_FILE, PROMPTS_PATH, StageFact, main_prompt, tool_wishlist,
+};
 pub use shared::shared_reading_list;
 pub use skills::materialize as materialize_skill;
 pub use toolchain::{RustToolchainContext, detect_rust_toolchain_context, locate_test_corpus};

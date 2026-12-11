@@ -72,11 +72,13 @@ const SAFETY_SAFE_WRAPPER: [(&str, &str); 2] = [
         include_str!("../prompts/safety_main_safe_wrapper.md"),
     ),
 ];
+/// The translator role.
+const TRANSLATOR: (&str, &str) = ("translator.md", include_str!("../prompts/translator.md"));
 /// The main agent and the sub-agent roles.
 const PLAN_FILES: [(&str, &str); 4] = [
     ("main.md", include_str!("../prompts/main.md")),
     ("scout.md", include_str!("../prompts/scout.md")),
-    ("translator.md", include_str!("../prompts/translator.md")),
+    TRANSLATOR,
     ("reviewer.md", include_str!("../prompts/reviewer.md")),
 ];
 /// With tab2rust: the part of the main agent, an additional prompt file of the run.
@@ -93,6 +95,12 @@ const TAB2RUST_FILES: [(&str, &str); 2] = [
     ),
     ("tab2rust.md", include_str!("../prompts/tab2rust.md")),
 ];
+/// With safe_wrapper: the designer role. Its file also defines the terms of the design for a
+/// translator.
+const SAFE_WRAPPER_DESIGNER: (&str, &str) = (
+    "safe_wrapper_designer.md",
+    include_str!("../prompts/safe_wrapper_designer.md"),
+);
 /// With safe_wrapper: the parts of scout 1 and of the reviewer, and the designer role.
 const SAFE_WRAPPER_FILES: [(&str, &str); 3] = [
     (
@@ -103,10 +111,7 @@ const SAFE_WRAPPER_FILES: [(&str, &str); 3] = [
         "safe_wrapper_scout.md",
         include_str!("../prompts/safe_wrapper_scout.md"),
     ),
-    (
-        "safe_wrapper_designer.md",
-        include_str!("../prompts/safe_wrapper_designer.md"),
-    ),
+    SAFE_WRAPPER_DESIGNER,
 ];
 static SAFE_WRAPPER_RT: Dir = include_dir!("$CARGO_MANIFEST_DIR/safe_wrapper_rt/src");
 
@@ -313,6 +318,27 @@ fn post_process(
     Ok(())
 }
 
+/// The safety strategy of a run: [`SAFETY_SAFE_WRAPPER`] with safe_wrapper.
+fn safety_files(safe_wrapper: bool) -> &'static [(&'static str, &'static str); 2] {
+    if safe_wrapper {
+        &SAFETY_SAFE_WRAPPER
+    } else {
+        &SAFETY_DEFAULT
+    }
+}
+
+/// Everything that a translator reads of this stage, by its name in `inputs/prompts/translate/`:
+/// its role file, the rules of the translation, its part of the safety strategy and, with
+/// safe_wrapper, the file that defines the terms of the design. A later stage that sends
+/// translators writes these files to the same place.
+pub fn translator_files(safe_wrapper: bool) -> Vec<(&'static str, &'static str)> {
+    let [safety, _safety_main] = *safety_files(safe_wrapper);
+    let mut files = RULE_FILES.to_vec();
+    files.extend([safety, TRANSLATOR]);
+    files.extend(safe_wrapper.then_some(SAFE_WRAPPER_DESIGNER));
+    files
+}
+
 /// The prompt files that the options of the run add for the main agent. `agent_runner` writes
 /// them and lists them in `run.md`. Each file of an option names the files of the option for the
 /// sub-agents.
@@ -331,9 +357,9 @@ fn additional_prompts(tab2rust: bool, tool_wishlist: bool) -> Vec<AdditionalProm
     files
 }
 
-/// Writes the files of a HARVEST stage. Into `inputs/prompts/translate/`: the rules of the
-/// translation, the safety strategy of the run, and the prompt files of the main agent and of
-/// the roles; with tab2rust, its prompt files for the sub-agents and the skill
+/// Writes the files of a HARVEST stage. Into `inputs/prompts/`: the file of the reviewer on
+/// missing code. Into `inputs/prompts/translate/`: the rules of the translation, the safety
+/// strategy of the run, and the prompt files of the main agent and of the roles; with tab2rust, its prompt files for the sub-agents and the skill
 /// (`agent_skills/tab2rust/`); with safe_wrapper, the parts of scout 1 and of the reviewer, the designer role and the
 /// framework items (`safe_wrapper_rt/`), from which a designer copies the files that its design
 /// uses. `agent_runner` writes the files of the options for the main agent
@@ -341,13 +367,9 @@ fn additional_prompts(tab2rust: bool, tool_wishlist: bool) -> Vec<AdditionalProm
 /// `scout/`, where the scouts and the designers write their reports.
 fn write_stage_files(case: &CaseDir, tab2rust: bool, safe_wrapper: bool) -> io::Result<()> {
     let stage = AgentPhase::Translate.prompt_dir();
+    case.write_prompts("", &[agent_runner::COMPLETENESS_FILE])?;
     case.write_prompts(stage, &RULE_FILES)?;
-    let safety = if safe_wrapper {
-        &SAFETY_SAFE_WRAPPER
-    } else {
-        &SAFETY_DEFAULT
-    };
-    case.write_prompts(stage, safety)?;
+    case.write_prompts(stage, safety_files(safe_wrapper))?;
     case.write_prompts(stage, &PLAN_FILES)?;
     if tab2rust {
         case.write_skill("tab2rust")?;
@@ -749,7 +771,10 @@ pub(crate) mod tests {
                         "translate/translator.md",
                         &[rules, safety, features, spec][..],
                     ),
-                    ("translate/reviewer.md", &[rules, gate, features, spec][..]),
+                    (
+                        "translate/reviewer.md",
+                        &[rules, gate, features, spec, "completeness.md"][..],
+                    ),
                     ("translate/safe_wrapper_designer.md", &[][..]),
                 ]
                 .into_iter()
@@ -824,7 +849,12 @@ pub(crate) mod tests {
                     names("scout.md", &format!("— {field}: <"));
                     names("main.md", &format!("\"{field}\""));
                 }
-                names("main.md", "Dependencies: <");
+                // The form of the task message of a translator has one place.
+                names("translator.md", "Dependencies: <");
+                names(
+                    "main.md",
+                    "\"Task message\" in `inputs/prompts/translate/translator.md`",
+                );
                 if !safe_wrapper {
                     // The lines of the task message of a translator.
                     names("safety_main.md", "\"Dependencies\"");

@@ -9,6 +9,7 @@ the main agent only. A sub-agent does only the task that its task message gives.
   byte-for-byte on the whole public surface: every library call result, and
   every executable run result (stdout, stderr, exit status, written files).
 - If C and Rust diverge, fix Rust. NEVER modify C.
+- Rust that takes more than 5 times the time of C on the same large input is a divergence too.
 - The C reference of a test is the C build that the test calls. Whether C crashes, hangs or
   returns on an input is judged only by that build, never by another build of the C code.
 
@@ -20,9 +21,9 @@ the main agent only. A sub-agent does only the task that its task message gives.
   not the goal: an untested entry point has no coverage. A rejection test asserts that both
   sides return the same error code, sentinel value, or exit status and message, not only that
   both sides fail.
-- Where the input is a language, as for an interpreter or a compiler, no list gives the
-  features. Choose dimensions that divide the input space, for example its commands or its
-  constructs, and cover each dimension with inputs.
+- Where the behavior depends on the structure of the input, as for an interpreter or a
+  compiler, the aspect files `surface/<aspect>.md` list the items of the input. Every item gets
+  a test.
 - Coverage finds gaps. It has no target value. First, no whole feature that has a name (a
   command, a module, a group of functions) stays without coverage. This is worth far more than
   finer tests of a few features. Then look into coverage that is clearly lower than that of
@@ -41,9 +42,11 @@ valid range, and enum arguments with no valid variant. Where the API does not re
 parameter, its extreme values are those of its type. The C code takes any int where an API
 declares an enum, and answers such calls through its default or error branch. Rust must answer
 the same way. Where the API exposes state (a context, a stream, or a table that a later call or
-an accessor shows), a test compares the state that a call leaves, not only its result. For the
-executable, the generic boundaries are no arguments, unknown options, missing and extra option
-values, empty stdin, and input without a final newline.
+an accessor shows), a test compares the state that a call leaves, not only its result. Where an
+object lives across calls, tests also run a sequence on one object (create, configure, use, use
+again, reset, use) and compare with C at each step, and use two inputs that are adjacent in one
+buffer. For the executable, the generic boundaries are no arguments, unknown options, missing and
+extra option values, empty stdin, input without a final newline, and stdin from a pipe.
 
 ## Failures that are not divergences
 A test can fail when C and Rust do not differ:

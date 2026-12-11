@@ -22,6 +22,9 @@ to them.
   the C ABI on exports.
 - Do not turn off clippy lints or the `unused_unsafe` warning for the whole crate
   (`#![allow(clippy::...)]`, `#![allow(unused_unsafe)]`).
+- Do not change the optimization of the release profile in `Cargo.toml` (`opt-level` and
+  similar settings). Code that is correct only at a lower optimization has undefined behavior:
+  fix the code.
 
 ## Behavioral fidelity
 - Do NOT fix bugs in the original C. Reproduce behavior exactly.
@@ -79,3 +82,14 @@ translation that does what the C code does. Common forms of a stub:
 
 A function is not a stub when the API contract defines its return value as
 a compile-time constant.
+
+## No reduced translations
+A translation is also not complete when it works but does less than the C code, or does it in
+another way:
+- a C function, branch, check or message is left out,
+- a body is simplified or approximate,
+- an algorithm or a data structure replaces the one of the C code.
+
+Such an item is unfinished work, also when the build is green and the smoke tests pass. A form
+that `inputs/prompts/translate/safety.md` prescribes, or the design of the run when it has one,
+is not such a replacement.

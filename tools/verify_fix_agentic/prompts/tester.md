@@ -24,6 +24,7 @@ Your task message gives:
 - your checkout,
 - your part: a group of these entry points,
 - the path of your test file,
+- an aspect file `surface/<aspect>.md`, when your part is an aspect of the input,
 - the method prompt files of this run. Read them for how to write, build and run the tests.
 
 ## Steps
@@ -32,7 +33,9 @@ Your task message gives:
    and the inputs that they reject. Take the features from the public interface: the headers and
    their comments, the help and usage texts, and the documentation in `inputs/c_src`. Read the C
    code of an entry point only for the values that the tests use: the legal ranges, the size
-   thresholds, and the values that select a special path.
+   thresholds, and the values that select a special path. With an aspect file, its items are
+   your features: at least one test of your test file executes each item. One test can combine
+   several items, and combinations are wanted, but each item must really run.
 2. Write the tests of your features ("Tests" of `inputs/prompts/verify/verify_rules.md`), and the
    other tests that the method prompt files ask for, in your test file only. Start the file with
    a comment that lists the features. Give each feature many inputs, in a table or a loop. Where
@@ -59,5 +62,6 @@ Reply with only these items:
 
 - the number of tests that you wrote, and the features that they cover,
 - each test that still fails: its name, the inputs, the C result and the Rust result,
+- with an aspect file: its items that no test executes yet,
 - the entry points that you could not test and the gaps that you could not close, each with its
   evidence ("none" when there are none).

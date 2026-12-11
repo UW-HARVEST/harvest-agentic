@@ -89,7 +89,9 @@ each run, so paths in the output are the same. They also get the same
 `TZ=UTC` and `MALLOC_PERTURB_`. `argv[0]` is the file name of the C
 executable; `Run::argv0` sets another name, for a program that changes its
 behavior by the name it is started under. `Run::env` adds variables to it or sets new
-values. `MALLOC_PERTURB_` makes the C library fill new and freed heap memory
+values. Stdin is a regular file with `Run::stdin_data`; `Run::stdin_pipe = true` makes
+it a pipe that a second process feeds with the same data while the program runs, so a
+read can return less than it asks for. `MALLOC_PERTURB_` makes the C library fill new and freed heap memory
 with non-zero bytes, so a read of such memory does not see zeros by chance.
 
 ## Coverage of the C code

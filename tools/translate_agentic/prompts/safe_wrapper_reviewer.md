@@ -1,6 +1,6 @@
 # Trusted code that translators added: a check of the reviewer
 
-Do this check after the checks of your role file, as check 6.
+Do this check after the checks of your role file, as check 7.
 
 In `src/wrap/`, without `src/wrap/rt/`, list:
 

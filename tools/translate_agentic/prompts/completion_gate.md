@@ -15,4 +15,10 @@ The translation is complete only when all of these are true:
    environment variables. For an executable, compare stdout, stderr, the exit
    status and the written files. For a library, compare the results of calls
    from a small C program. A test passes only when the results are the same
-   and the C side reports no error. When the project has both, test both.
+   and the C side reports no error. A test whose C side produces no output
+   proves nothing: when the program runs tests or scripts, run it in the way
+   that makes it report each result. When the project has both, test both.
+5. Every subtask line of `PLAN.md` is `[x]`, also each line for an unfinished
+   item or a reduced translation (see "No reduced translations" in
+   `inputs/prompts/translate/translation_rules.md`). No such item is left as a
+   note or a limitation.

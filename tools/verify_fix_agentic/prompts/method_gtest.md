@@ -28,7 +28,7 @@ sides and compares the observable result with GoogleTest assertions:
   `FirstDifference`/`HexDump`/`Explain` (attach `<< harvest::Explain(c, rust)`
   to an `EXPECT_EQ` to get the first difference on failure), `WithErrno`, and
   an `Observation` struct to extend. For executable runs: `Run` (argv, argv[0],
-  stdin, input files, environment variables, output files to read back) and `RunBoth`,
+  stdin from a file or a pipe, input files, environment variables, output files to read back) and `RunBoth`,
   which runs both executables on one `Run` in a fresh working directory with a
   fixed environment and returns both results for `EXPECT_EQ` and `Explain`.
 - `rust_lib.h` — loads the translated Rust `.so` (path from `RUST_LIB_PATH`) with
@@ -105,10 +105,13 @@ Then do the actual verification:
 2. For each tester or fixer that returns, merge its branch, rebuild the test binary, and run the
    tests of its group with `verify_env/run_tests.sh`. Every time a test fails, append a hypothesis
    to `VERIFY.md`. Update the matching hypothesis to `fixed` when its test passes.
-3. When the tests of every group pass, run all tests. Then make one coverage run of all tests,
-   with its data in `scratch/coverage/all`: the reviewer reads its table.
-4. Keep going until every public entry point matches.
-5. Re-run the comparison from `ENTRY_POINTS.md` after your last change. The
+3. When the first testers of every group are merged, make one coverage run of all tests, and
+   read its table. Send testers for the files and the functions that have no coverage ("Tests"
+   of `inputs/prompts/verify/verify_rules.md`).
+4. When the tests of every group pass, run all tests. Then make the coverage run of all tests
+   again, with its data in `scratch/coverage/all`: the reviewer reads its table.
+5. Keep going until every public entry point matches.
+6. Re-run the comparison from `ENTRY_POINTS.md` after your last change. The
    diff must be empty before you finish. When you resolve a missing entry,
    follow the Step 2 rule: add the export or the wiring if the implementation
    exists, or translate the missing C source. Never add a stub.

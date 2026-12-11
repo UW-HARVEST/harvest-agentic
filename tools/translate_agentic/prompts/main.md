@@ -63,7 +63,7 @@ decisions are the plan, the merges, the routing of build errors, and the cross-m
 
 Fill in the "Self-assessment" section of `PLAN.md` now, before you send the scouts: the model,
 context window and output limit of the sub-agents in `inputs/prompts/run.md`. You use them to
-size the tasks of scouts and translators. A token is about 4 bytes of text.
+size the tasks of the scouts. A token is about 4 bytes of text.
 
 ### 0.2 Send scouts to explore the C code
 
@@ -115,27 +115,19 @@ files to its "depends on".
 
 ### 0.4 Size of a subtask
 
-Size each subtask for one translator: its input (C source to read) + output (Rust code to write)
-+ tool overhead is at most 30% of the sub-agent's context window. Split a larger subtask. The output limit of one response does
-not limit the size of a subtask: a sub-agent writes a long file in several parts.
+A subtask for one translator has at most 5,000 lines of C. Split a larger subtask. The output
+limit of one response does not limit the size of a subtask: a sub-agent writes a long file in
+several parts.
 
 Merge a small subtask with closely related ones into one subtask for one sub-agent, up to at
 least 1,000 lines of C, unless no subtask is left to merge it with.
 
-For each subtask, do a back-of-envelope estimate before you write it into `PLAN.md`, and again
-before you start it:
-
-- Input: total bytes of C files the sub-agent will need to read for this subtask (use
-  `wc -c` or the line counts you already gathered), divided by ~4 to get tokens.
-- Output: about C lines × 1.2 Rust lines, at about 10 tokens per line.
-- Tool overhead: each grep/ls/build-error round-trip costs a few hundred to a
-  few thousand tokens.
-
 Subtask boundaries do NOT need to align with file boundaries. Split a large C file by function
 group (e.g. `api_encode` and its callees, `api_decode` and its callees) where few calls cross the
-cut, and give the subtasks on both sides the signatures of the functions at the cut. For the
-calls between files, see the dependency order of the scout replies and the section "Functions" of
-the scout reports.
+cut, and give the subtasks on both sides the signatures of the functions at the cut. Give each
+part its own Rust files. Do not join subtasks, or the parts of a split file, to avoid merge
+conflicts. For the calls between files, see the dependency order of the scout replies and the
+section "Functions" of the scout reports.
 
 A subtask is something that you can dispatch after a compaction from
 `PLAN.md` alone: its C files/functions, its dependencies, and the scout report
@@ -164,20 +156,8 @@ Decide these yourself, from the scout reports, and record them in `PLAN.md`:
    library to link when there is no crate (see "External dependencies" in
    `inputs/prompts/translate/translation_rules.md`).
 
-Send each subtask to a translator. Its prompt has this form, and no rules:
-
-```
-Read inputs/prompts/translate/translator.md and do the task in it.
-Checkout: wt/<name> (branch <name>).
-Subtask <Tn>: <name>.
-C files and functions: <list; give each C file as a path that starts with inputs/c_src/>.
-Rust files to write: <list>.
-Dependencies: <the subtasks that this one depends on, and where their types and functions are: the Rust files on main, or the sections of scout/REPORT_<n>.md>.
-External dependencies: <the decision of PLAN.md for each one that the subtask uses, or "none">.
-Scout report sections: <sections of scout/REPORT_<n>.md>.
-Renaming macros: <the macros that rename its functions, from the scout reports, or "none">.
-Feature names: <from `cargo_features.py names`, or "none">.
-```
+Send each subtask to a translator. Its prompt has the form of "Task message" in
+`inputs/prompts/translate/translator.md`, and no rules.
 
 Add the lines that `inputs/prompts/translate/safety_main.md` gives, and the lines that the
 additional prompt files of this run give for special subtasks (for example data tables). Use the
@@ -203,7 +183,7 @@ The naming contract for those features is `inputs/prompts/cargo_features.md`. Wr
 
 Order the subtasks of `PLAN.md` by their dependencies, from the bottom up: the types and the
 functions that other code uses come first, and the program entry point comes last. Put the
-subtasks of a dependency cycle into one subtask when it fits the window (0.4). When it does not
+subtasks of a dependency cycle into one subtask when it fits the limit (0.4). When it does not
 fit, put the subtasks of the cycle in the order that leaves the fewest calls from an earlier
 subtask to a later one. The "depends on" of a subtask then names only subtasks before it.
 `inputs/prompts/translate/safety_main.md` tells how a call to a later subtask gets its interface.
@@ -215,9 +195,13 @@ subtask to a sub-agent, all of them at the same time, in one message. After each
 completes:
 
 1. Merge its branch into `main` (see `inputs/prompts/git_main.md`).
-2. Mark the subtask `[x]` in `PLAN.md`. When its reply names items that it did not finish, keep
-   in its line only what is done, and add a new unchecked line for the unfinished items. Add the
-   new line to the "depends on" of the subtasks that need these items.
+2. Mark the subtask `[x]` in `PLAN.md`. When its reply names an unfinished item or a reduced
+   translation ("No reduced translations" of `inputs/prompts/translate/translation_rules.md`),
+   in any part of the reply, keep in its line only what is done. Add a new unchecked line that
+   names the subtask and what is missing, and send it to a translator as a new subtask. The line
+   stays in `PLAN.md` after it is done. Add the new line to the "depends on" of the subtasks
+   that need these items. Never record such an item as a note or a limitation, and never judge
+   that the gate does not need it.
 3. Append any relevant decision/pitfall to "Notes for future-me" in `PLAN.md`.
 4. Send the subtasks that are now ready.
 
@@ -255,8 +239,9 @@ this prompt:
 Read inputs/prompts/translate/reviewer.md and do the task in it.
 ```
 
-Send the fixes for its findings to translators (Step 1). Do the small build fixes yourself. Merge
-the fixes.
+Write each finding as a line in "Review findings" of `PLAN.md`, and send it to a translator as a
+new subtask (Step 1). Do the small build fixes yourself. Merge the fixes. Then send the reviewer
+again, until its check 6 has no findings.
 
 Mark the whole plan complete in `PLAN.md`, with a final note, only after the findings are fixed.
 

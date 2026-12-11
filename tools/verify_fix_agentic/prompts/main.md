@@ -27,7 +27,7 @@ each kind that it has in the same way:
 
 The concrete mechanism you use to compare C against Rust — how you build each
 side and where you write the comparison — is described in the method prompt files
-of this run (see **Step 3**). Everything before it (`PLAN.md`, the hypothesis
+of this run (see **Step 4**). Everything before it (`PLAN.md`, the hypothesis
 log, the surface files, the rules) applies regardless of which comparison
 mechanism you use.
 
@@ -41,7 +41,8 @@ whenever you are unsure — do not work from memory.
 | Role | Prompt file | When |
 |---|---|---|
 | surface | `inputs/prompts/verify/surface.md` | Step 2: writes one surface file, or does the cfg completeness check |
-| tester | `inputs/prompts/verify/tester.md` | Step 3: writes the tests of one group of entry points |
+| translator | `inputs/prompts/translate/translator.md` | Step 3: translates the missing code of one gap |
+| tester | `inputs/prompts/verify/tester.md` | Step 4: writes the tests of one group of entry points |
 | fixer | `inputs/prompts/verify/fixer.md` | each fix of the Rust code or of a test: a divergence, a missing entry of `ENTRY_POINTS.md`, or a test that does not build |
 | reviewer | `inputs/prompts/verify/reviewer.md` | the completion gate: the final review |
 
@@ -58,9 +59,9 @@ particular attention to the "Notes for future-me" section the translation
 agent may have flagged specific concerns (e.g. "macro renames", "padding
 edge cases") that point directly at likely bug sites.
 
-`PLAN.md` is the state file of the translation stage, which is complete. It gives
-background. It does not give rules for your stage: your rules are only in the
-prompt files.
+`PLAN.md` is the state file of the translation stage, which has ended. It gives
+background. It does not prove that the translation is complete (Step 2), and it
+does not give rules for your stage: your rules are only in the prompt files.
 
 If `PLAN.md` does not exist, the project was small enough that the translator
 chose not to write one; proceed without it.
@@ -129,8 +130,9 @@ are only in the prompt files.
 
 After the first actions of `inputs/prompts/main_agent.md`:
 
-1. Find the first hypothesis with status `open` or `confirmed` (but not yet
-   `fixed`). That is your current work item.
+1. Find the first open line of "Translation gaps", or else the first hypothesis
+   with status `open` or `confirmed` (but not yet `fixed`). That is your current
+   work item.
 2. Resume from its `Action taken` field. Do not redo work already logged.
 3. If the very first hypothesis you form already exists with status
    `confirmed` or `fixed`, you are in a thrashing loop — stop, re-read the
@@ -140,7 +142,7 @@ After the first actions of `inputs/prompts/main_agent.md`:
 
 ## Step 2: Map the verification surfaces
 
-Before you write any test, produce two files in the working directory.
+Before you write any test, produce the surface files in the working directory.
 `ENTRY_POINTS.md` is the test plan: the tests cover its entry points, and the
 completion gate checks them. Build the C reference, the Rust artifacts and the test binary
 first: the library `.so` and the executable, for each kind the program has, and every build
@@ -152,7 +154,7 @@ built artifacts, and writes exactly one file. Its prompt has this form:
 
 ```
 Read inputs/prompts/verify/surface.md and do the task in it.
-Your part: <ENTRY_POINTS.md | CONFIGS.md | the cfg completeness check>.
+Your part: <ENTRY_POINTS.md | CONFIGS.md | TRANSLATION_GAPS.md | the cfg completeness check | surface/<aspect>.md: the scope and the C files of the aspect>.
 Built artifacts: <the paths of the C and the Rust library and executable>.
 ```
 
@@ -160,11 +162,19 @@ Built artifacts: <the paths of the C and the Rust library and executable>.
 |---|---|
 | `ENTRY_POINTS.md` | the entry points: the exported symbols, and the options and commands of the executable |
 | `CONFIGS.md` | the conditional compilation: the macros and the conditional regions |
+| `TRANSLATION_GAPS.md` | what the translation lacks: the C code that has no Rust code, or a reduced one |
 | the cfg completeness check | each region of `CONFIGS.md`, checked and corrected in `src/` |
+| `surface/<aspect>.md` | the items of one aspect of the input, for a program that `ENTRY_POINTS.md` divides into aspects |
 
-Dispatch `ENTRY_POINTS.md` and `CONFIGS.md` in parallel. When `CONFIGS.md` is
-complete, dispatch the cfg completeness check. Step 3 starts when `ENTRY_POINTS.md`
-is complete. It does not wait for the cfg completeness check.
+Dispatch `ENTRY_POINTS.md`, `CONFIGS.md` and `TRANSLATION_GAPS.md` in parallel. When `CONFIGS.md` is
+complete, dispatch the cfg completeness check. Step 4 starts when `ENTRY_POINTS.md`
+is complete and Step 3 is done. It does not wait for the cfg completeness check.
+
+For a program whose behavior depends on the structure of its input (an interpreter or a compiler
+is the common case), `ENTRY_POINTS.md` lists only the aspects of the input. Decide yourself
+whether the program is of this kind, also when the sub-agent of `ENTRY_POINTS.md` did not say
+so. Then, when `ENTRY_POINTS.md` is complete, dispatch the part `surface/<aspect>.md` for each
+aspect, in parallel. The testers of an aspect start when its file exists.
 
 The sub-agent of `ENTRY_POINTS.md` reports the diff, and the differences between
 the two executables. It does not change any code. When the diff is not empty,
@@ -172,11 +182,23 @@ dispatch a separate sub-agent (a fixer) to resolve it (add the export or the wir
 missing C source). Do not stub a missing entry to empty the diff. A stub
 that claims behavior is worse than a missing entry.
 
-Step 3 tests the entry points ("Tests" of `inputs/prompts/verify/verify_rules.md`) and the
+Step 4 tests the entry points ("Tests" of `inputs/prompts/verify/verify_rules.md`) and the
 generic boundaries of `inputs/prompts/verify/verify_rules.md`. The notes that "Tests" asks for
 are yours: write them in `ENTRY_POINTS.md` from the replies of the testers.
 
-## Step 3: Test and fix
+## Step 3: Complete the translation
+
+Close every gap of `TRANSLATION_GAPS.md`. A row is a gap also when no test fails, for example a
+deviation from the C code that `PLAN.md` records. The size or the difficulty of a gap is not a
+reason to leave it open.
+
+Send a translator for each gap, in its own git worktree. Its prompt has the form of "Task
+message" in `inputs/prompts/translate/translator.md`, with the gap (G<n>) as its subtask. One
+translator gets at most 5,000 lines of C: split a larger gap by function groups. Merge each
+branch, and build again. Record each gap in "Translation gaps" of `VERIFY.md` when you send its
+translator, and the result when it returns. The lines stay after the gap is closed.
+
+## Step 4: Test and fix
 
 The method prompt files of this run tell how you build both sides, where the tests are, and how
 you run them. `inputs/prompts/run.md` marks each of them as a method prompt file, in its list of
@@ -184,13 +206,15 @@ the additional prompt files for the main agent. Do what they tell.
 
 Give the writing of the tests to tester sub-agents. Split the entry points of `ENTRY_POINTS.md`
 into related groups, for example an area of the API or a family of commands, and send
-one tester for each group, in parallel, each in its own git worktree. Do not write the tests
+one tester for each group, in parallel, each in its own git worktree. For an aspect file, the
+groups are parts of its items: split a long file among several testers. Do not write the tests
 yourself: your context is for the hypotheses and the results. Send a tester with this prompt:
 
 ```
 Read inputs/prompts/verify/tester.md and do the task in it.
 Checkout: <wt/<name> (branch <name>)>.
 Your part: <the entry points of the group>.
+Aspect file: <surface/<aspect>.md, or "none">.
 Test file: <the path of a new test file for this part, where the method prompt files tell>.
 More prompt files: <every method prompt file of this run>.
 ```
@@ -205,6 +229,7 @@ Work through this checklist before you declare verification complete. Passing
 tests on the inputs you happened to pick are not completion. Re-read this
 list after your last fix.
 
+- [ ] "Translation gaps" of `VERIFY.md` has no open line.
 - [ ] `ENTRY_POINTS.md` has no open missing-entry rows. For the library, the
       `nm -D` symbol diff between the C `.so` and the Rust `.so` is empty. The
       diff compares the symbol names: the symbol versions (`@@NODE`) of the C

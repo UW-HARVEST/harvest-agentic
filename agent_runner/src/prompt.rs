@@ -36,6 +36,14 @@ const HARVEST_FILES: [(&str, &str); 7] = [
     ),
 ];
 
+/// The prompt file that tells how to find the code that a translation lacks, by its name in
+/// `inputs/prompts/`. Only the stages whose agents read it write it: it names a prompt file of
+/// the translate stage.
+pub const COMPLETENESS_FILE: (&str, &str) = (
+    "completeness.md",
+    include_str!("../prompts/completeness.md"),
+);
+
 /// The notices that are specific to the agent runtime of the run. Each backend has its text in
 /// `prompts/runtime_<agent>.md`: how to use a feature of the runtime, or an upstream bug and the
 /// behavior that avoids it. Remove the item of a bug when the upstream fix ships.

@@ -73,9 +73,7 @@ first. Each subtask:
 
 - has a list of files or functions, the subtasks that it depends on, and the files of other
   groups that it uses,
-- fits in one context window: C input + Rust output + tool overhead is at most 30% of the window.
-  Rust output is about C lines × 1.2 lines, at about 10 tokens per line. Split a file that is too
-  large for this into function groups.
+- has at most 5,000 lines of C. Split a file that is too large for this into function groups.
 - has at least 1,000 lines of C: merge a small subtask with closely related ones, unless no
   subtask is left to merge it with.
 
@@ -103,7 +101,7 @@ Reply with only these sections, in at most 80 lines.
 
 ### Proposed subtasks
 
-- [ ] S<n>.1: <name> — files/functions: <list> — estimated output: ~Nk tokens — depends on: <other subtasks> — uses from other groups: <files, or "none">
+- [ ] S<n>.1: <name> — files/functions: <list> — C lines: <N> — depends on: <other subtasks> — uses from other groups: <files, or "none">
 
 ### Risks
 

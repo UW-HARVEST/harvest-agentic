@@ -47,7 +47,10 @@ Your task message gives:
 6. After a fix of the Rust code, compare C and Rust on more inputs of the same feature, not only
    the input of the problem: other modes, options and edge values of the functions that you
    changed. A bug often has neighbors. Fix the divergences that you find in the same way, and
-   report them.
+   report them. After a fix that changes a size, a capacity, or what a function accepts or
+   rejects, add a differential test that uses the object at the boundary value: a test that the
+   call succeeds is not enough. When the fix removes a deviation from the C code that `PLAN.md`
+   or a file in `scout/` records, also compare C and Rust on the callers that relied on it.
 7. When your task gives you a git worktree, commit your work on its branch.
 
 ## Reply

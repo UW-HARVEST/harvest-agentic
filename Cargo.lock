@@ -3368,6 +3368,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "tracing",
+ "translate_agentic",
 ]
 
 [[package]]

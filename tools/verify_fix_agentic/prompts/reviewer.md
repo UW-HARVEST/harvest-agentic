@@ -31,26 +31,29 @@ Rules:
 
 ## Checks
 
-1. Every entry point of `ENTRY_POINTS.md` has a test that calls it, or a note that carries evidence
+1. Every entry point of `ENTRY_POINTS.md`, and every item of an aspect file
+   `surface/<aspect>.md`, has a test that uses it, or a note that carries evidence
    ("Evidence" of `inputs/prompts/verify/verify_rules.md`). Search the test files for the name
-   of each entry point.
+   of each one.
 2. Every hypothesis with the status `confirmed` or `fixed` has a passing test.
 3. All tests pass.
 4. Every whole feature has coverage of the C code, or a note that carries evidence. Read the
    table of the coverage run of all tests, when the method prompt files give one. Lower coverage
    inside a tested feature is not a finding.
 5. Compare C and Rust yourself, on inputs that the tests do not use. Start with the entry points
-   that have the fewest tests.
+   that have the fewest tests. Also measure the run time of both sides on a few large inputs
+   ("Ground truth" of `inputs/prompts/verify/verify_rules.md`).
 
 ## Findings
 
 A finding shows that the Rust can be wrong, or that a fix is not proven:
 
-- an entry point has no test, and no note with evidence;
+- an entry point or an item of an aspect file has no test, and no note with evidence;
 - a whole feature has no coverage, and no note with evidence;
 - a hypothesis with the status `confirmed` or `fixed` has no test, or its test fails;
 - a test fails;
-- you ran an experiment, and C and Rust give different results.
+- you ran an experiment, and C and Rust give different results, or Rust goes over the run-time
+  limit of "Ground truth".
 
 Do not report other things.
 

@@ -39,8 +39,10 @@ Context window: <sub-agent window from 0.1>. Output token limit: <sub-agent outp
 
 Each designer writes its design file `scout/safe_wrapper/DESIGN_<unit>.md` and its files of the
 code skeleton `scout/safe_wrapper/skeleton/`, and replies with its open interfaces: what it
-assumed about other units, or needs from them. Decide the open interfaces of a unit before you
-send the designers that build on it, and give them your decisions.
+assumed about other units, or needs from them. The skeleton has the file layout of "Files" in
+`inputs/prompts/translate/safe_wrapper_designer.md`: files of `src/`, by C file. Do not give a
+designer another layout. Decide the open interfaces of a unit before you send the designers that
+build on it, and give them your decisions.
 
 Then you own the design. You fix the skeleton and the bad signatures. Also send a designer for an
 interface that the skeleton does not have.
@@ -62,7 +64,7 @@ interface that the skeleton does not have.
     signatures between subtasks. Thus, send all of them at the same time when it is merged
     (Step 3). The skeleton has no CLI code: a CLI subtask also depends on other CLI subtasks, by
     the dependency order of the scout replies (Step 2). Keep the CLI code in one subtask when it
-    fits the window.
+    fits the limit (0.4).
   - The subtask of a C file `X.c` writes `src/internal/X.rs` and `src/api/X.rs`, or
     `src/cli/X.rs` for a file of CLI code. The wrapper types of `wrap` are their own subtasks,
     and a C module that the design wraps whole (8.2) goes into them. One subtask owns each file
@@ -78,4 +80,5 @@ interface that the skeleton does not have.
   allocations that C does not make (S5). Decide how to handle each one, and write it in "Notes for
   future-me".
 - At the end, `grep -rn 'todo!' src/` finds nothing. The prompt of the reviewer (Step 4) also
-  contains this line: `Also read inputs/prompts/translate/safe_wrapper_reviewer.md.`
+  contains this line: `Also read inputs/prompts/translate/safe_wrapper_reviewer.md.` The
+  findings of its check are defects, not notes: send each one to a designer or a translator.

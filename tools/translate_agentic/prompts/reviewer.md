@@ -11,6 +11,7 @@ Read these files first:
 - `inputs/prompts/runtime.md`
 - `inputs/prompts/translate/completion_gate.md`
 - `inputs/prompts/translate/translation_rules.md`
+- `inputs/prompts/completeness.md`
 - `inputs/prompts/output_spec.md`
 - `inputs/prompts/cargo_features.md`
 
@@ -33,7 +34,8 @@ Rules:
 ## Checks
 
 1. Build every configuration: `cargo build --release` with the default features, and each
-   configuration of `inputs/prompts/cargo_features.md`.
+   configuration of `inputs/prompts/cargo_features.md`. A setting of `Cargo.toml` that changes
+   the optimization of the release profile is a finding.
 2. When the C build makes a library, or an executable that exports symbols of the C code, build
    the C code out of tree (`cmake -S inputs/c_src -B scratch/<build name>`). Compare the `nm -D`
    output of each C shared library with the Rust library, and of each such C executable with
@@ -47,6 +49,10 @@ Rules:
    code must not be only on the branch of the subtask. A merge must not have replaced it with an
    older version or a placeholder. Use `git log` and `git diff <branch> main -- <file>` when a file
    looks incomplete.
+6. Find the missing code of all of `src/`, as `inputs/prompts/completeness.md` tells. Read
+   `PLAN.md` completely: each unchecked line is a finding. So is each statement, in a line or in
+   a note, that something is unfinished, simplified, approximated, deferred, a limitation or
+   left for a later stage, unless a later line shows that its fix is merged.
 
 ## Reply
 

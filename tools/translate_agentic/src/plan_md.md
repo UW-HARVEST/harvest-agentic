@@ -21,14 +21,20 @@ than glibc ("none" when there is none):
 ## Translation subtasks
 All subtasks together cover all of the C source. One line for each subtask:
 
-- [ ] T1: <name> — files/functions: <list> — estimated output: ~Nk tokens — depends on: <other Tx>
+- [ ] T1: <name> — files/functions: <list> — C lines: <N> — depends on: <other Tx>
 - [ ] T2: ...
 - [x] T3: ...   <!-- mark done when all of its items are done and merged into main -->
+- [ ] T4: <name> — unfinished in <Tx>: <what is missing> — files/functions: <list> — C lines: <N> — depends on: <other Tx>
 
 ## Smoke tests
 One line for each main feature of the completion gate:
 
 - <feature> — input: <...> — run-time files and environment: <..., or "none"> — result: <C ran without error: yes/no; Rust: same as C, or the difference>
+
+## Review findings
+One line for each finding of a review. The lines stay after the fix:
+
+- <check number>: <the finding> — fixed by: <Tx> — result: <fixed, or open with the reason>
 
 ## Notes for future-me (post-compaction)
 - Decisions already made and why

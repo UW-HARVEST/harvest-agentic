@@ -55,6 +55,15 @@ const METHOD_LIBLOADING: (&str, &str) = (
 );
 /// The FuzzTest part of the gtest method, written only when fuzzing is enabled.
 const FUZZTEST: (&str, &str) = ("fuzztest.md", include_str!("../prompts/fuzztest.md"));
+/// The part of the main agent for a translation to the safe API wrapper design.
+const SAFE_WRAPPER: (&str, &str) = (
+    "safe_wrapper.md",
+    include_str!("../prompts/safe_wrapper.md"),
+);
+
+/// The directory of the crate, relative to it, in which a translate stage with safe_wrapper
+/// leaves its design files.
+const SAFE_WRAPPER_DESIGN_DIR: &str = "scout/safe_wrapper";
 
 /// Directory (inside the workspace) holding the gtest/fuzztest verification
 /// environment. Materialized for the gtest harness and stripped before freeze.
@@ -124,11 +133,15 @@ impl Tool for VerifyFixAgentic {
         config.validate();
 
         let agent = context.config.agentic_agent;
-        let kit = Kit::new(&config, context.config.profile)?;
         let cargo_package = context
             .ir_snapshot
             .get::<CargoPackage>(inputs[0])
             .ok_or("No CargoPackage representation found in IR")?;
+        let kit = Kit::new(
+            &config,
+            context.config.profile,
+            is_safe_wrapper(cargo_package),
+        )?;
         let raw_source = context
             .ir_snapshot
             .get::<RawSource>(inputs[1])
@@ -192,6 +205,8 @@ impl Tool for VerifyFixAgentic {
 enum Kit {
     /// The HARVEST pipeline.
     Harvest {
+        /// The crate is a translation to the safe API wrapper design.
+        safe_wrapper: bool,
         /// The prompt files that the options add for the main agent.
         additional: Vec<AdditionalPrompt>,
     },
@@ -200,12 +215,14 @@ enum Kit {
 }
 
 impl Kit {
-    /// What the stage gives its agent in a run with `profile`. Fails for a baseline that has
-    /// no verify stage, or when the config sets an option of the HARVEST pipeline.
-    fn new(config: &Config, profile: Profile) -> Result<Self, String> {
+    /// What the stage gives its agent in a run with `profile`, for a crate that is a
+    /// translation to the safe API wrapper design or not (`safe_wrapper`). Fails for a baseline
+    /// that has no verify stage, or when the config sets an option of the HARVEST pipeline.
+    fn new(config: &Config, profile: Profile, safe_wrapper: bool) -> Result<Self, String> {
         match profile {
             Profile::Harvest => Ok(Kit::Harvest {
-                additional: additional_prompts(config),
+                safe_wrapper,
+                additional: additional_prompts(config, safe_wrapper),
             }),
             Profile::Actor => {
                 config.check_baseline(profile)?;
@@ -234,7 +251,7 @@ impl Kit {
             agent,
             case,
             arm: match self {
-                Kit::Harvest { additional } => Arm::Harvest {
+                Kit::Harvest { additional, .. } => Arm::Harvest {
                     additional_prompts: additional,
                     stage_facts: &[],
                 },
@@ -251,7 +268,7 @@ impl Kit {
             prompt_record_dir: config.prompt_record_dir.as_deref(),
             rust_toolchain,
         })?;
-        if matches!(self, Kit::Harvest { .. }) {
+        if let Kit::Harvest { safe_wrapper, .. } = self {
             if config.verify_harness == VerifyHarness::Gtest {
                 materialize_verify_env(case, config.fuzz)?;
                 info!(
@@ -259,19 +276,33 @@ impl Kit {
                     config.fuzz
                 );
             }
-            write_stage_files(case)?;
+            write_stage_files(case, *safe_wrapper)?;
         }
         Ok(prepared)
     }
 }
 
-/// The prompt files that the options of the run add for the main agent: the method files, and the
-/// tool wishlist when it is on. `agent_runner` writes them and lists them in `run.md`. The harness
-/// selects the method, and fuzzing adds its part to the gtest one.
-fn additional_prompts(config: &Config) -> Vec<AdditionalPrompt> {
+/// Whether `package` is a translation to the safe API wrapper design: it has the design files.
+/// The crate tells this in every run, also when the snapshot has no record of the configuration
+/// of its translate stage.
+fn is_safe_wrapper(package: &CargoPackage) -> bool {
+    let files = package.dir.files_recursive();
+    files
+        .iter()
+        .any(|(path, _)| path.starts_with(SAFE_WRAPPER_DESIGN_DIR))
+}
+
+/// The prompt files that the options of the run add for the main agent: the method files, the
+/// part for a translation to the safe API wrapper design (`safe_wrapper`), and the tool wishlist
+/// when it is on. `agent_runner` writes them and lists them in `run.md`. The harness selects the
+/// method, and fuzzing adds its part to the gtest one.
+fn additional_prompts(config: &Config, safe_wrapper: bool) -> Vec<AdditionalPrompt> {
     let stage = AgentPhase::Verify.prompt_dir();
     let method = "method prompt file: how you build, write and run the tests";
     let mut files = Vec::new();
+    if safe_wrapper {
+        files.push((SAFE_WRAPPER, "the design that the crate follows"));
+    }
     match config.verify_harness {
         VerifyHarness::Gtest => {
             files.push((METHOD_GTEST, method));
@@ -297,10 +328,18 @@ fn additional_prompts(config: &Config) -> Vec<AdditionalPrompt> {
 }
 
 /// Writes the files of a HARVEST stage. Into `inputs/prompts/verify/`: the prompt
-/// files of the stage. Into the workspace: `VERIFY.md`, the state file of the main agent. A
-/// log that an earlier verification left in the crate stays: the agent continues it.
-fn write_stage_files(case: &CaseDir) -> std::io::Result<()> {
+/// files of the stage. Into `inputs/prompts/translate/`: the files of the translate stage for a
+/// translator, which translates the code that the crate lacks, in the mode of the crate
+/// (`safe_wrapper`). Into `inputs/prompts/`: the file on missing code. Into the workspace:
+/// `VERIFY.md`, the state file of the main agent. A log that an earlier verification left in
+/// the crate stays: the agent continues it.
+fn write_stage_files(case: &CaseDir, safe_wrapper: bool) -> std::io::Result<()> {
     case.write_prompts(AgentPhase::Verify.prompt_dir(), &STAGE_FILES)?;
+    case.write_prompts(
+        AgentPhase::Translate.prompt_dir(),
+        &translate_agentic::translator_files(safe_wrapper),
+    )?;
+    case.write_prompts("", &[agent_runner::COMPLETENESS_FILE])?;
     let state = case.workspace().join("VERIFY.md");
     if !state.exists() {
         fs::write(state, VERIFY_MD)?;
@@ -946,7 +985,10 @@ exit 86
         assert!(cml.contains("-fsanitize-coverage=inline-8bit-counters"));
         assert!(cml.contains("set(FUZZTEST_FUZZING_MODE OFF)"));
         assert!(!cml.contains("fsanitize=address"));
-        assert!(!cml.lines().any(|line| line.trim() == "fuzztest_setup_fuzzing_flags()"));
+        assert!(
+            !cml.lines()
+                .any(|line| line.trim() == "fuzztest_setup_fuzzing_flags()")
+        );
         assert!(!cml.contains("-DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION"));
         assert!(cml.contains(FUZZTEST_GIT_TAG));
         assert!(!cml.contains("GTest::gtest_main"));
@@ -975,7 +1017,17 @@ exit 86
         config: &Config,
         check: impl Fn(&CaseDir),
     ) -> Received {
-        let kit = Kit::new(config, profile).unwrap();
+        let kit = Kit::new(config, profile, false).unwrap();
+        received_from(&kit, agent, config, check)
+    }
+
+    /// What the agent receives from the stage of `kit`, as [`prepared_stage`] prepares it.
+    fn received_from(
+        kit: &Kit,
+        agent: AgentKind,
+        config: &Config,
+        check: impl Fn(&CaseDir),
+    ) -> Received {
         let case = CaseDir::new().unwrap();
         fs::create_dir_all(case.c_src()).unwrap();
         fs::write(case.c_src().join("toy.c"), "int toy;\n").unwrap();
@@ -997,9 +1049,11 @@ exit 86
     }
 
     /// Runs `check` on a case directory that holds the files of a HARVEST run with `config`, as
-    /// the tool writes them.
-    fn with_stage_files(config: &Config, check: impl Fn(&CaseDir)) {
-        prepared_stage(Profile::Harvest, AgentKind::Claude, config, check);
+    /// the tool writes them for a crate that is a translation to the safe API wrapper design or
+    /// not (`safe_wrapper`).
+    fn with_stage_files(config: &Config, safe_wrapper: bool, check: impl Fn(&CaseDir)) {
+        let kit = Kit::new(config, Profile::Harvest, safe_wrapper).unwrap();
+        received_from(&kit, AgentKind::Claude, config, check);
     }
 
     /// The files that the reader of `entry` must read, without `entry`.
@@ -1013,22 +1067,53 @@ exit 86
     #[test]
     #[cfg_attr(miri, ignore)]
     fn prompt_files_are_consistent_for_every_method() {
-        for (harness, fuzz, method) in [
-            ("gtest", true, &["method_gtest.md", "fuzztest.md"][..]),
-            ("gtest", false, &["method_gtest.md"][..]),
-            ("libloading", false, &["method_libloading.md"][..]),
+        for (harness, fuzz, safe_wrapper, method) in [
+            (
+                "gtest",
+                true,
+                false,
+                &["method_gtest.md", "fuzztest.md"][..],
+            ),
+            ("gtest", true, true, &["method_gtest.md", "fuzztest.md"][..]),
+            ("gtest", false, false, &["method_gtest.md"][..]),
+            ("libloading", false, false, &["method_libloading.md"][..]),
+            ("libloading", false, true, &["method_libloading.md"][..]),
         ] {
             let config = config(serde_json::json!({
                 "verify_harness": harness, "fuzz": fuzz, "tool_wishlist": true,
             }));
-            with_stage_files(&config, |case| {
+            with_stage_files(&config, safe_wrapper, |case| {
                 let inputs = case.inputs();
                 assert_eq!(
                     agent_runner::prompt_check::problems(&inputs).unwrap(),
                     [""; 0],
-                    "{harness} fuzz={fuzz}"
+                    "{harness} fuzz={fuzz} safe_wrapper={safe_wrapper}"
                 );
                 let files = agent_runner::prompt_check::load(&inputs).unwrap();
+                // The part for a translation to the safe API wrapper design is there only for
+                // such a crate, and run.md lists it. Without it, no file has a word of the
+                // design.
+                let part = "verify/safe_wrapper.md";
+                assert_eq!(files.contains_key(part), safe_wrapper);
+                assert_eq!(
+                    files["run.md"].contains(&format!("`inputs/prompts/{part}`: ")),
+                    safe_wrapper
+                );
+                for (name, text) in files.iter().filter(|_| !safe_wrapper) {
+                    let text = text.to_ascii_lowercase();
+                    for word in ["safe_wrapper", "safe api", "wrapper", "design.md"] {
+                        assert!(!text.contains(word), "{name} reveals {word}");
+                    }
+                }
+                // A translator reads the files of the translate stage, in the mode of the
+                // crate.
+                for (name, text) in translate_agentic::translator_files(safe_wrapper) {
+                    assert_eq!(files[&format!("translate/{name}")], text, "{name}");
+                }
+                assert_eq!(
+                    files.contains_key("translate/safe_wrapper_designer.md"),
+                    safe_wrapper
+                );
                 // Only the method files of this run are there, and run.md lists each of them
                 // under the name that main.md uses for them.
                 for name in ["method_gtest.md", "method_libloading.md", "fuzztest.md"] {
@@ -1047,7 +1132,7 @@ exit 86
     #[test]
     #[cfg_attr(miri, ignore)]
     fn each_reader_must_read_the_files_of_its_rules() {
-        with_stage_files(&config(serde_json::json!({})), |case| {
+        with_stage_files(&config(serde_json::json!({})), false, |case| {
             let files = agent_runner::prompt_check::load(&case.inputs()).unwrap();
             let subagent = [
                 "anti_cheating.md",
@@ -1083,9 +1168,14 @@ exit 86
             fixer.sort();
             assert_eq!(must_read(&files, "verify/fixer.md"), fixer);
             // A role file names every file itself: a sub-agent does not follow a chain.
-            for role in ["surface.md", "tester.md", "fixer.md", "reviewer.md"] {
-                let not_listed =
-                    agent_runner::prompt_check::not_listed(&files, &format!("verify/{role}"));
+            for role in [
+                "verify/surface.md",
+                "verify/tester.md",
+                "verify/fixer.md",
+                "verify/reviewer.md",
+                "translate/translator.md",
+            ] {
+                let not_listed = agent_runner::prompt_check::not_listed(&files, role);
                 assert_eq!(not_listed, [""; 0], "{role}");
             }
             // The generic boundaries have one copy, which the main agent and the method files name.
@@ -1099,9 +1189,15 @@ exit 86
                 assert_eq!(must_read(&files, part), [""; 0], "{part}");
             }
             // The main prompt names the role files.
-            for role in ["surface.md", "tester.md", "fixer.md", "reviewer.md"] {
+            for role in [
+                "verify/surface.md",
+                "verify/tester.md",
+                "verify/fixer.md",
+                "verify/reviewer.md",
+                "translate/translator.md",
+            ] {
                 assert!(
-                    files["verify/main.md"].contains(&format!("inputs/prompts/verify/{role}")),
+                    files["verify/main.md"].contains(&format!("inputs/prompts/{role}")),
                     "{role}"
                 );
             }
@@ -1111,7 +1207,7 @@ exit 86
     #[test]
     #[cfg_attr(miri, ignore)]
     fn state_file_holds_state_and_no_rules() {
-        with_stage_files(&config(serde_json::json!({})), |case| {
+        with_stage_files(&config(serde_json::json!({})), false, |case| {
             let text = fs::read_to_string(case.workspace().join("VERIFY.md")).unwrap();
             assert!(text.contains("## Hypothesis log") && text.contains("### H<N>:"));
             assert!(!text.contains("Invariants") && !text.contains("inputs/prompts"));
@@ -1120,14 +1216,15 @@ exit 86
         let case = CaseDir::new().unwrap();
         let path = case.workspace().join("VERIFY.md");
         fs::write(&path, "earlier log").unwrap();
-        write_stage_files(&case).unwrap();
+        write_stage_files(&case, false).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "earlier log");
         case.finish();
     }
 
     #[test]
     fn a_baseline_refuses_the_options_of_the_harvest_pipeline() {
-        let kit = |profile, json: serde_json::Value| Kit::new(&config(json), profile).map(|_| ());
+        let kit =
+            |profile, json: serde_json::Value| Kit::new(&config(json), profile, false).map(|_| ());
         for (option, named) in [
             (
                 serde_json::json!({"verify_harness": "libloading"}),
@@ -1160,6 +1257,30 @@ exit 86
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
+    fn the_design_files_of_the_crate_tell_its_mode() {
+        let package = |files: &[&str]| {
+            let dir = tempfile::tempdir().unwrap();
+            for file in files {
+                let path = dir.path().join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, "").unwrap();
+            }
+            let read_dir = fs::read_dir(dir.path()).unwrap();
+            let (dir, _, _) = harvest_core::fs::RawDir::populate_from(read_dir).unwrap();
+            CargoPackage { dir }
+        };
+        assert!(!is_safe_wrapper(&package(&[
+            "src/lib.rs",
+            "scout/REPORT_1.md"
+        ])));
+        assert!(is_safe_wrapper(&package(&[
+            "src/lib.rs",
+            "scout/safe_wrapper/DESIGN_all.md"
+        ])));
+    }
+
+    #[test]
     fn main_prompt_only_names_the_prompt_file_of_the_stage() {
         let prompt = agent_runner::main_prompt(AgentPhase::Verify);
         assert_eq!(prompt.lines().count(), 2);
@@ -1175,16 +1296,16 @@ exit 86
     fn fuzz_is_enabled_by_default() {
         let config = config(serde_json::json!({}));
         assert!(config.fuzz);
-        let files = additional_prompts(&config);
+        let files = additional_prompts(&config, false);
         assert!(files.iter().any(|file| file.text.contains("FuzzTest")));
     }
 
     #[test]
     #[cfg_attr(miri, ignore)]
     fn disabled_fuzz_is_not_disclosed_to_the_agents() {
-        for harness in ["gtest", "libloading"] {
+        for (harness, safe_wrapper) in [("gtest", false), ("gtest", true), ("libloading", false)] {
             let config = config(serde_json::json!({"fuzz": false, "verify_harness": harness}));
-            with_stage_files(&config, |case| {
+            with_stage_files(&config, safe_wrapper, |case| {
                 let mut texts = agent_runner::prompt_check::load(&case.inputs()).unwrap();
                 texts.insert("VERIFY.md".to_owned(), VERIFY_MD.to_owned());
                 for (name, text) in texts {

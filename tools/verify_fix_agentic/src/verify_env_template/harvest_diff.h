@@ -138,7 +138,9 @@ inline std::string Explain(const Observation& c, const Observation& rust) {
 // back afterwards. `argv0` is the argv[0] of both executables in RunBoth;
 // empty means the file name of the C executable. Set it for a program that
 // changes its behavior by the name it is started under. The timeout applies to
-// each process; RunBoth runs two of them per call.
+// each process; RunBoth runs two of them per call. With `stdin_pipe`, stdin is
+// a pipe that a second process feeds with `stdin_data` while the program runs,
+// not a regular file: a read can return less than it asks for.
 struct Run {
   std::vector<std::string> args;
   std::string stdin_data;
@@ -146,7 +148,9 @@ struct Run {
   std::map<std::string, std::string> env;
   std::vector<std::string> output_files;
   double timeout_secs = 3;
-  std::string argv0;  // last, so that brace initialization of the fields above keeps working
+  // The two fields below are last, so that brace initialization of the fields above keeps working.
+  std::string argv0;
+  bool stdin_pipe = false;
 };
 
 // The observable result of one run. `error` is set when the run could not be
@@ -174,8 +178,9 @@ inline std::string ReadFile(const std::filesystem::path& p) {
 
 // Runs `exe` once with argv[0] = `argv0` in the directory `base`, which it
 // empties first: a working directory and a HOME inside `base`, a fixed small
-// environment plus `run.env`, stdin from a file, and stdout and stderr to files
-// (so large output cannot block). The process runs in its own process group;
+// environment plus `run.env`, stdin from a file (or from a pipe of the default
+// size that a feeder process fills, with `run.stdin_pipe`), and stdout and
+// stderr to files (so large output cannot block). The process runs in its own process group;
 // the group is killed at the timeout and after the run.
 // MALLOC_PERTURB_ makes glibc malloc fill new and freed memory with non-zero
 // bytes, so a read of uninitialized or freed heap memory does not see zeros.
@@ -192,6 +197,47 @@ inline RunResult RunExecutable(const std::string& exe, const std::string& argv0,
     std::ofstream(cwd / name, std::ios::binary) << data;
   }
   std::ofstream(base / "stdin", std::ios::binary) << run.stdin_data;
+  // With `run.stdin_pipe`: the read end of the pipe, and the feeder, a child of this process
+  // that writes the data with blocking writes. It ends at the end of the data, or when no
+  // process has the read end open any more (the write fails: SIGPIPE is ignored).
+  int stdin_read = -1;
+  pid_t feeder = -1;
+  if (run.stdin_pipe) {
+    int fds[2];
+    if (pipe2(fds, O_CLOEXEC) != 0) {
+      r.error = std::string("pipe: ") + std::strerror(errno);
+      return r;
+    }
+    feeder = fork();
+    if (feeder == 0) {
+      signal(SIGPIPE, SIG_IGN);
+      close(fds[0]);
+      const char* data = run.stdin_data.data();
+      size_t left = run.stdin_data.size();
+      while (left > 0) {
+        const ssize_t n = write(fds[1], data, left);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        data += n;
+        left -= static_cast<size_t>(n);
+      }
+      _exit(0);
+    }
+    close(fds[1]);
+    stdin_read = fds[0];
+    if (feeder < 0) {
+      close(stdin_read);
+      r.error = std::string("fork: ") + std::strerror(errno);
+      return r;
+    }
+  }
+  // Ends the feeder: it can still wait in a write when the program did not read all of stdin.
+  auto stop_feeder = [feeder] {
+    if (feeder > 0) {
+      kill(feeder, SIGKILL);
+      waitpid(feeder, nullptr, 0);
+    }
+  };
 
   std::vector<std::string> argv_s = {argv0};
   argv_s.insert(argv_s.end(), run.args.begin(), run.args.end());
@@ -210,14 +256,16 @@ inline RunResult RunExecutable(const std::string& exe, const std::string& argv0,
   envp.push_back(nullptr);
 
   const pid_t pid = fork();
+  if (stdin_read >= 0 && pid != 0) close(stdin_read);
   if (pid < 0) {
     r.error = std::string("fork: ") + std::strerror(errno);
+    stop_feeder();
     return r;
   }
   if (pid == 0) {
     setpgid(0, 0);
     signal(SIGPIPE, SIG_DFL);
-    const int in = open((base / "stdin").c_str(), O_RDONLY);
+    const int in = run.stdin_pipe ? stdin_read : open((base / "stdin").c_str(), O_RDONLY);
     const int out = open((base / "stdout").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
     const int err = open((base / "stderr").c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
     if (in < 0 || out < 0 || err < 0 || chdir(cwd.c_str()) != 0) _exit(126);
@@ -240,6 +288,7 @@ inline RunResult RunExecutable(const std::string& exe, const std::string& argv0,
     usleep(2000);
   }
   kill(-pid, SIGKILL);  // children the executable left behind
+  stop_feeder();
   if (!r.timed_out) {
     if (WIFEXITED(status)) r.exit_code = WEXITSTATUS(status);
     if (WIFSIGNALED(status)) r.term_signal = WTERMSIG(status);

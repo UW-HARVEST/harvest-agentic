@@ -4,6 +4,11 @@ This file is the working state of the main agent of the verification stage. It h
 rules. The hypothesis log is append-only: the main agent adds an entry for each bug hypothesis,
 and updates its status.
 
+## Translation gaps
+
+One line for each gap of `TRANSLATION_GAPS.md`. The lines stay after the gap is closed:
+- G<N>: <the gap> — translator: <branch> — result: <open, or closed: merged and built>
+
 ## Hypothesis log
 
 Format per entry:
