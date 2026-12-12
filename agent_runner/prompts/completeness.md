@@ -12,8 +12,6 @@ counts as missing: "No stubs" and "No reduced translations" of
    below, missing code is likely: read both sides, and list the C functions and branches that
    have no Rust code. A translation can be shorter for a good reason, for example a family of
    macros or of generated variants that became one generic function. Then record the reason.
-3. For a pair that is too short, take the string literals of the C file (messages, format
-   strings), and search for each one in the Rust code. A string that the Rust code does not have
-   marks a path that is not translated.
-4. Read the plan and the reports of the translation (`PLAN.md`, `scout/`) for each statement
-   that something is unfinished, simplified, approximate, deferred or a limitation.
+3. Read the records of the translation (`PLAN.md`, every file of `reports/translate/`, the
+   reports and the design files in `scout/`) for each item that they declare unfinished,
+   reduced, deferred or different from the C code.

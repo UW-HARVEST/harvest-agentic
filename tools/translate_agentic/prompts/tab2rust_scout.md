@@ -13,7 +13,7 @@ You may write in `shared/tab2rust/`. The translation sub-agents use the build th
    `python3 inputs/agent_skills/tab2rust/scripts/tab2rust.py build inputs/c_src --out shared/tab2rust/c-build`.
    If the build fails, add the CMake options of `inputs/c_src/CMakeLists.txt` as
    `-DNAME=VALUE` and try again. If it fails again, skip the rest
-   of this part and give the error in your reply.
+   of this part and give the error in your report.
 2. Detect:
    `python3 inputs/agent_skills/tab2rust/scripts/tab2rust.py detect inputs/c_src --binary <binary> [--binary <binary> ...] --json shared/tab2rust/report.json > shared/tab2rust/report.txt`.
    Give a `--binary` for each binary of step 1 that the translation covers (the library first).
@@ -45,5 +45,5 @@ You may write in `shared/tab2rust/`. The translation sub-agents use the build th
 6. At the end of each proposed subtask line, add the note paths of its files:
    `— tab2rust: scout/tab2rust/files/<...>.md`. Do not count generated tables in the output
    estimate.
-7. In your reply, add a section `### tab2rust` of at most 5 lines: the build result, the counts of
+7. In your report, add a section `### tab2rust` of at most 5 lines: the build result, the counts of
    PURE arrays, TAINTED arrays and regions, and the path of `INDEX.md`.

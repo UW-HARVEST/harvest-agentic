@@ -53,9 +53,9 @@ Your task message gives:
    or a file in `scout/` records, also compare C and Rust on the callers that relied on it.
 7. When your task gives you a git worktree, commit your work on its branch.
 
-## Reply
+## Report
 
-Reply with only these items:
+Your report has only these items:
 
 - the files and functions that you changed,
 - the cause of the problem, in one or two sentences,

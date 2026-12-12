@@ -11,6 +11,7 @@ Read these files first:
 - `inputs/prompts/runtime.md`
 - `inputs/prompts/translate/translation_rules.md`
 - `inputs/prompts/translate/safety.md`
+- `inputs/prompts/translate/pitfalls.md`
 - `inputs/prompts/output_spec.md`
 - `inputs/prompts/cargo_features.md`
 
@@ -47,7 +48,9 @@ Feature names: <from `cargo_features.py names`, or "none">.
    part that you need. Check a build detail with a scoped grep
    (`grep -n 'option(' inputs/c_src/CMakeLists.txt`).
 3. Translate every function, type, constant and macro of your subtask to Rust, by the rules of
-   `inputs/prompts/translate/translation_rules.md`. Translate each function in full: every
+   `inputs/prompts/translate/translation_rules.md`: also a file-local function and an entry
+   point that is not exported, and also when the skeleton or your task message gives no
+   signature for it. Translate each function in full: every
    branch, check and message, with the algorithm and the data structures of the C code. Use the
    names that your task gives for the code of other subtasks. For a function that is merged,
    read its definition (`grep -n 'fn NAME' src/*.rs`) and call it as it is. Do not write that
@@ -55,16 +58,16 @@ Feature names: <from `cargo_features.py names`, or "none">.
    length.
 4. Finish each function before you start the next one. Do not leave a placeholder to fill in
    later, unless your subtask is to write a skeleton.
-5. When your subtask needs a change in a file of another subtask, make the change small and tell
-   it in your reply.
+5. When your subtask needs a change in a file of another subtask, make the change small and name
+   it in your report.
 6. Before you reply, search your files with `grep` for each stub form of "No stubs" in
    `inputs/prompts/translate/translation_rules.md`. When you could not finish a function, do not
-   make it look finished: name it in your reply.
+   make it look finished: name it in your report.
 7. Commit your work on your branch.
 
-## Reply
+## Report
 
-Reply with only these items:
+Your report has only these items:
 
 - the files that you created or changed,
 - the functions or items of your subtask that are not finished, each with the reason ("none" when

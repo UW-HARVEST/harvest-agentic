@@ -16,11 +16,15 @@ the main agent only. A sub-agent does only the task that its task message gives.
 ## Tests
 - The goal of the tests is coverage of the C code: together, the tests execute the C code
   broadly.
-- `ENTRY_POINTS.md` is the test plan. Every entry point gets differential tests of its features on
-  valid inputs, and of the inputs that it rejects. This is a necessary condition of the goal,
-  not the goal: an untested entry point has no coverage. A rejection test asserts that both
-  sides return the same error code, sentinel value, or exit status and message, not only that
-  both sides fail.
+- `ENTRY_POINTS.md` is the test plan. Every entry point gets differential tests: first its
+  ordinary use, as its documentation and its header describe it, at the size that a user gives
+  it, then its other features, the boundaries and tiny buffers, and the inputs that it rejects.
+  This is a necessary condition of the goal, not the goal: an untested entry point has no
+  coverage. A rejection test asserts that both sides return the same error code, sentinel
+  value, or exit status and message, not only that both sides fail.
+- Where a result depends on the size of the data, one table-driven test steps the size by
+  factors of ten, from the smallest input to the largest that the time limit of a test allows,
+  with the cheapest options at the largest sizes.
 - Where the behavior depends on the structure of the input, as for an interpreter or a
   compiler, the aspect files `surface/<aspect>.md` list the items of the input. Every item gets
   a test.

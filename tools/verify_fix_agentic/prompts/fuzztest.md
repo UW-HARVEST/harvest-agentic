@@ -7,15 +7,10 @@ only the part of this file that its task message gives.
 
 `verify_env/` is also set up for FuzzTest,
 a property-based, coverage-guided fuzzing layer that runs on top of GoogleTest.
-It is an **additional** capability, but do not treat it as exotic. A handful of
-fixed `TEST` cases only pins down the exact inputs you happened to pick, and
-hand-chosen inputs systematically miss the regions where C and Rust diverge —
-so wherever an API has an input *dimension* worth exploring, the default should
-be a `FUZZ_TEST` over that dimension (alongside any fixed regression tests),
-not a few static values.
-
-Concretely, add a `FUZZ_TEST` covering each of these dimensions when the API
-under test has them:
+It is an **additional** capability, but do not treat it as exotic: hand-chosen
+inputs systematically miss the regions where C and Rust diverge. Add a
+`FUZZ_TEST` covering each of these input dimensions when the API under test has
+them:
 
 - **The primary input payload** — the main thing the API consumes, usually
   something like a byte stream, a string, an input program/document, or the raw
@@ -43,12 +38,14 @@ under test has them:
   reach library code that only the executable registers, escape arbitrary
   bytes into its input syntax (for example a quoted literal).
 
-Pick the mechanism per area of the API. Broad valid-path areas belong in
-`FUZZ_TEST` properties, because the fuzzer explores them far beyond what
-hand-picked inputs reach. An error path also belongs in a property when its
-triggers are cheap to express as a domain: derive invalid sizes, buffer
-offsets, or enum values from fuzz input bytes and let the fuzzer sweep them
-against the rejection contract. When a trigger is too specific for a domain,
+Pick the mechanism per area of the API. The fixed tests carry the ordinary use
+and the size steps ("Tests" of `inputs/prompts/verify/verify_rules.md`).
+`FUZZ_TEST` properties explore the content of the input and the combinations
+of the parameters, at small sizes, far beyond what hand-picked inputs reach.
+An error path also belongs in a property when its triggers are cheap to
+express as a domain: derive invalid sizes, buffer offsets, or enum values from
+fuzz input bytes and let the fuzzer sweep them against the rejection contract.
+When a trigger is too specific for a domain,
 write a fixed single-point `TEST` for it instead.
 
 Choose a domain that covers the legal range (see the domain

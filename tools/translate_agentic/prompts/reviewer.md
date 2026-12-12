@@ -44,19 +44,20 @@ Rules:
    `inputs/prompts/translate/translation_rules.md`. Read only the exported functions whose Rust
    body is very short (a few lines), and their C functions. A body that has the correct name and
    signature but does less work than the C function is a finding.
-4. Run `smoke/run.sh`. Check that its tests do what item 4 of the completion gate tells.
+4. Run `smoke/run.sh`. Check its tests against item 4 of the completion gate, sentence by
+   sentence.
 5. For each subtask that `PLAN.md` marks `[x]`, check that its code is in the files on `main`. The
    code must not be only on the branch of the subtask. A merge must not have replaced it with an
    older version or a placeholder. Use `git log` and `git diff <branch> main -- <file>` when a file
    looks incomplete.
-6. Find the missing code of all of `src/`, as `inputs/prompts/completeness.md` tells. Read
-   `PLAN.md` completely: each unchecked line is a finding. So is each statement, in a line or in
-   a note, that something is unfinished, simplified, approximated, deferred, a limitation or
-   left for a later stage, unless a later line shows that its fix is merged.
+6. Find the missing code of all of `src/`, as `inputs/prompts/completeness.md` tells. Each
+   unchecked line of `PLAN.md` is a finding. So is each item that the records of the translation
+   declare (step 3 of that file), when the code on `main` does not have its fix: check the
+   code, not the wording of the records.
 
-## Reply
+## Report
 
-Reply with a list of findings. Give each finding:
+Your report is a list of findings. Give each finding:
 
 - the check number,
 - the file and the function name (or the symbol, or the subtask),

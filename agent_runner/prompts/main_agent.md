@@ -31,7 +31,7 @@ state file keeps what you need to continue.
 - Your stage has a state file in the working directory. The prompt file of your stage names it. It
   is the record that a compaction does not remove. It holds your state, not rules: the rules are in
   the prompt files.
-- Update the state file after each event: a dispatch, a reply of a sub-agent, a decision, a test
+- Update the state file after each event: a dispatch, a report of a sub-agent, a decision, a test
   result. Then it always shows where you are.
 - Only you edit the state file. Sub-agents do not.
 - After every compaction, your first actions are: read `inputs/prompts/main_agent.md`, then the
@@ -50,16 +50,24 @@ state file keeps what you need to continue.
 - When your stage has no prompt file for the role, the prompt starts with this line:
   `Read inputs/prompts/subagent.md first.`
 - After this line, give only the facts of the task: the checkout, the files, the inputs, and the
-  reply that you need. The prompt files contain the rules. Do not copy rules into prompts.
+  items that its report must have. The prompt files contain the rules. Do not copy rules into
+  prompts.
 - When a sub-agent must read an additional prompt file, name the file in its prompt.
+- End the prompt with the line `Report: reports/<stage>/<name>.md` (`<name>`: the name of the
+  task), unless its form already has a `Report:` line.
+- A reviewer works independently of you. Do not read its prompt file. Its prompt is only the
+  lines that your stage fixes and the `Report:` line, with no facts or explanations of yours.
 - Size each task so that one sub-agent does it without a compaction (limits in
   `inputs/prompts/run.md`). A sub-agent cannot send sub-agents: you do all the splitting.
 
-## Replies of sub-agents
+## Reports of sub-agents
 
-- Read each reply: the files that the sub-agent changed, the items that it did not finish, and
-  the pitfalls that it noticed. An item that is not finished is open work: send it to a sub-agent
-  again. When the item was too large, split it first.
+- A sub-agent replies with the path of its report. Read each report: the files that the
+  sub-agent changed, the items that it did not finish, and the pitfalls that it noticed. An item
+  that is not finished is open work: send it to a sub-agent again. When the item was too large,
+  split it first.
+- Commit the report of a sub-agent that has no worktree. Never edit or delete a report: the
+  reviewer and the next stage read the reports as first-hand records.
 - Record a dispatch in the state file when you send the sub-agent. Mark an item done only after
   its sub-agent returns.
 - A response that goes over the output limit is cut off. If a sub-agent returns with truncated or

@@ -56,7 +56,7 @@ does not reach their code. For such a program, do not list the features of
 the input in this file. List only its broad aspects (for a language, for
 example: its syntax and control flow, each family of built-in functions, its
 object model, its error handling), each with its C files and one line of
-scope. Say in your reply that aspect files are needed.
+scope. Say in your report that aspect files are needed.
 
 ## An aspect file
 
@@ -72,17 +72,16 @@ combine the items.
 
 The surface of what the translation lacks. Find the missing code of all of
 `src/` as `inputs/prompts/completeness.md` tells: read that file completely
-first. `PLAN.md`, the plan of the translation, is a strong lead: its
-unchecked lines, its notes, and the deviations from the C code that it
-records. So are the files in `scout/`. The line counts of every module, and
-the reading of each module that is too short, are the systematic method.
-Write one row for each gap:
+first. The records of the translation, with the unchecked lines of `PLAN.md`,
+are a strong lead. The line counts of every module, and the reading of each
+module that is too short, are the systematic method. Write one row for each
+gap:
 
 | # | C file and functions | Rust location, or "none" | what is missing | evidence | C lines |
 |---|----------------------|--------------------------|-----------------|----------|---------|
 
-The evidence is a line of `PLAN.md`, the line counts, your reading of both
-sides, or the strings that the Rust code does not have.
+The evidence is a line of a record of the translation, the line counts, or
+your reading of both sides.
 
 ## `CONFIGS.md`
 
@@ -123,9 +122,9 @@ dropped. When you find a dropped or mistranslated region, fix
 `src/` and rebuild. The Cargo features of the build options are in
 `inputs/prompts/cargo_features.md`.
 
-## Reply
+## Report
 
-Reply with only these items:
+Your report has only these items:
 
 - your part, and the file that you wrote or the files that you changed,
 - for `ENTRY_POINTS.md`: the number of entry points, each missing entry and its case, each

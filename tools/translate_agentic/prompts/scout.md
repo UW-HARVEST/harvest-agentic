@@ -16,7 +16,7 @@ Read each of these files completely, before you start your task. Do not cut
 a file with `head`, and do not skip a file.
 
 You explore the C code in `inputs/c_src` for the main agent of a C-to-Rust translation. The main agent
-makes the translation plan from your reply. Other sub-agents translate the subtasks.
+makes the translation plan from your report. Other sub-agents translate the subtasks.
 
 Your task message gives:
 
@@ -81,13 +81,9 @@ Keep the files of a cycle in one subtask when you can.
 
 ## Report
 
-Write `scout/REPORT_<n>.md`. It contains the sections of your reply, and one section for each
-item of "Explore", in full, with the name of the item. Leave out the types and the functions that
-only one file uses.
-
-## Reply
-
-Reply with only these sections, in at most 80 lines.
+Your report is `scout/REPORT_<n>.md`. It starts with only the sections below, in at most 80
+lines. After them, it has one section for each item of "Explore", in full, with the name of the
+item. Leave out the types and the functions that only one file uses.
 
 ### Codebase summary
 

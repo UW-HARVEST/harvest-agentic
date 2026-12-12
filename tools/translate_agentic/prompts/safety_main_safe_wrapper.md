@@ -17,7 +17,7 @@ only a file that defines an exported symbol goes to a unit.
 
 - When one scout explored all of the code, send one designer, with the unit `all`.
 - Otherwise, divide the design into units by the file groups and the dependency order of the scout
-  replies, and record the units and their order in "Notes for future-me". First find which file
+  reports, and record the units and their order in "Notes for future-me". First find which file
   groups really use the types of each other. Give each C file to one unit. Make each unit small enough for the limits of
   one designer (step 0.1): split a large file group into several units. Send at the same time only
   designers whose units do not use the types of each other (for example bundled libraries, leaf
@@ -38,7 +38,7 @@ Context window: <sub-agent window from 0.1>. Output token limit: <sub-agent outp
 ```
 
 Each designer writes its design file `scout/safe_wrapper/DESIGN_<unit>.md` and its files of the
-code skeleton `scout/safe_wrapper/skeleton/`, and replies with its open interfaces: what it
+code skeleton `scout/safe_wrapper/skeleton/`, and reports its open interfaces: what it
 assumed about other units, or needs from them. The skeleton has the file layout of "Files" in
 `inputs/prompts/translate/safe_wrapper_designer.md`: files of `src/`, by C file. Do not give a
 designer another layout. Decide the open interfaces of a unit before you send the designers that
@@ -57,16 +57,20 @@ interface that the skeleton does not have.
   - The first subtask copies the skeleton into `src/`, writes the module files (`mod.rs`,
     `lib.rs`, `main.rs`), also for `cli`, and makes `cargo build` pass with the `todo!()` bodies.
     It resolves the conflicts between the skeletons of the units (one item with two signatures
-    or two types), and reports each one. `src/wrap/rt/` needs the `libc` crate, and
+    or two types), and reports each one. For a C file `X.c` that the plan divides
+    (0.4), it moves the items of the skeleton file into the files of the parts
+    (`X_<part>.rs`), and `X.rs` re-exports them, so that the paths stay. `src/wrap/rt/` needs
+    the `libc` crate, and
     `src/wrap/rt/mod.rs` is `inputs/safe_wrapper_rt/mod.rs` with only the lines of the files that
     the skeleton has.
   - Each other subtask depends only on the first subtask, because the skeleton fixes the
     signatures between subtasks. Thus, send all of them at the same time when it is merged
     (Step 3). The skeleton has no CLI code: a CLI subtask also depends on other CLI subtasks, by
-    the dependency order of the scout replies (Step 2). Keep the CLI code in one subtask when it
+    the dependency order of the scout reports (0.4). Keep the CLI code in one subtask when it
     fits the limit (0.4).
   - The subtask of a C file `X.c` writes `src/internal/X.rs` and `src/api/X.rs`, or
-    `src/cli/X.rs` for a file of CLI code. The wrapper types of `wrap` are their own subtasks,
+    `src/cli/X.rs` for a file of CLI code. A part of a divided file writes its `X_<part>.rs`
+    files. The wrapper types of `wrap` are their own subtasks,
     and a C module that the design wraps whole (8.2) goes into them. One subtask owns each file
     of `src/wrap/`. The first CLI subtask owns the `wrap` files of the CLI code, for the
     operating system and for messages. Name these files in the task of each CLI subtask.
@@ -79,6 +83,4 @@ interface that the skeleton does not have.
 - The design and the sub-agent reports mark non-local jumps, variadic functions and heap
   allocations that C does not make (S5). Decide how to handle each one, and write it in "Notes for
   future-me".
-- At the end, `grep -rn 'todo!' src/` finds nothing. The prompt of the reviewer (Step 4) also
-  contains this line: `Also read inputs/prompts/translate/safe_wrapper_reviewer.md.` The
-  findings of its check are defects, not notes: send each one to a designer or a translator.
+- At the end, `grep -rn 'todo!' src/` finds nothing.

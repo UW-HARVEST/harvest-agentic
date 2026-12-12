@@ -44,7 +44,7 @@ whenever you are unsure — do not work from memory.
 | translator | `inputs/prompts/translate/translator.md` | Step 3: translates the missing code of one gap |
 | tester | `inputs/prompts/verify/tester.md` | Step 4: writes the tests of one group of entry points |
 | fixer | `inputs/prompts/verify/fixer.md` | each fix of the Rust code or of a test: a divergence, a missing entry of `ENTRY_POINTS.md`, or a test that does not build |
-| reviewer | `inputs/prompts/verify/reviewer.md` | the completion gate: the final review |
+| reviewer | `inputs/prompts/verify/reviewer.md` (do not read it) | the completion gate: the final review |
 
 ## Step 0: Read PLAN.md FIRST
 
@@ -123,8 +123,7 @@ are only in the prompt files.
    ```
 7. **When a hypothesis is tied to an entry point or a test, name both in its
    Coverage field.** Example: `Coverage: cfg_parse; Test Init.RejectNull`.
-   This is what the final review (see the completion gate) checks, so an
-   entry without coverage data cannot be audited later.
+   An entry without coverage data cannot be audited later.
 
 ### After a compaction
 
@@ -184,7 +183,7 @@ that claims behavior is worse than a missing entry.
 
 Step 4 tests the entry points ("Tests" of `inputs/prompts/verify/verify_rules.md`) and the
 generic boundaries of `inputs/prompts/verify/verify_rules.md`. The notes that "Tests" asks for
-are yours: write them in `ENTRY_POINTS.md` from the replies of the testers.
+are yours: write them in `ENTRY_POINTS.md` from the reports of the testers.
 
 ## Step 3: Complete the translation
 
@@ -234,11 +233,8 @@ list after your last fix.
       `nm -D` symbol diff between the C `.so` and the Rust `.so` is empty. The
       diff compares the symbol names: the symbol versions (`@@NODE`) of the C
       build are not part of the requirement.
-- [ ] A reviewer compared `VERIFY.md`, the test files, and `ENTRY_POINTS.md`.
-      It checked that every entry point has a test or a note with evidence,
-      and that every `confirmed` or `fixed` hypothesis has a passing test. It
-      compared C and Rust in experiments of its own. Its findings are fixed,
-      or `Review` records them as open.
+- [ ] A reviewer did the final review. Its findings are fixed, or `Review`
+      records them as open.
 
 Send the reviewer one time, when you have no more fixes to make. After the review:
 
@@ -248,7 +244,7 @@ Send the reviewer one time, when you have no more fixes to make. After the revie
   with the reason.
 - Do not send the reviewer again.
 
-Send the reviewer with this prompt:
+Send the reviewer with only this prompt:
 
 ```
 Read inputs/prompts/verify/reviewer.md and do the task in it.

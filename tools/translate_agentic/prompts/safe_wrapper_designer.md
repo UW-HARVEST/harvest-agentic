@@ -1418,9 +1418,9 @@ To check the skeleton, make a library crate in `scratch/` with an empty `[worksp
 files to build on list. Write the module files there: `internal/mod.rs` starts with
 `#![forbid(unsafe_code)]`. Run `cargo check`, and fix the errors. Warnings are permitted.
 
-## Reply
+## Report
 
-Reply with only these sections, in at most 80 lines.
+Your report has only these sections, in at most 80 lines.
 
 ### Boundary summary
 

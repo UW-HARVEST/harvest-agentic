@@ -38,13 +38,10 @@ Your task message gives:
    several items, and combinations are wanted, but each item must really run.
 2. Write the tests of your features ("Tests" of `inputs/prompts/verify/verify_rules.md`), and the
    other tests that the method prompt files ask for, in your test file only. Start the file with
-   a comment that lists the features. Give each feature many inputs, in a table or a loop. Where
-   the result depends on the size of the data or on a combination of options, use large data and
-   combinations. One small input for each feature finds few differences. Do not multiply all
-   options with large data: a test runs in seconds, not in minutes. Size the data of each test,
-   also the range of its generated inputs, from the machine resources in
-   `inputs/prompts/run.md`, so that one test stays far below the memory limits of a test run. Do
-   not write a test that clearly needs more memory than that.
+   a comment that lists the features. Give each feature many inputs and combinations of its
+   options, in a table or a loop. A test runs in seconds, not in minutes. Size the data of each
+   test, also the range of its generated inputs, from the machine resources in
+   `inputs/prompts/run.md`, so that one test stays far below the memory limits of a test run.
 3. Build and run the tests of your test file as the method prompt files tell. Fix each test
    that is wrong: the C code is the ground truth, and a fix never weakens a test. "Failures that
    are not divergences" of `inputs/prompts/verify/verify_rules.md` applies. A test that fails
@@ -56,9 +53,9 @@ Your task message gives:
    that you cannot close, with their evidence: the main agent writes the notes.
 6. Commit your test file on the branch of your checkout.
 
-## Reply
+## Report
 
-Reply with only these items:
+Your report has only these items:
 
 - the number of tests that you wrote, and the features that they cover,
 - each test that still fails: its name, the inputs, the C result and the Rust result,

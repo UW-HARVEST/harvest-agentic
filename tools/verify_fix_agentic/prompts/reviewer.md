@@ -43,6 +43,9 @@ Rules:
 5. Compare C and Rust yourself, on inputs that the tests do not use. Start with the entry points
    that have the fewest tests. Also measure the run time of both sides on a few large inputs
    ("Ground truth" of `inputs/prompts/verify/verify_rules.md`).
+6. Read every file of `reports/verify/`. Each item that a tester or a fixer left open (a failing
+   test, an item that is not fixed, an entry point that it could not test) has a hypothesis, a
+   test or a note.
 
 ## Findings
 
@@ -52,14 +55,15 @@ A finding shows that the Rust can be wrong, or that a fix is not proven:
 - a whole feature has no coverage, and no note with evidence;
 - a hypothesis with the status `confirmed` or `fixed` has no test, or its test fails;
 - a test fails;
+- an open item of a report has no hypothesis, test or note;
 - you ran an experiment, and C and Rust give different results, or Rust goes over the run-time
   limit of "Ground truth".
 
 Do not report other things.
 
-## Reply
+## Report
 
-Reply with a list of findings. Give each finding:
+Your report is a list of findings. Give each finding:
 
 - the check number,
 - the entry point, the test or the hypothesis,

@@ -31,7 +31,7 @@ An exported function, and a function in the line "Called before merge" of your t
 C prototype with raw pointers. You shape the other functions of your subtask: a reference can
 be the parameter in place of the pointer, and a slice when the callers hold the buffer and
 its length. When your call cannot meet the conditions of such a function, change that
-parameter of the function to a raw pointer, and tell it in your reply.
+parameter of the function to a raw pointer, and name it in your report.
 
 For a function of another subtask that is not merged, use its C prototype with raw pointers.
 

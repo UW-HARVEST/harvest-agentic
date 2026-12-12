@@ -72,15 +72,20 @@ const SAFETY_SAFE_WRAPPER: [(&str, &str); 2] = [
         include_str!("../prompts/safety_main_safe_wrapper.md"),
     ),
 ];
-/// The translator role.
+/// The translator role, and the pitfalls that every translator reads.
 const TRANSLATOR: (&str, &str) = ("translator.md", include_str!("../prompts/translator.md"));
+const PITFALLS: (&str, &str) = ("pitfalls.md", include_str!("../prompts/pitfalls.md"));
 /// The main agent and the sub-agent roles.
-const PLAN_FILES: [(&str, &str); 4] = [
+const PLAN_FILES: [(&str, &str); 5] = [
     ("main.md", include_str!("../prompts/main.md")),
     ("scout.md", include_str!("../prompts/scout.md")),
     TRANSLATOR,
-    ("reviewer.md", include_str!("../prompts/reviewer.md")),
+    PITFALLS,
+    REVIEWER,
 ];
+/// The reviewer role. With safe_wrapper, [`SAFE_WRAPPER_REVIEWER`] is added to its file: the
+/// reviewer gets its whole task from one file, whatever the main agent writes in its prompt.
+const REVIEWER: (&str, &str) = ("reviewer.md", include_str!("../prompts/reviewer.md"));
 /// With tab2rust: the part of the main agent, an additional prompt file of the run.
 const TAB2RUST_MAIN: (&str, &str, &str) = (
     "tab2rust_main.md",
@@ -101,12 +106,10 @@ const SAFE_WRAPPER_DESIGNER: (&str, &str) = (
     "safe_wrapper_designer.md",
     include_str!("../prompts/safe_wrapper_designer.md"),
 );
-/// With safe_wrapper: the parts of scout 1 and of the reviewer, and the designer role.
-const SAFE_WRAPPER_FILES: [(&str, &str); 3] = [
-    (
-        "safe_wrapper_reviewer.md",
-        include_str!("../prompts/safe_wrapper_reviewer.md"),
-    ),
+/// With safe_wrapper: the check that the file of the reviewer also has.
+const SAFE_WRAPPER_REVIEWER: &str = include_str!("../prompts/safe_wrapper_reviewer.md");
+/// With safe_wrapper: the part of scout 1, and the designer role.
+const SAFE_WRAPPER_FILES: [(&str, &str); 2] = [
     (
         "safe_wrapper_scout.md",
         include_str!("../prompts/safe_wrapper_scout.md"),
@@ -328,13 +331,13 @@ fn safety_files(safe_wrapper: bool) -> &'static [(&'static str, &'static str); 2
 }
 
 /// Everything that a translator reads of this stage, by its name in `inputs/prompts/translate/`:
-/// its role file, the rules of the translation, its part of the safety strategy and, with
-/// safe_wrapper, the file that defines the terms of the design. A later stage that sends
+/// its role file, the pitfalls, the rules of the translation, its part of the safety strategy
+/// and, with safe_wrapper, the file that defines the terms of the design. A later stage that sends
 /// translators writes these files to the same place.
 pub fn translator_files(safe_wrapper: bool) -> Vec<(&'static str, &'static str)> {
     let [safety, _safety_main] = *safety_files(safe_wrapper);
     let mut files = RULE_FILES.to_vec();
-    files.extend([safety, TRANSLATOR]);
+    files.extend([safety, TRANSLATOR, PITFALLS]);
     files.extend(safe_wrapper.then_some(SAFE_WRAPPER_DESIGNER));
     files
 }
@@ -360,7 +363,7 @@ fn additional_prompts(tab2rust: bool, tool_wishlist: bool) -> Vec<AdditionalProm
 /// Writes the files of a HARVEST stage. Into `inputs/prompts/`: the file of the reviewer on
 /// missing code. Into `inputs/prompts/translate/`: the rules of the translation, the safety
 /// strategy of the run, and the prompt files of the main agent and of the roles; with tab2rust, its prompt files for the sub-agents and the skill
-/// (`agent_skills/tab2rust/`); with safe_wrapper, the parts of scout 1 and of the reviewer, the designer role and the
+/// (`agent_skills/tab2rust/`); with safe_wrapper, the part of scout 1, the check that the file of the reviewer also has, the designer role and the
 /// framework items (`safe_wrapper_rt/`), from which a designer copies the files that its design
 /// uses. `agent_runner` writes the files of the options for the main agent
 /// ([`additional_prompts`]). Into the workspace: `PLAN.md`, the state file of the main agent, and
@@ -380,6 +383,8 @@ fn write_stage_files(case: &CaseDir, tab2rust: bool, safe_wrapper: bool) -> io::
         fs::create_dir_all(&rt)?;
         SAFE_WRAPPER_RT.extract(&rt)?;
         case.write_prompts(stage, &SAFE_WRAPPER_FILES)?;
+        let reviewer = format!("{}\n{SAFE_WRAPPER_REVIEWER}", REVIEWER.1);
+        case.write_prompts(stage, &[(REVIEWER.0, &reviewer)])?;
     }
     fs::write(case.workspace().join("PLAN.md"), PLAN_MD)?;
     fs::create_dir_all(case.workspace().join("scout"))
@@ -704,11 +709,7 @@ pub(crate) mod tests {
                     }
                     // The part of the main agent names the files of the mode for the
                     // sub-agents.
-                    for name in [
-                        "safe_wrapper_scout.md",
-                        "safe_wrapper_designer.md",
-                        "safe_wrapper_reviewer.md",
-                    ] {
+                    for name in ["safe_wrapper_scout.md", "safe_wrapper_designer.md"] {
                         let name = format!("translate/{name}");
                         assert_eq!(files.contains_key(&name), safe_wrapper, "{name}");
                         assert_eq!(
@@ -717,6 +718,12 @@ pub(crate) mod tests {
                             safe_wrapper
                         );
                     }
+                    // The file of the reviewer has the check of the mode: the main agent adds
+                    // nothing to the prompt of the reviewer.
+                    let reviewer = &files["translate/reviewer.md"];
+                    assert_eq!(reviewer.ends_with(SAFE_WRAPPER_REVIEWER), safe_wrapper);
+                    assert!(reviewer.starts_with(REVIEWER.1));
+                    assert!(!files.contains_key("translate/safe_wrapper_reviewer.md"));
                     // The options of the run are files of their own, and run.md lists the one
                     // of the main agent.
                     let run = &files["run.md"];
@@ -749,6 +756,7 @@ pub(crate) mod tests {
                 let safety = "translate/safety.md";
                 let safety_main = "translate/safety_main.md";
                 let gate = "translate/completion_gate.md";
+                let pitfalls = "translate/pitfalls.md";
                 let features = "cargo_features.md";
                 // The shared file of the study that the rule files of the stage name.
                 let spec = "output_spec.md";
@@ -764,12 +772,13 @@ pub(crate) mod tests {
                             features,
                             spec,
                             "translate/translator.md",
+                            pitfalls,
                         ][..],
                     ),
                     ("translate/scout.md", &[features, spec][..]),
                     (
                         "translate/translator.md",
-                        &[rules, safety, features, spec][..],
+                        &[rules, safety, features, spec, pitfalls][..],
                     ),
                     (
                         "translate/reviewer.md",
@@ -803,7 +812,7 @@ pub(crate) mod tests {
                     "translate/tab2rust_scout.md",
                     "translate/tab2rust.md",
                     "translate/safe_wrapper_scout.md",
-                    "translate/safe_wrapper_reviewer.md",
+                    pitfalls,
                     safety,
                     safety_main,
                 ]
@@ -872,7 +881,7 @@ pub(crate) mod tests {
                     names("scout.md", &format!(". {section}: "));
                     names("safe_wrapper_designer.md", &format!("\"{section}\""));
                 }
-                // The reply of a designer, and the files of the design.
+                // The report of a designer, and the files of the design.
                 names("safe_wrapper_designer.md", "- Open interfaces: <");
                 names("safety_main.md", "its open interfaces");
                 for (name, readers) in [

@@ -21,7 +21,7 @@ than glibc ("none" when there is none):
 ## Translation subtasks
 All subtasks together cover all of the C source. One line for each subtask:
 
-- [ ] T1: <name> — files/functions: <list> — C lines: <N> — depends on: <other Tx>
+- [ ] T1: <name> — files/functions: <list> — Rust files: <list> — C lines: <N> — depends on: <other Tx>
 - [ ] T2: ...
 - [x] T3: ...   <!-- mark done when all of its items are done and merged into main -->
 - [ ] T4: <name> — unfinished in <Tx>: <what is missing> — files/functions: <list> — C lines: <N> — depends on: <other Tx>

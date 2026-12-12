@@ -11,7 +11,7 @@ functions are `unsafe fn` or take raw pointers.
 - The translator of a subtask reads the Rust definitions of its merged dependencies and calls
   them as they are. Give their Rust files in the line "Dependencies" of the task message.
 - A function that is not exported has the C prototype with raw pointers only when a subtask
-  before its own subtask calls it (Step 2). Name these functions in the line "Called before
+  before its own subtask calls it (0.4). Name these functions in the line "Called before
   merge" of the task message.
 
 Add this line to the task message of each translator, after the line "Dependencies":
