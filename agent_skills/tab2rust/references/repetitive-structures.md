@@ -3,7 +3,8 @@
 Use this guide for:
 
 - a REPETITIVE region in the detect report,
-- a TAINTED array.
+- a TAINTED array,
+- a file that a tool wrote (generated code).
 
 The tool cannot translate these. You write a small script that translates
 them. The script does the copying, so you do not type the items. This guide
@@ -180,6 +181,91 @@ The generator writes one `match` arm, or one row of a table, for each `case`
 line. The check script prints the lines that are not `case X: return "...";`.
 Use `probe` to get the numeric value of each case label if the Rust code
 needs it.
+
+## Generated files
+
+A generated file has a comment at its top that names the tool, or `#line`
+directives that name another file. Do not translate it line by line.
+
+- If the tool and its input are in the source, and the tool keeps its
+  templates apart from its other code, write new templates that give Rust.
+  If not, read the generated file with a script. Do not write the tool
+  again.
+- The tool can copy hand-written code from its input into the file (the
+  actions of a grammar, the bodies of instructions). Translate this code by
+  hand, from the input file. The script writes the other lines.
+- The generator stops on each line that it does not know. It does not skip
+  the line.
+- An argument can be a macro, and a statement can be in an `#if` or an `if`
+  block. Thus compare the result with the compiled program (step 5), not with
+  the C text.
+
+## Template: many structs with function pointers
+
+C (tens of definitions of one type, and a function that registers them):
+
+```c
+static const codec_t codec_a = { "a", "b", 1, 4, table_a, TABLE_A_LEN, NULL, fun_a_to_b };
+...
+void init_codecs(void) { register_codec(&codec_a); ... }
+```
+
+`detect` shows them as TAINTED with the reason `function pointer`. If there
+are about 10 or more, do not translate them by hand.
+
+1. The generator reads each definition after `gcc -E`, with the compile
+   command of its file. Files of one directory can have different `-D`
+   options. A field that the C text omits is zero.
+2. It writes each struct with its data fields, with the Rust name of the
+   function in each function field, and the calls that register the structs,
+   in the order of the C code.
+3. It prints the list of the functions, each with its C signature. Translate
+   only these functions by hand.
+4. Check: print each compiled struct with gdb (`p codec_a`), and the same
+   fields from your Rust data. Compare the two outputs with a script.
+
+## Template: a generated lookup function
+
+A perfect-hash tool writes a hash function, a word list and a string pool
+(the signs are `asso_values`, `wordlist`, and the name of the tool in a
+comment). The function is a map from a key to a value.
+
+1. Do not translate the hash function.
+2. Write a small C program that includes the file and calls the lookup
+   function for each key of its word list. It prints each key and its value.
+   Compile it with the compile command of the file.
+3. The generator writes a table of the keys and the values in sorted order,
+   and the Rust function does a binary search. If the C function gives a
+   pointer into a table, the Rust function gives the index of the row.
+4. Keep each constant of the generated code that other code uses (for
+   example the maximum key length).
+5. Check: a C program and a Rust program print the result for each key, for
+   changed keys, and for random strings that are not keys. Compare the two
+   outputs.
+
+## Template: constants that depend on the platform
+
+C:
+
+```c
+#if defined(SO_DEBUG)
+    define_const(module, "SO_DEBUG", INT2NUM(SO_DEBUG));
+#endif
+```
+
+`probe` gives the values, but not the order, the registered names, or which
+names the platform has.
+
+1. Make a C program from the file. Keep each preprocessor line. Change each
+   statement to a `printf` of the name and the value. Or keep the file
+   unchanged, and define the registration functions as macros that print.
+2. Compile it with the compile command of the original file. The headers of
+   the project come first, before `<stdio.h>`: a different order can hide
+   names without an error.
+3. The generator writes the Rust list from the output of the program.
+4. If a key occurs twice, keep the rule of the C code (the first one wins, or
+   the last one wins).
+5. Check: compare the list with the values that the built C program reports.
 
 ## Strings in a generator
 

@@ -36,7 +36,8 @@ Rules:
 
 Find these facts for the files of your group:
 
-1. Inventory: each `.c` and `.h` file, its line count, and its role in one line.
+1. Inventory: each `.c` and `.h` file, its line count, and its role in one line. Include each
+   file with another extension that a `.c` file includes (for example `.inc`).
 2. Project type and build targets: library (exported functions), program (`main()`), or both. Each
    library target and each executable target of the default CMake build, with its source files.
    Mark the files that only an executable target has.
@@ -65,6 +66,14 @@ Find these facts for the files of your group:
 11. Main features: at most 5 features of your group that a user uses most. For each one, one
     simple input from the help text, the documentation or the public headers, and the run-time
     files and environment variables that the program needs to run it.
+12. Generated files: each file that a tool wrote. The signs are a comment at its top that names
+    the tool, `#line` directives that name another file, or the tool and its input in
+    `inputs/c_src`. Give the tool, its input files (or "not in `inputs/c_src`"), and what the file
+    holds: tables, a lookup from keys to values, a list of registrations, or code. A tool can copy
+    hand-written code from its input into the file. Give the count of these copied lines, from the
+    `#line` directives or from the input file. Also give each group of about 10 or more structs of
+    one type that hold function pointers, and each run of about 30 or more calls that differ only
+    in their literal arguments, with file and lines.
 
 ## Propose subtasks
 
@@ -74,6 +83,7 @@ first. Each subtask:
 - has a list of files or functions, the subtasks that it depends on, and the files of other
   groups that it uses,
 - has at most 5,000 lines of C. Split a file that is too large for this into function groups.
+  For a generated file, count only the hand-written lines that the tool copied from its input.
 - has at least 1,000 lines of C: merge a small subtask with closely related ones, unless no
   subtask is left to merge it with.
 
@@ -94,6 +104,7 @@ item. Leave out the types and the functions that only one file uses.
 - External dependencies: <each library with the functions that the code calls, or "none">
 - Dependency order: <the files from the bottom up, and the cycles>
 - Main features: <one per line: feature — input — run-time files and environment variables, or "none">
+- Generated files: <one per line: file — tool — input — what it holds — copied hand-written lines, or "none">
 
 ### Proposed subtasks
 

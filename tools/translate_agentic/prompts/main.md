@@ -128,6 +128,11 @@ the signatures of the functions at the cut. All parts are ready at the same time
 them. For the calls between files, see the dependency order and the section "Functions" of the
 scout reports.
 
+For a generated file (the section "Generated files" of the scout reports), the size of its
+subtask is the count of the hand-written lines that the tool copied from its input. The
+translator of the subtask translates these lines. It writes the other lines with a script, from
+the input of the tool or from the generated file. Tell this in its plan line.
+
 The plan balances three goals. None of them is absolute:
 
 1. Concurrency: as many subtasks as possible are ready at the same time. The "depends on" of a
