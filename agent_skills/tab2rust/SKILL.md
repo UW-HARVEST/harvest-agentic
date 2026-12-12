@@ -3,7 +3,7 @@ name: tab2rust
 description: Finds data tables and repetitive code in a C project and translates the tables to Rust with exact values. Use when a C-to-Rust translation contains arrays or structs of 30 or more items (lookup tables, Unicode tables, constant tables, struct tables, string tables) or long runs of similar lines (#define lists, enums, X-macros, unrolled code). Use it before you write any table by hand.
 license: none
 metadata:
-  version: "0.4"
+  version: "0.5"
 ---
 
 # tab2rust
@@ -49,19 +49,22 @@ An array can also have notes.
 | Note | Meaning |
 |---|---|
 | `#if` | The initializer has preprocessor lines. The values are for this build only. |
+| `defines` | The initializer has `#define` lines inside. The Rust table does not have these macros. The note counts the names that the file uses outside its PURE arrays. If the count is not 0, other code needs these macros: get their values with one `probe --used-outside` command that has one `--span FILE:FIRST-LAST` for each PURE array of the file. |
 | `body in FILE` | The initializer body is in an included file. |
 | `macro items` | Macros give the items. |
 | `zero fill` | The text has fewer items. The other values are 0. |
 | `no braces` | The initializer is a string or macro concatenation. |
 | `not in text` | The text scan did not find the initializer. |
 | `string length` | Each string ends at its first NUL. Without initializer text, the tool cannot find a NUL inside a string. |
-| `writable` | The C program can change the array at run time. `pointers can change`: the elements or their fields are pointers. |
-| `exported` | The binary exports the array by its name. Other programs and tests can link to it. Give the Rust array the same symbol name with the spec `symbols.KEY.export_name`. This needs the C layout: the tool refuses it if a pointer or string item becomes a Rust slice or string reference. |
+| `writable` | The C program can change the array at run time. `pointers can change`: the elements or their fields are pointers. With a low `--min`, a small PURE variable with this note is usually program state (a list head, a counter, a cache), not a table. Do not translate such a variable with the tool: an immutable Rust `static` is the wrong translation for it. |
+| `exported` | The binary exports the array by its name. Other programs and tests can link to it. Give the Rust array the same symbol name with the spec `symbols.KEY.export_name`. This needs the C layout: the tool refuses it if a pointer or string item becomes a Rust slice or string reference. For pointers into arrays, the spec `"array_pointers": "element"` keeps the C layout. |
+| `targets` | The array has pointers to variables that are not in this report (for example arrays with fewer text items than `--min`). Translate it with `--with-targets`. |
 | `stack copy` | In C, the array is a local variable of its function. The values come from a static copy (see below). If the function writes to the array, copy the table into a local variable in Rust (`let mut a = TABLE;`). |
 
 An array on the stack (in a function, without `static`) has no values in
 the binary. Thus `build` makes a static copy of it: it adds `static` to the
-declaration in a copy of the file and compiles it. If the copy compiles, the
+declaration in a copy of the file and compiles it. For a build that `build`
+did not make, the command `stack` makes these copies. If the copy compiles, the
 array is PURE with the note `stack copy`. If the initializer uses a value
 that is not constant (for example a parameter), the array stays TAINTED,
 and the reason gives the compiler message.
@@ -75,6 +78,13 @@ command, replace `<SKILL_DIR>` with its absolute path.
    `python3 <SKILL_DIR>/scripts/tab2rust.py build <dir with CMakeLists.txt> --out <work dir>/c-build`.
    Give CMake options as `-DNAME=VALUE`. Write down the binaries that the
    command prints.
+   If the project does not use CMake, `build` cannot build it. Then build
+   it yourself with its own build system and the compiler flags `-g -O0`.
+   Use the linked program or shared library as `--binary`, and the source
+   directory of that build as `<C source dir>`. If the build writes its
+   files into the source tree, that tree is the source directory. See
+   "A project without CMake" in `references/tool-usage.md` for `probe` and
+   for the arrays on the stack.
 2. Run the detector:
    `python3 <SKILL_DIR>/scripts/tab2rust.py detect <C source dir> --binary <library> [--binary <program> ...]`.
    Give each binary that your translation covers (libraries and
@@ -96,6 +106,10 @@ command, replace `<SKILL_DIR>` with its absolute path.
    Give all arrays of one output file to one command: repeat `--symbol`.
    For a long list, put the arguments in a file, one on each line, and
    give `@FILE`. Do not join generated files by hand.
+   Each command reads the source directory and the binaries again. For a
+   large project this takes about half a minute. Thus group the keys by C
+   file or by output module, and run one command for each output file. Do
+   not run one command for each array.
    If the arrays point to other arrays, add `--with-targets`. Then the
    command also translates the arrays that they point to.
    The command prints the Rust name, the Rust type, and the first and last

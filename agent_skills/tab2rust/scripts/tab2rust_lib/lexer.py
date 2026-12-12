@@ -4,6 +4,8 @@ import hashlib
 import os
 import re
 
+from . import preproc
+
 C_EXT = ('.c', '.h', '.inc', '.inl')
 SKIP_DIRS = {'.git', 'target', 'CMakeFiles', '.harvest', 'node_modules'}
 C_WORDS = set('''auto break case char const continue default do double else enum extern float for goto if
@@ -19,6 +21,8 @@ CONTROL_RE = re.compile(r'\b(if|while|for|return)\b\s*\(')
 LINE_RE = re.compile(r'\s*#\s*(?:line\s+)?(\d+)(?:\s+"([^"]*)")?')
 TYPE_BODY_RE = re.compile(r'\b(struct|union|enum)\s*(?:[A-Za-z_]\w*\s*)?$')
 INCLUDE_RE = re.compile(r'\s*#\s*include\s*["<]([^">]+)[">]')
+DEFINE_NAME_RE = re.compile(r'\s*#\s*define\s+([A-Za-z_]\w*)')
+UNDEF_RE = re.compile(r'\s*#\s*undef\b')
 _BRACKETS = r'\s*(?:\[[^\]]*\]\s*)*'
 DECL_NAME_RES = [re.compile(p) for p in (
     r'\(\s*\*[\s*]*(?:const\s+)?([A-Za-z_]\w*)' + _BRACKETS + r'\)\s*\([^()]*\)\s*$',  # (*const name[4])(int)
@@ -81,14 +85,30 @@ class SrcFile:
         for d in self.line_dirs:
             name = d[2] or name
             self._names.append(name)
+        self._dir_ends = None  # for each #line directive: the last line of the #if branch around it, or None
 
-    def presumed(self, line):
+    def presumed(self, line, drop=0):
         """(file, line) that the compiler records for a line: the effect of #line. file is the name
-        in the last #line, or None."""
-        k = bisect.bisect_left(self._dir_lines, line) - 1
+        in the last #line, or None. drop: without the last `drop` directives before the line."""
+        k = bisect.bisect_left(self._dir_lines, line) - 1 - drop
         if k < 0:
             return None, line
         return self._names[k], self.line_dirs[k][1] + line - self.line_dirs[k][0] - 1
+
+    def presumed_choices(self, line):
+        """All (file, line) pairs that the compiler can record for a line. The first one is presumed(line).
+        A #line directive in an #if branch that ends before the line has no effect if the build does
+        not compile that branch. Then the directive before it applies. The text does not show which
+        branches the build compiles, so each such directive, from the last one back, adds one choice."""
+        if self._dir_ends is None:
+            branches = preproc.branches(self) if self.line_dirs else []
+            self._dir_ends = [min((b['last'] for b in branches if b['first'] < d[0] < b['last']), default=None)
+                              for d in self.line_dirs]
+        out, k = [self.presumed(line)], bisect.bisect_left(self._dir_lines, line) - 1
+        while k >= 0 and self._dir_ends[k] is not None and self._dir_ends[k] < line:
+            k -= 1
+            out.append(self.presumed(line, len(out)))
+        return out
 
     def offset(self, line):
         """Position of the first character of a line (1-based). A line after the last line gives the end."""
@@ -269,9 +289,19 @@ def body_items(sf):
     return len(scan_items('{' + sf.text + '\n}', 0)[1])
 
 
+def used_outside(sf, names, spans):
+    """The names (in their order) that the text of the file uses outside the line spans [(first, last)].
+    Comments and the contents of strings are not uses. An #undef line is not a use."""
+    rest = [l for k, l in enumerate(sf.lines, 1)
+            if not any(first <= k <= last for first, last in spans) and not UNDEF_RE.match(l)]
+    words = set(re.findall(r'[A-Za-z_]\w*', '\n'.join(rest)))
+    return [n for n in names if n in words]
+
+
 def extent_facts(sf, c):
     """Facts about the text of one initializer: preprocessor lines and their kinds, included files,
-    identifiers (not field names after '.'), string literals, and hex and decimal numbers."""
+    identifiers (not field names after '.'), string literals, hex and decimal numbers, and the names
+    of the #define lines inside (defines)."""
     l0, l1 = c['eq_line'], c['l1']
     pp_lines = [k + 1 for k in range(l0 - 1, l1) if k in sf.pp]
     pp_kinds = sorted({m.group(1) for k in pp_lines for m in [re.match(r'\s*#\s*(\w+)', sf.lines[k - 1])] if m})
@@ -280,7 +310,9 @@ def extent_facts(sf, c):
     strings = len(re.findall(r'"S*"', body))
     body = re.sub(r'"S*"|\'C*\'', ' ', body)
     idents = sorted({w for w in re.findall(r'(?<![.\w])[A-Za-z_]\w*', body) if w not in C_WORDS})
+    defines = [m.group(1) for k in pp_lines for m in [DEFINE_NAME_RE.match(sf.lines[k - 1])] if m]
     return dict(pp_lines=pp_lines, pp_kinds=pp_kinds, includes=includes, idents=idents, strings=strings,
+                defines=defines,
                 hex=len(re.findall(r'\b0[xX][0-9a-fA-F]+', body)),
                 dec=len(re.findall(r'(?<![\w.])\d+(?![\w.])', body)))
 

@@ -20,10 +20,11 @@ to check that the array is regular and to find line numbers.
 | Command | Use |
 |---|---|
 | `build SRC_DIR [--out DIR] [-DNAME=VALUE ...]` | Debug build of a CMake project, and static copies of the stack arrays. Prints the binaries. |
+| `stack SRC_DIR --build DIR --binary BIN [--binary BIN ...]` | Static copies of the stack arrays for a debug build that `build` did not make. |
 | `detect SRC_DIR --binary BIN [--binary BIN ...]` | Report of arrays and repetitive regions. Changes nothing. |
 | `translate --src SRC_DIR --binary BIN ... --symbol KEY ... --out FILE.rs` | Writes Rust for the arrays. |
 | `dump --binary BIN ... --symbol KEY [--flat] [--src SRC_DIR]` | Prints the compiled values. Use it to check your own translations. |
-| `probe --build DIR --tu FILE.c [NAME ...] [--span FILE[:FIRST-LAST]] [--match REGEX] [--rust FILE.rs]` | Gives the compiled values of macros and enum constants, as JSON or as Rust constants. |
+| `probe --build DIR --tu FILE.c [NAME ...] [--span FILE[:FIRST-LAST]] [--match REGEX] [--used-outside] [--rust FILE.rs]` | Gives the compiled values of macros and enum constants, as JSON or as Rust constants. |
 
 ### build
 
@@ -37,9 +38,7 @@ python3 <SKILL_DIR>/scripts/tab2rust.py build path/to/test_case --out work/c-bui
 - The command prints the build directory and the binaries that have debug
   information (at most 30). Give each binary that your translation covers
   to `--binary` of `detect`, `translate`, and `dump`.
-- If the project does not use CMake, compile it yourself with `-g -O0` into
-  a shared library or a program. Then give that file to `--binary`. Such a
-  binary has no static copies, so all stack arrays are TAINTED.
+- If the project does not use CMake, see "A project without CMake" below.
 - Use `-DNAME=VALUE` to set a CMake option, for example
   `-DSQLITE_TEST=OFF`. Repeat it for more options.
 - After the build, the command makes a static copy of each array on the
@@ -51,6 +50,36 @@ python3 <SKILL_DIR>/scripts/tab2rust.py build path/to/test_case --out work/c-bui
   not compile or link, only the arrays of that file lose their copies. The
   reason is in the report.
 
+### A project without CMake
+
+`build` is only for CMake projects. For another build system, do these steps.
+
+1. Build the project yourself with the compiler flags `-g -O0`, for example
+   `./configure CFLAGS="-g -O0" && make`. The result must be a linked
+   program or shared library, not object files.
+2. Give that file to `--binary` of `detect`, `translate`, and `dump`. Give
+   the source directory of that build as the source directory. If the build
+   writes its files into the source tree, that tree is the source directory.
+   A copy of the sources in another directory does not work: the binary
+   records the paths of its source files.
+3. `probe` and `stack` need the compile database of that build: the file
+   `compile_commands.json`, with the compiler command of each C file. Make
+   it with a tool for your build system, for example `bear -- make`. You can
+   also write it by hand. It is a JSON list with one object
+   `{"directory": DIR, "file": FILE.c, "arguments": ["gcc", "-I...", "-D...", "-c", FILE.c]}`
+   for each C file. Give the directory of this file, or the file, to `--build`.
+4. Without static copies, all stack arrays are TAINTED. To make the copies, run:
+
+   ```
+   python3 <SKILL_DIR>/scripts/tab2rust.py stack path/to/source --build DIR --binary DIR/program
+   ```
+
+   DIR must have `compile_commands.json`. The copies go to
+   `DIR/tab2rust-stack/`. `detect` and `translate` look for them in the
+   directories above the binary, so each binary must be in DIR or below.
+   If the binary is in another directory, copy it into DIR and give the
+   copy to `--binary` of all commands.
+
 ### detect
 
 ```
@@ -60,7 +89,10 @@ python3 <SKILL_DIR>/scripts/tab2rust.py detect path/to/test_case --binary work/c
 Options:
 
 - `--binary BIN` (required, repeat for more binaries): the libraries and
-  programs from `build`. An array is DEAD only if no binary has it. The
+  programs from `build`, or from your own debug build. Give each binary that
+  your translation covers. A file that only another program of the build
+  compiles is DEAD (`file not in the binary`) until you give that program
+  too. An array is DEAD only if no binary has it. The
   first binary is the main one. A row of an array that the first binary
   does not have shows `only in BINARIES`.
 
@@ -114,6 +146,11 @@ Put all arrays that point to each other in one command, or add
 automatically. The tool finds the target of a pointer from its address, so
 two arrays with the same C name are never confused.
 
+Each command reads the source directory and the binaries again. Group the
+keys by C file or by output module, and run one command for each output
+file. If an array of one file points to an array of another output file,
+map the target in the spec `pointers`.
+
 ### dump and probe
 
 These commands are for your own translators. See
@@ -134,6 +171,16 @@ python3 <SKILL_DIR>/scripts/tab2rust.py probe --build BUILD_DIR --tu src/foo.c N
 - `probe` compiles the names in the context of the file given to `--tu`.
   `--tu` must be a `.c` file of the build that includes the names, not a
   header.
+- `--build` is the build directory from `build`. It can also be another
+  directory with a `compile_commands.json`, or that file (see "A project
+  without CMake").
+- `--used-outside` keeps only the `--span` names that other code uses: a
+  file of the spans uses the name outside all spans of the command, or the
+  `--tu` file uses it. Use it for the macros that `#define` lines inside
+  array initializers make (the note `defines`). Give one
+  `--span FILE:FIRST-LAST` for each PURE array of the file, with the lines
+  of its report row. The Rust tables from `translate` do not need the other
+  macros. probe tells how many names it kept.
 - `--span FILE:FIRST-LAST` takes the `#define` names and enum names from
   those lines. Do not add `--match` to get only the values: probe skips the
   names that are not values and tells why. `--span FILE` takes the names
@@ -204,7 +251,7 @@ The report has these parts.
 
    | Reason | Cause |
    |---|---|
-   | `stack (WHY)` | The array is on the stack (inside a function, not `static`), and it has no static copy. WHY is the cause: a compiler message such as `line 213: initializer element is not constant` (the initializer uses a variable), `not in a compiled .c file` (a header), `pointers into other files`, or `binary not from "tab2rust.py build"`. |
+   | `stack (WHY)` | The array is on the stack (inside a function, not `static`), and it has no static copy. WHY is the cause: a compiler message such as `line 213: initializer element is not constant` (the initializer uses a variable), `not in a compiled .c file` (a header), `pointers into other files`, or `no static copies for this binary` (make them with `build` or `stack`). |
    | `type (WHAT)` | The C type has a union, a function pointer, a void pointer, a bit-field, or `long double`. |
    | `count (...)` | The text and the binary have different counts, and no note explains it. Read the source. |
    | `key (...)` | No key selects only this array. |
@@ -223,6 +270,11 @@ The report has these parts.
    | `dead branch: DIRECTIVE (line N)` | The array is in this `#if` branch, and the binary has no code from this branch. It is the outermost such branch. |
    | `function not emitted: NAME` | The binary does not have the function (for example an unused `static inline` function). |
    | `cause not found` | The tool found no cause. |
+
+   If one file has more than 10 DEAD arrays with the same reason, the
+   report has one row for them all: the count, the first three names, the
+   lines from the first array to the last one, and the largest item count.
+   `--json` has each array.
 
 5. `== REPETITIVE ==`. Regions of repeated code. One line for each region,
    then two sample lines (the first line and a middle line). The region line
@@ -263,15 +315,15 @@ With no options, the tool makes all choices. The output compiles on its own.
 
 | Item | Default |
 |---|---|
-| Rust name | The C name in UPPER_SNAKE_CASE. An array inside a function gets the function name as a prefix: `js_strtol` + `table` gives `JS_STRTOL_TABLE`. If two arrays of one command get the same name, each one gets the name of its C file as a prefix (`hash_sha256_cp.c` + `Krnd` gives `HASH_SHA256_CP_KRND`), or its line as a suffix (`_L31`), or both, or a number. |
+| Rust name | The C name in UPPER_SNAKE_CASE. An array inside a function gets the function name as a prefix: `js_strtol` + `table` gives `JS_STRTOL_TABLE`. If two arrays of one command get the same name, each one gets the name of its C file as a prefix (`hash_sha256_cp.c` + `Krnd` gives `HASH_SHA256_CP_KRND`), or the name of the first `.c` file that compiles it (the copies of a header table with a key that ends with `@UNIT`: `tab@a.c` gives `A_TAB`), or its line as a suffix (`_L31`), or the file name and the line, or a number. |
 | Item kind | `pub static` |
 | Integer types | By size and sign: `u8`, `i16`, `u32`, `i64`, and so on. |
 | `char` | `core::ffi::c_char`. A `char` array becomes `[u8; N]` with a byte string `*b"..."`. |
 | `bool`, `float`, `double` | `bool`, `f32`, `f64`. The literal gives the exact same bits. It has the shortest digits. It has the plain form (`3600.0`) if that form is not more than 3 characters longer than the exponent form, else the exponent form (`4.6427e14`, `1.0e-300`). |
 | enum | Its integer type. The value is the number. |
-| struct | The tool writes a `#[repr(C)]` struct in the output file. It has the C name. The field names are the C field names in snake_case (`nextState` gives `next_state`). A field name that is a Rust keyword gets the prefix `r#`, for example `r#type`. An anonymous struct gets the name `<array>_row`, for example `a_xform_type_row` for `aXformType`. |
+| struct | The tool writes a `#[repr(C)]` struct in the output file. It has the C name. The field names are the C field names in snake_case (`nextState` gives `next_state`). A field name that is a Rust keyword gets the prefix `r#`, for example `r#type`. An anonymous struct gets the name `<array>_row`, for example `a_xform_type_row` for `aXformType`. A struct can be only the type of a pointer target: no table of the command has this struct itself. Such a struct gets an opaque definition without the C fields, so that the file compiles. The summary shows it as `STRUCT NAME (opaque ...)`. To use your own struct, give `structs.NAME.rust`. |
 | `char *` | `&'static core::ffi::CStr`, written as `c"..."`, for string literals. The binary does not show where a string ends after a NUL. If a string literal of the initializer (or of a macro that it uses) has a NUL inside, the tool takes the length of the literal of the initializer that fits, so the NUL is kept. A `&CStr` cannot hold such a string: the tool refuses the array. Then use `"strings": "bytes_nul"`. A pointer into a named array (also a `char` array) is a slice, as for other pointers. If one item is NULL, the type is `Option<...>`. |
-| pointer into another array | A slice from the target element to the end of that array: `OTHER.as_slice()` for element 0, `OTHER.as_slice().split_at(i).1` for element `i`. An array of arrays is one flat array (`OTHER.as_flattened()`). An array in a struct gets its field path (`OTHER.arr.as_slice()`). Thus Rust can read the elements after it, as C can. A pointer to the end of an array is an empty slice. If the end of an array is also the start of the next variable or string, the text of the initializer item decides, with its macros: the end if it adds to the array (`A + N` or `&A[N]`), the next one if it names it. Else the tool refuses the table. A pointer to a single object (not into an array) is `&OTHER`, or `core::slice::from_ref(&OTHER)` if other items of the same field are slices. If one item is NULL, the type is `Option<...>`. Slice and string fields do not have the C layout. |
+| pointer into another array | A slice from the target element to the end of that array: `OTHER.as_slice()` for element 0, `OTHER.as_slice().split_at(i).1` for element `i`. An array of arrays is one flat array (`OTHER.as_flattened()`). An array in a struct gets its field path (`OTHER.arr.as_slice()`). Thus Rust can read the elements after it, as C can. A pointer to the end of an array is an empty slice. If the end of an array is also the start of the next variable or string, the text of the initializer item decides, with its macros: the end if it adds to the array (`A + N` or `&A[N]`), the next one if it names it. If the tool cannot match the items to the values one to one (`#if` lines, zero fill), all items decide. The pointer is to the next variable `B` if an item is the name `B` alone, and each item that names `A` is the name `A` alone. A `sizeof(A)` does not count. Else the tool refuses the table. A pointer to a single object (not into an array) is `&OTHER`, or `core::slice::from_ref(&OTHER)` if other items of the same field are slices. If one item is NULL, the type is `Option<...>`. Slice and string fields do not have the C layout. |
 | Number format | Hexadecimal if the C source uses mostly hexadecimal. Else decimal. |
 | Check | `rustc` compiles the output when the output has no `crate::` paths. It runs in the directory of the output file, so the toolchain of your crate (`rust-toolchain.toml`) applies. |
 
@@ -297,7 +349,8 @@ forms for an anonymous struct, because it has no C name.
   "enums": {"ZSTD_strategy": {"rust": "crate::Strategy", "variants": {"ZSTD_fast": "Fast"}}},
   "pointers": {"other_table": "crate::tables::OTHER_TABLE"},
   "strings": "cstr",
-  "char_arrays": "bytes"
+  "char_arrays": "bytes",
+  "array_pointers": "slice"
 }
 ```
 
@@ -320,6 +373,7 @@ forms for an anonymous struct, because it has no C name.
 | `pointers.KEY` | Rust path | Rust path of an array that is not in this command. KEY is its key or its C name. |
 | `strings` | `cstr`, `bytes`, `bytes_nul`, `str` | Type of `char *` items: `&CStr` (default), `&[u8]` without or with the final NUL, or `&str`. With `str`, a string that is not UTF-8 stops the translation of its table with a message. |
 | `char_arrays` | `bytes`, `numbers` | `char` arrays as a byte string, or as numbers. With `bytes`, a `char *` that points into a `char` array is a `u8` slice. |
+| `array_pointers` | `slice`, `element` | A pointer into another array: a slice to the end of that array (default), or a reference to the one element (`&OTHER[i]`, type `&T`). A reference is one word, as in C, so `export_name` accepts the table. Rust code cannot read the elements after it through this reference. A pointer to the end of an array cannot be such a reference: the tool refuses the table. |
 
 ### Example: rename a struct and its fields
 
@@ -386,6 +440,7 @@ wrote src/tables.rs (26912 bytes): 2 translated, 1 refused
           = [pso { name: c"UTF8)", length: 5, r#type: 0, value: 524288 }, pso { name: c"UTF)", length: 4, r#type: 0, value: 524288 }, pso { name: c"UCP)", length: 4, r#type: 0, value: 131072 }, ..., pso { name: c"BSR_UNICODE)", length: 12, r#type: 4, value: 1 }]
           notes: macro items (STRING_UTFn_RIGHTPAR)
   STRUCT  ZSTD_seqSymbol (defined in the output file)
+  STRUCT  FILE (opaque in the output file: the tables only have pointers to it. ...)
   REFUSED blockCompressor: TAINTED: type (function pointer)
   NOTE    3 pointer targets are not in this command and not in spec "pointers". ...
   CHECK   rustc: the file compiles on its own
@@ -420,7 +475,8 @@ wrote src/tables.rs (26912 bytes): 2 translated, 1 refused
 | `a number holds an address` | The C code casts a pointer to a number. Translate the array by hand. |
 | `the string ... has a NUL inside, so it cannot be a &CStr` | Use the spec `"strings": "bytes_nul"` (or `"bytes"`). |
 | `the length of a string is not known` | The literals of the initializer have a NUL inside, and none or two of them fit the bytes. Translate the array by hand. |
-| `a pointer is to the end of A or the start of B` | A ends where B starts, and the text of the initializer item does not decide (or the items do not match the values one to one: `#if` lines, macros that give several items, zero fill). The same for the end of a field array that is the start of the next field. Translate the array by hand. |
-| `export_name needs the C layout` | The table has slices or string references. Translate it by hand. |
+| `a pointer is to the end of A or the start of B` | A ends where B starts, and the text of the initializer does not decide. The same for the end of a field array that is the start of the next field. Translate the array by hand. |
+| `a pointer is to the end of A: it cannot be a reference to an element` | The spec has `"array_pointers": "element"`, and the table has a pointer to the end of an array. Translate the array by hand, or use slices. |
+| `export_name needs the C layout` | The table has slices or string references. For pointers into arrays, add `"array_pointers": "element"` to the spec. Else translate it by hand. |
 | `the values cannot be read (...)` or `tool error (...)` | The tool failed on this array only. Translate it by hand, and report the message. |
 | `rustc FAILED` | Usually a `types` or `structs` choice that does not fit. Remove it or fix it. |

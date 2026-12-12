@@ -10,7 +10,7 @@ the elements from its target element to the end of that array (a Rust slice prin
 the whole target if it does not point into an array. Thus a pointer to another table with other
 values fails. A table whose Rust print fails or does not end (pointers in a cycle) is not checked.
 A pointer at the end of one variable and the start of the next one is decided as in translate
-(findings.Source.resolve_ends): this check does not decide it on its own.
+(ptrends.resolve): this check does not decide it on its own.
 The length of a string is not in the binary. The check takes it from the string literals of the
 initializer (--src): a string must be one of them, and a string cut at a NUL inside fails.
 This does not use the text of FILE.rs, so it also checks tables that a const fn computes.
@@ -26,8 +26,8 @@ import tempfile
 
 sys.dont_write_bytecode = True  # no __pycache__ in the skill directory (it is embedded and copied to agents)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'scripts'))
-from tab2rust_lib import findings, gdbrun, records  # noqa: E402
-from tab2rust_lib.emit import element_at  # noqa: E402
+from tab2rust_lib import findings, gdbrun, ptrends, records  # noqa: E402
+from tab2rust_lib.ptrpath import element_at  # noqa: E402
 from tab2rust_lib.rustcheck import rustc  # noqa: E402
 
 SHOW = 50  # FAIL lines to print
@@ -208,7 +208,7 @@ def main():
     for c in src.cands:
         for r in c['recs']:
             r['literals'] = src.literals(c)
-            src.resolve_ends(c, r)
+            ptrends.resolve(src, c, r)
     for r in recs.values():
         r.setdefault('literals', None)
     bad, todo = [], []

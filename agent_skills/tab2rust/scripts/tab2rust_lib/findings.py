@@ -3,23 +3,9 @@ detect and translate both use this module, so they give the same class to an arr
 import os
 import re
 
-from . import die, keys, lexer, preproc, values
+from . import die, keys, lexer, preproc
 from .classify import classify, item, text_notes
 from .deadcode import DeadCode
-
-
-DESIGNATOR_RE = re.compile(r'(\.\s*[A-Za-z_]\w*|\[[^\]]*\])\s*=')
-
-
-def leaf_values(d, v, chars_one):
-    """The scalar values of value v of type d, in memory order. chars_one: a char array is one value."""
-    if d['kind'] == 'array':
-        if chars_one and d['of']['kind'] == 'int' and d['of']['size'] == 1:
-            return [v]
-        return [y for x in v for y in leaf_values(d['of'], x, chars_one)]
-    if d['kind'] == 'struct':
-        return [y for f, x in zip(d['fields'], v) for y in leaf_values(f['type'], x, chars_one)]
-    return [v]
 
 
 def under(path, root):
@@ -68,24 +54,31 @@ class Source:
 
     def attach(self, recs):
         """c['recs']: the records of each candidate. A record matches if it has the file and a line of
-        the declaration. With #line, it has the name of the #line file and the presumed line, and the
-        name of the candidate. A header table has one record for each unit with other bytes."""
+        the declaration. With #line, it has the name of the #line file and the presumed line. If no
+        record has the name of the candidate there, the other presumed lines are tried (a #line
+        directive in an #if branch that the build maybe does not compile: SrcFile.presumed_choices).
+        A header table has one record for each unit with other values."""
         by_file, by_line_name = {}, {}
         for r in recs:
             by_file.setdefault(os.path.realpath(r['file']), []).append(r)
         for c in self.cands:
             sf = self.sfs[c['file']]
-            last = c['eq_line'] + (1 if c['kind'] == 'concat' else 0)
-            name, lo = sf.presumed(c['decl_line'])
-            if name is None:
-                pool, hi = [r for x in self.copies[sf.rel] for r in by_file.get(x, [])], last
-            else:
-                if name not in by_line_name:
-                    by_line_name[name] = [r for r in recs if lexer.is_line_file(r['file'], name)]
-                pool, hi = by_line_name[name], sf.presumed(last)[1]
-            hits = [r for r in pool if lo <= r['line'] <= hi]
-            named = [r for r in hits if r['name'] in re.findall(r'\w+', c['name'])]
-            c['recs'] = named or hits  # without a name match: a macro renamed the variable
+            span = c['eq_line'] + (1 if c['kind'] == 'concat' else 0) - c['decl_line']
+            words = re.findall(r'\w+', c['name'])
+            for n, (name, lo) in enumerate(sf.presumed_choices(c['decl_line'])):
+                if name is None:
+                    pool = [r for x in self.copies[sf.rel] for r in by_file.get(x, [])]
+                else:
+                    if name not in by_line_name:
+                        by_line_name[name] = [r for r in recs if lexer.is_line_file(r['file'], name)]
+                    pool = by_line_name[name]
+                hits = [r for r in pool if lo <= r['line'] <= lo + span]
+                named = [r for r in hits if r['name'] in words]
+                if n == 0:
+                    c['recs'] = named or hits  # without a name match: a macro renamed the variable
+                if named:
+                    c['recs'] = named
+                    break
         # A file-scope declaration without an initializer before the definition gives the line of the
         # record. Such a record joins the file-scope candidate of the same file and name that has no record.
         joined = {id(r) for c in self.cands for r in c['recs']}
@@ -129,49 +122,6 @@ class Source:
                 out += lexer.literal_groups(msf, first, last)
         return list(dict.fromkeys(out))
 
-    def element_texts(self, c, rec):
-        """{id(leaf value): its item text} for the leaves of rec, from the items of its initializer c. None
-        if the text cannot give each value its item: no text, body files, preprocessor lines, a macro
-        that gives several items, designators, or other counts (for example zero fill). A char array can
-        be one item."""
-        if not c or c['bodies'] or c['facts']['pp_kinds'] or set(c['facts']['idents']) & self.macros.multi:
-            return None
-        text = self.init_text(c)
-        items = lexer.scan_items(text, text.index('{'))[1] if text.lstrip().startswith('{') else None
-        if not items or any(DESIGNATOR_RE.match(t) for t in items):
-            return None
-        for chars_one in (False, True):
-            leaves = leaf_values(rec['desc'], rec['value'], chars_one)
-            if len(leaves) == len(items):
-                return {id(v): t for v, t in zip(leaves, items)}
-        return None
-
-    def resolve_ends(self, c, rec):
-        """A pointer at the end of record X that is also the start of Y, a variable or a string literal
-        ('end_of', gdb_extract.decode). The text of its own initializer item decides, with the macros
-        that it uses: the end of X if it adds to X (X + N or X[N], N the length of X or not a number)
-        and does not name Y (or has no string literal), the start of Y if it names Y and does not add to
-        X. Else, or if the item text is not known, the pointer is ambiguous."""
-        marked = [v for v in values.items(rec.get('value')) if isinstance(v, dict) and 'end_of' in v]
-        texts = self.element_texts(c, rec) if marked else None
-        for v in marked:
-            x = v.pop('end_of')
-            xt = rec['targets'][x]
-            y = rec['targets'][v['id']]['name'] if 'id' in v else v.get('sym')
-            text = (texts or {}).get(id(v))
-            if text is not None:
-                text += ''.join('\n' + b for m in self.macros.reach(re.findall(r'[A-Za-z_]\w*', text))
-                                for b in self.macros.bodies[m])
-                ops = re.findall(rf'(?<![\w.]){re.escape(xt["name"])}\s*(?:\+|\[)\s*([^\]),;}}]*)', text)
-                to_end = any(not o.strip().isdigit() or int(o) == xt['desc'].get('len') for o in ops)
-                to_y = bool(re.search(rf'(?<![\w.]){re.escape(y)}(?!\w)', text)) if y else '"' in text
-                if to_end != to_y:
-                    if to_end:
-                        v.clear()
-                        v.update(id=x, off=xt['desc']['size'])
-                    continue
-            v['ambiguous'] = f'the end of {xt["name"]} or the start of {y or "a string literal"}'
-
     def rel(self, path):
         return os.path.relpath(os.path.realpath(path), os.path.realpath(self.root)) if under(path, self.root) else path
 
@@ -207,19 +157,49 @@ def collect(src, inv, min_items, exclude=None, only=None):
     """The findings with min_items or more text items, in the files that exclude and only (regular
     expressions of relative paths) select: the file of the variable or a .c file that compiles it.
     A finding is an aggregate: an array, a struct or a union. The text items include the items of
-    body files. An aggregate that is not in the text has no text items: its binary values count."""
+    body files. An aggregate that is not in the text has no text items: its binary values count.
+    The PURE findings also get the notes that need the whole report (report_notes)."""
     recs = inv['records']
     src.attach(recs)
     dead, named = DeadCode(inv), keys.by_name(recs)
-    out, matched = [], set()
+    out, matched = [], set()  # out: (finding, record or None, candidate or None)
     for c in src.cands:
         matched.update(id(r) for r in c['recs'])
         if c['items'] < min_items:  # an LLM fails on long text, not on a large buffer
             continue
-        out += [finding(src, c, r, named, dead) for r in c['recs'] if r['aggregate']]
+        out += [(finding(src, c, r, named, dead), r, c) for r in c['recs'] if r['aggregate']]
         if not c['recs'] and ('[' in c['head'] or c['kind'] == 'init'):
-            out.append(finding(src, c, None, named, dead))
+            out.append((finding(src, c, None, named, dead), None, c))
     for r in recs:
         if id(r) not in matched and r['aggregate'] and r['leaves'] >= min_items and r['addr'] and not r['nobits']:
-            out.append(finding(src, None, r, named, dead))
-    return [f for f in out if lexer.paths_wanted([f['file']] + f['units'], exclude, only)]  # also the compiled files
+            out.append((finding(src, None, r, named, dead), r, None))
+    out = [x for x in out if lexer.paths_wanted([x[0]['file']] + x[0]['units'], exclude, only)]  # also the compiled files
+    report_notes(src, out)
+    return [x[0] for x in out]
+
+
+def report_notes(src, found):
+    """Notes of the PURE findings that need the other findings of the report. found: (finding, record,
+    candidate) of each finding.
+    'targets': the finding has pointers to variables that are not findings of this report, so translate
+    needs --with-targets. 'defines': the initializer has #define lines inside. The Rust table does not
+    have these macros. The note counts the names that the file uses outside its PURE arrays (a Rust
+    table from the tool does not need them, other code does)."""
+    shown = {r['id'] for _, r, _ in found if r}
+    pure = [x for x in found if x[0]['cls'] == 'PURE']
+    spans = {}
+    for f, _, c in pure:
+        if c:
+            spans.setdefault(c['file'], []).append((c['eq_line'], c['l1']))
+    for f, r, c in pure:
+        hidden = sum(1 for i in r.get('points_to', []) if i not in shown)
+        if hidden:
+            f['notes'].append(item('targets', f'{hidden} of its {len(r["points_to"])} pointer targets are not in this'
+                                              ' report: translate it with --with-targets'))
+        names = c['facts']['defines'] if c else []
+        if names:
+            used = len(lexer.used_outside(src.sfs[c['file']], names, spans[c['file']]))
+            how = (': get their values with probe --used-outside and one --span FILE:FIRST-LAST for each PURE array'
+                   ' of the file' if used else '')
+            f['notes'].append(item('defines', f'{len(names)} #define lines inside, the file uses {used} of the names'
+                                              f' outside its PURE arrays{how}'))

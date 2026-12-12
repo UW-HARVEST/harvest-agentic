@@ -34,6 +34,17 @@ def span_names(path, l0=None, l1=None):
     return list(dict.fromkeys(names))
 
 
+def used_outside(names, spans, tu):
+    """The names that a file of the spans {path: [(first line, last line)]} uses outside its spans, or
+    that the --tu file uses (if it is not a file of the spans)."""
+    files = {os.path.realpath(p): v for p, v in spans.items()}
+    files.setdefault(os.path.realpath(tu), [])
+    keep = set()
+    for path, lines in files.items():
+        keep.update(lexer.used_outside(lexer.SrcFile(path, path), names, lines))
+    return [n for n in names if n in keep]
+
+
 def gcc(src, flags, cwd):
     """Compile src to src.o. -ftrack-macro-expansion=0: gcc reports an error in a macro expansion at
     the probe line, not at the #define in a header, so the error names the line of the name."""
@@ -180,15 +191,22 @@ def as_json(vals):
 
 
 def run(a):
-    names = list(a.names or [])
+    names, found, spans = list(a.names or []), [], {}
     for sp in a.span or []:
         m = re.match(r'(.+?)(?::(\d+)-(\d+))?$', sp)
-        if not m.group(2) and not a.match:
-            die(f'--span {sp} takes the whole file. Add --match REGEX to select the names.')
+        if not m.group(2) and not a.match and not a.used_outside:
+            die(f'--span {sp} takes the whole file. Add --match REGEX or --used-outside to select the names.')
         if not os.path.isfile(m.group(1)):
             die(f'--span {sp}: no file {m.group(1)}. A relative path starts at the current directory '
                 f'{os.getcwd()}.')
-        names += span_names(m.group(1), *(int(x) for x in m.groups()[1:] if x))
+        lines = [int(x) for x in m.groups()[1:] if x]
+        found += span_names(m.group(1), *lines)
+        spans.setdefault(m.group(1), []).append(tuple(lines) or (1, sys.maxsize))
+    if a.used_outside:
+        used = used_outside(found, spans, a.tu)
+        print(f'--used-outside selected {len(used)} of {len(found)} names of --span', file=sys.stderr)
+        found = used
+    names += found
     names = list(dict.fromkeys(names))
     if a.match:
         other = [n for n in names if not re.search(a.match, n)]

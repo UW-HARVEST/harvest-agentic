@@ -1,4 +1,5 @@
-"""build: debug build (-g -O0) of a CMake project, and the list of binaries with debug info."""
+"""build: debug build (-g -O0) of a CMake project, and the list of binaries with debug info.
+stack: the static copies of the stack arrays for a debug build that "build" did not make."""
 import hashlib
 import os
 import subprocess
@@ -22,7 +23,10 @@ def is_archive(path):
 def run(a):
     src = os.path.abspath(a.src)
     if not os.path.exists(os.path.join(src, 'CMakeLists.txt')):
-        die(f'no CMakeLists.txt in {src}. Build the C code yourself with "{FLAGS}" and pass the binary to --binary.')
+        die(f'no CMakeLists.txt in {src}. "build" is for CMake projects. Build the C code yourself with "{FLAGS}"'
+            ' and give the linked binary to --binary of detect and translate. Give the source directory of that'
+            ' build (for a build inside the source tree: the tree itself). probe and "tab2rust.py stack" need the'
+            ' compile database of that build (compile_commands.json, for example from "bear -- make").')
     # default: a directory in the working directory, unique for each source directory
     out = os.path.abspath(a.out or f'tab2rust-build-{os.path.basename(src)}-{hashlib.sha1(src.encode()).hexdigest()[:6]}')
     configure = ['cmake', '-S', src, '-B', out, '-DCMAKE_BUILD_TYPE=Debug', f'-DCMAKE_C_FLAGS_DEBUG={FLAGS}',
@@ -56,3 +60,19 @@ def run(a):
         print(f'  ... {len(bins) - SHOW} more (all files with debug info under {out})')
     copied, failed = stackcopy.make(src, out, bins, a.jobs)
     print(f'arrays on the stack: {copied} with a static copy (values for detect and translate), {failed} without')
+
+
+def run_stack(a):
+    """The static copies for the binaries of a build with a compile database in the directory a.build.
+    The copies go to a.build/tab2rust-stack. detect and translate find them from the path of a
+    binary, so each binary must be in a.build or below."""
+    out = os.path.abspath(a.build)
+    for b in a.binary:
+        if not is_debug_binary(b):
+            die(f'{b} is not a linked ELF file with debug information')
+        if not os.path.realpath(b).startswith(os.path.realpath(out) + os.sep):
+            die(f'{b} is not under {out}. The static copies go to {out}/{stackcopy.DIR}, and detect and translate'
+                ' look for them in the directories above the binary.')
+    copied, failed = stackcopy.make(os.path.abspath(a.src), out, a.binary, a.jobs)
+    print(f'arrays on the stack: {copied} with a static copy (values for detect and translate), {failed} without')
+    print(f'static copies: {os.path.join(out, stackcopy.DIR)}')

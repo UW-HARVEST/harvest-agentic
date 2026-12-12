@@ -90,6 +90,20 @@ static const int *const cond_end_tab[3] = { end_a,
 #endif
   end_b };
 
+/* The values do not match the items one to one (#if lines, zero fill), but all items decide: each item
+   that names end_a is the name alone (its start), and an item is the name end_b alone. A sizeof is a
+   number. */
+static const int *const all_start_tab[3] = { end_a,
+#ifdef FX_NEVER
+  0,
+#endif
+  end_b };
+static const struct fx_bin { const char *name; const int *data; unsigned long size; } bin_tab[3] = {
+  { "a", end_a, sizeof(end_a) }, { "b", end_b, sizeof(end_b) }, { NULL, } };
+/* A macro of the initializer names end_a: all items do not decide, and the item is not known (zero fill). */
+#define FX_END_A (end_a + 4)
+static const int *const macro_end_tab[4] = { end_a, FX_END_A, end_b };
+
 /* pointers into an array in a struct, and to the end of a field array (the start of the next field) */
 static const struct fx_holder { int pad; int arr[10]; int after; } fx_hold = { 7, { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 }, 10 };
 static const int *const field_tab[2] = { &fx_hold.arr[2], fx_hold.arr };
@@ -150,5 +164,5 @@ long fx_more_use(int i)
   return rec_tab[i].d.req + node_tab[i].v + *sel_tab[i] + (long)rule_tab[i].x[0] + nul_tab[i][0] + unsure_tab[i][0]
        + big_one.a[i] + (long)series_one.c[i] + (long)series_tab[i].c[0] + *bucket_tab[i] + fx_twins(i)
        + plain_tab[i][0] + *hs_more[i] + *range_tab[0] + *starts_tab[i] + *amb_tab[1] + *lone_tab[1] + *field_tab[i] + *field_end_tab[0] + *cond_end_tab[i] + *flat_tab[i]
-       + fx_vertices[i].v + fx_edges[i].w + tables_dup_tab[i];
+       + fx_vertices[i].v + fx_edges[i].w + tables_dup_tab[i] + *all_start_tab[i] + *bin_tab[i].data + *macro_end_tab[i];
 }

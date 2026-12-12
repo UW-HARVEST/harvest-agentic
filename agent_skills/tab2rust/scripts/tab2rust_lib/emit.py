@@ -3,6 +3,8 @@ import re
 import struct
 from decimal import Decimal
 
+from . import ptrpath
+
 RUST_INT = {(1, False): 'u8', (1, True): 'i8', (2, False): 'u16', (2, True): 'i16', (4, False): 'u32',
             (4, True): 'i32', (8, False): 'u64', (8, True): 'i64', (16, False): 'u128', (16, True): 'i128'}
 # bit width and sign of Rust integer types, used to print a value with the right sign
@@ -136,56 +138,6 @@ def struct_row_name(d, ctx):
     return field_ident(d['names'][0]) if d['names'] else re.sub(r'\W', '_', ctx.split('[')[0]).lower() + '_row'
 
 
-def same_shape(a, b):
-    return a['kind'] == b['kind'] and a['size'] == b['size'] and a.get('len') == b.get('len')
-
-
-def flat_at(td, off, to):
-    """(levels, index, element, parent) of a pointer of type `to` at byte off of an object of type td.
-    levels: the arrays from td down to the element type. index: the element number in td as one flat
-    array. It can be the element count (a pointer to the end). parent: the innermost array. A pointer
-    to the whole object has levels 0. None if off is not at an element of td."""
-    levels, d, parent = 0, td, None
-    while not same_shape(d, to):
-        if d['kind'] != 'array' or not d['of']['size']:
-            return None
-        levels, d, parent = levels + 1, d['of'], d
-    if levels == 0:
-        return (0, 0, d, None) if off == 0 else None
-    i, rem = divmod(off, d['size'])
-    return None if rem or i > td['size'] // d['size'] else (levels, i, d, parent)
-
-
-def element_at(td, off, to):
-    """(steps, levels, index, element, parent): the struct fields and array elements from td to the
-    object that the pointer points into (steps: ('field', name, struct type) or ('index', i, None)),
-    then flat_at() in that object. None if off is not at an element. A text (the two choices) if off is
-    the end of an array field and the start of the next field."""
-    steps, d = [], td
-    while True:
-        at = flat_at(d, off, to)
-        if at:
-            return (steps,) + at
-        if d['kind'] == 'struct' and d['fields']:
-            f = next((f for f in d['fields'] if f['offset'] <= off < f['offset'] + f['type']['size']), None)
-            end = next((e for e in d['fields'] if e['offset'] < off == e['offset'] + e['type']['size']
-                        and flat_at(e['type'], e['type']['size'], to)), None)
-            if end and f:
-                return f'the end of field {end["name"]} or the start of field {f["name"]}'
-            if end:
-                f = end
-            if f is None:
-                return None
-            steps.append(('field', f['name'], d))
-            off, d = off - f['offset'], f['type']
-        elif d['kind'] == 'array' and d['of']['size'] and off < d['size']:
-            i, off = divmod(off, d['of']['size'])
-            steps.append(('index', i, None))
-            d = d['of']
-        else:
-            return None
-
-
 class Emitter:
     """Converts one batch of arrays. Collects the struct definitions that the batch needs."""
 
@@ -198,6 +150,9 @@ class Emitter:
         self.char_arrays = spec.get('char_arrays', 'bytes')
         if self.strings not in STRING_TYPES:
             raise TranslateError(f'bad "strings": {self.strings}. Use cstr, bytes, bytes_nul or str.')
+        self.array_pointers = spec.get('array_pointers', 'slice')
+        if self.array_pointers not in ('slice', 'element'):
+            raise TranslateError(f'bad "array_pointers": {self.array_pointers}. Use slice or element.')
         self.notes = notes
         self.targets = targets  # record id -> {key, name, func, desc} of each pointer target
         self.defs = {}        # Rust struct name -> definition text (None while it is built)
@@ -210,6 +165,7 @@ class Emitter:
         self.row_keys = {}    # ctx of the element struct of an array -> ['KEY[]', 'NAME[]']
         self.used = set()     # the keys of self.structs that a struct used
         self.checked = set()  # Rust struct names whose spec "fields" are checked
+        self.pointed = set()  # Rust struct names that are the type of a pointer target (only the name is known)
 
     @staticmethod
     def _spec(table, d):
@@ -246,8 +202,8 @@ class Emitter:
             if k == 'str':
                 self.char_refs.add(ctx)
             td = None if 'addr' in v else self.target(v, False)[1]
-            at = element_at(td, v['off'], d['to']) if td else None
-            if at and not isinstance(at, str) and at[1]:
+            at = ptrpath.element_at(td, v['off'], d['to']) if td else None
+            if at and not isinstance(at, str) and at[1] and self.array_pointers == 'slice':
                 self.slices.add(ctx)
 
     # ----- types -----
@@ -309,6 +265,8 @@ class Emitter:
         if d['fields'] is None:  # the shallow type of a pointer target: only its name
             if not s.get('rust') and not d['names']:
                 raise TranslateError('pointer to an anonymous struct is not supported')
+            if not s.get('rust'):
+                self.pointed.add(field_ident(d['names'][0]))
             return s.get('rust') or field_ident(d['names'][0])
         name = s.get('rust') or struct_row_name(d, ctx)
         local = name.split('::')[-1]
@@ -374,7 +332,7 @@ class Emitter:
         if v.get('ambiguous'):
             raise TranslateError(f'a pointer is to {v["ambiguous"]}: the tool cannot tell. Translate this table by hand.')
         off = v['off']
-        at = element_at(td, off, to) if td else ([], 0, 0, None, None) if off == 0 else None
+        at = ptrpath.element_at(td, off, to) if td else ([], 0, 0, None, None) if off == 0 else None
         if at is None:
             raise TranslateError(f'pointer to {path}+{off} does not point at a whole element')
         if isinstance(at, str):
@@ -388,8 +346,12 @@ class Emitter:
             if have != want:
                 raise TranslateError(f'pointer to {path}+{off}: the pointer is to {want}, the element of {inner} is {have}'
                                      ' (a cast in C). Translate this table by hand.')
-        if ctx not in self.slices:
-            return f'&{inner}'
+        if ctx not in self.slices:  # a single object, or with array_pointers "element" one element of an array
+            index = ptrpath.element_index(td, steps, levels, i) if levels else ''
+            if index is None:
+                raise TranslateError(f'a pointer is to the end of {inner}: it cannot be a reference to an element'
+                                     ' (spec "array_pointers": "element"). Translate this table by hand.')
+            return f'&{inner}{index}'
         if not levels:
             return f'core::slice::from_ref(&{inner})'
         flat = inner + ('.as_slice()' if levels == 1 else '.as_flattened()' * (levels - 1))
@@ -497,5 +459,14 @@ class Emitter:
         """The spec "structs" keys that no struct of this command used."""
         return [k for k in self.structs if k not in self.used]
 
+    def opaque_structs(self):
+        """The structs that are only the type of a pointer target and have no definition in the file."""
+        return sorted(n for n in self.pointed if not self.defs.get(n))
+
     def definitions(self):
-        return ''.join(t + '\n' for t in self.defs.values() if t)
+        """The struct definitions of the file. A struct that is only the type of a pointer target gets
+        an opaque definition, so that the file compiles. It does not have the C fields or the C size:
+        use it only behind a reference."""
+        opaque = ''.join('#[repr(C)]\n#[derive(Debug, PartialEq)]\n#[allow(non_camel_case_types, dead_code)]\n'
+                         f'pub struct {n} {{ _opaque: [u8; 0] }}\n\n' for n in self.opaque_structs())
+        return ''.join(t + '\n' for t in self.defs.values() if t) + opaque

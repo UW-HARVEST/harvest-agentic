@@ -283,7 +283,8 @@ static const uint8_t dead_host[4][8] = {
 /* a header table with other bytes in another unit (tables_unit2.c) */
 #define FX_UNIT 1
 #include "tables_copy.h"
-int fx_copy(int i) { return copy_tab[i & 31]; }
+#include "tables_ptrcopy.h"
+int fx_copy(int i) { return copy_tab[i & 31] + *pc_list[0] + *pc_same[0]; }
 
 /* function-local and nested-block statics */
 int fx_lookup(int i, int j)

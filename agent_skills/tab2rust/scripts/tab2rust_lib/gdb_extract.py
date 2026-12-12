@@ -10,8 +10,9 @@ the lines of each file that have code or a variable in the binary. "sources" is 
 "info sources". Each variable record has: id, name, func (None at file scope), storage (global,
 file, function, or stack), file, line, addr, section, ctype, size, kind, aggregate, leaves,
 leaves_chararr1, nonzero, nonzero_chararr1, unsupported (a list), pointers (the type has a
-pointer), strings (the type has a char pointer), units (the .c files of its compilation units), digest, addrs (all addresses: a header
-table with the same bytes in several units is one record).
+pointer), strings (the type has a char pointer), units (the .c files of its compilation units), digest, addrs (all addresses: the
+equal copies of a header table in several units are one record, see copies.py), points_to (inventory
+only: the ids of the other records that its pointers point into).
 id is unique in the binary, and equal for the same variable with the same bytes in other binaries.
 A stack record has no address and no values.
 
@@ -33,7 +34,7 @@ import gdb
 
 sys.dont_write_bytecode = True  # no __pycache__ in the skill directory (it is embedded and copied to agents)
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from tab2rust_lib import elfinfo, keys, values  # noqa: E402
+from tab2rust_lib import copies, elfinfo, keys, typedesc, values  # noqa: E402
 
 with open(os.environ['T2R_ARGS']) as _f:
     ARGS = json.load(_f)
@@ -83,18 +84,20 @@ def describe(t, shallow=False):
     if c == gdb.TYPE_CODE_ARRAY:
         lo, hi = s.range()
         d.update(kind='array', len=hi - lo + 1, of=sub(s.target()))
+        if s.sizeof == 0 and d['len'] > 0 and d['of']['size']:
+            d.update(len=0, open=True)  # no length in the debug information: sized() gets it from the ELF symbol
     elif c == gdb.TYPE_CODE_STRUCT:
         fields = [] if shallow else s.fields()
         bits = [f.name for f in fields if f.bitsize]
         if bits:  # n: the items of an initializer row, so that the text count can be compared
             d.update(kind='unsupported', why="bit-field '%s'" % bits[0],
-                     n=sum(1 if f.bitsize else leaves(sub(f.type)) for f in fields))
+                     n=sum(1 if f.bitsize else typedesc.leaves(sub(f.type)) for f in fields))
         else:
             d.update(kind='struct', fields=None if shallow else
                      [{'name': f.name, 'offset': f.bitpos // 8, 'type': sub(f.type)} for f in fields])
     elif c == gdb.TYPE_CODE_UNION:  # an initializer sets the first member
         first = s.fields()[0].type if s.fields() and not shallow else None
-        d.update(kind='unsupported', why='union', n=leaves(sub(first)) if first is not None else 1)
+        d.update(kind='unsupported', why='union', n=typedesc.leaves(sub(first)) if first is not None else 1)
     elif c == gdb.TYPE_CODE_ENUM:
         d.update(kind='enum', signed=any(f.enumval < 0 for f in s.fields()),
                  members={f.name: f.enumval for f in s.fields()})
@@ -119,52 +122,6 @@ def describe(t, shallow=False):
     else:
         d.update(kind='unsupported', why='type code %d' % c)
     return d
-
-
-def subtypes(d):
-    return [d['of']] if d['kind'] == 'array' else [f['type'] for f in d.get('fields') or []]
-
-
-def unsupported(d):
-    """All unsupported parts of a type, without repeats."""
-    if d['kind'] in ('unsupported', 'fnptr'):
-        return [d.get('why', 'function pointer')]
-    return list(dict.fromkeys(w for sub in subtypes(d) for w in unsupported(sub)))
-
-
-def has_pointer(d, kinds=('str', 'ptr', 'fnptr')):
-    """True if the type has a pointer of these kinds: the element, or a field at any depth."""
-    if d['kind'] in kinds or ('ptr' in kinds and d.get('why') == 'void pointer'):
-        return True
-    return any(has_pointer(sub, kinds) for sub in subtypes(d))
-
-
-def leaves(d, chararr_as_one=False):
-    """Scalar values in a type. With chararr_as_one, a char array counts as one value (a string)."""
-    if d['kind'] == 'array':
-        o = d['of']
-        if chararr_as_one and o['kind'] == 'int' and o['size'] == 1:
-            return 1
-        return d['len'] * leaves(o, chararr_as_one)
-    if d['kind'] == 'struct':
-        return sum(leaves(f['type'], chararr_as_one) for f in d['fields'] or [])
-    return d.get('n', 1)
-
-
-def nonzero(d, buf, off, chararr_as_one=False):
-    """Scalar values in a type that are not zero. With chararr_as_one, as in leaves."""
-    k = d['kind']
-    if k == 'array':
-        o, es = d['of'], d['of']['size']
-        if chararr_as_one and o['kind'] == 'int' and es == 1:
-            return int(any(buf[off:off + d['len']]))
-        if o['kind'] in ('array', 'struct'):
-            return sum(nonzero(o, buf, off + i * es, chararr_as_one) for i in range(d['len']))
-        zero = bytes(es)
-        return sum(leaves(o) for i in range(d['len']) if buf[off + i * es:off + (i + 1) * es] != zero)
-    if k == 'struct':
-        return sum(nonzero(f['type'], buf, off + f['offset'], chararr_as_one) for f in d['fields'] or [])
-    return leaves(d) if any(buf[off:off + d['size']]) else 0
 
 
 def read_string(addr, literals):
@@ -202,10 +159,42 @@ def read_string(addr, literals):
     return {'s': head.hex(), 'unsure': why}
 
 
+def sized(d, sym, addr):
+    """The size of the variable sym at addr, with the length of its open array. The debug information
+    does not have this length for an array that an earlier declaration gives without a length
+    (static const char doc[]; ... doc[] = "text";) and for a flexible array member with an initializer.
+    The ELF symbol of the variable has its real size: the size of the type and the bytes of the open
+    array. Without such a symbol, the type becomes unsupported."""
+    arr = typedesc.open_array(d)
+    if arr is None:
+        return sym.type.sizeof
+    k, extra = bisect.bisect_left(SYMBOL_STARTS, addr), -1
+    while k < len(SYMBOLS) and SYMBOLS[k][0] == addr and extra < 0:  # several symbols can start at one address
+        if SYMBOLS[k][2] == sym.name:
+            extra = SYMBOLS[k][1] - addr - sym.type.sizeof
+        k += 1
+    if extra < 0 or extra % arr['of']['size']:
+        d.clear()
+        d.update(kind='unsupported', why='array without a length', names=[], size=0)
+        return sym.type.sizeof
+    arr.update(len=extra // arr['of']['size'], size=extra)
+    d['size'] = sym.type.sizeof + extra
+    return d['size']
+
+
+def loader_words(r):
+    """The addresses of the words of record r that the loader fills: its pointers."""
+    if not r.get('addr'):
+        return []
+    return LOADED[bisect.bisect_left(LOADED, r['addr']):bisect.bisect_left(LOADED, r['addr'] + r['size'])]
+
+
 def read_bytes(r):
     """The bytes of a variable. A section without file contents (.bss, .tbss) is all zero. A word that
     the loader fills does not always have its value in the file: it gets a fixed mark that is not 0.
     decode() takes its value from ELF['loader']."""
+    if r['size'] == 0:  # gdb does not read 0 bytes (ValueError)
+        return b''
     try:
         buf = bytearray(INFERIOR.read_memory(r['addr'], r['size']))
     except gdb.error:
@@ -213,7 +202,7 @@ def read_bytes(r):
             return bytes(r['size'])
         raise
     lo, hi = r['addr'], r['addr'] + r['size']
-    for a in LOADED[bisect.bisect_left(LOADED, lo):bisect.bisect_left(LOADED, hi)]:
+    for a in loader_words(r):
         buf[a - lo:min(a - lo + WORD, hi - lo)] = b'\1' + bytes(WORD - 1)
     return bytes(buf)
 
@@ -252,7 +241,7 @@ def decode(d, buf, off, base, literals):
         return None
     # C allows a pointer to the end of an array. The end of record X can also be the start of another
     # variable or of a string literal: the value then gets 'end_of' X, and the initializer text decides
-    # (findings.Source.resolve_ends).
+    # (ptrends.resolve).
     hit, end = target_at(addr), REC_ENDS.get(addr)
     if hit is None and end is not None and k != 'str':
         return {'id': end['id'], 'off': end['size']}
@@ -305,17 +294,21 @@ def record(sym, func, storage):
     except Exception as e:  # noqa: BLE001
         d = {'kind': 'unsupported', 'why': 'type not readable (%s)' % type(e).__name__, 'names': [], 'size': 0}
     real = os.path.realpath(st.fullname())
-    r = {'name': sym.name, 'func': func, 'storage': storage, 'file': st.fullname(),
-         'line': sym.line, 'addr': None, 'section': None, 'writable': False, 'nobits': False, 'exported': False,
-         'ctype': str(sym.type), 'size': sym.type.sizeof, 'desc': d, 'kind': d['kind'],
-         'aggregate': sym.type.strip_typedefs().code in AGGREGATES,
-         'leaves': leaves(d), 'leaves_chararr1': leaves(d, True), 'nonzero': None, 'nonzero_chararr1': None,
-         'unsupported': unsupported(d), 'pointers': has_pointer(d), 'strings': has_pointer(d, ('str',)), 'units': unit_files(sym), 'digest': 'stack'}
+    addr = None
     if storage != 'stack':
         addr = sym.value().address
         if addr is None:
             return None
-        r['addr'] = int(addr)
+        addr = int(addr)
+    r = {'name': sym.name, 'func': func, 'storage': storage, 'file': st.fullname(),
+         'line': sym.line, 'addr': None, 'section': None, 'writable': False, 'nobits': False, 'exported': False,
+         'ctype': str(sym.type), 'size': sym.type.sizeof if addr is None else sized(d, sym, addr), 'desc': d,
+         'kind': d['kind'],
+         'aggregate': sym.type.strip_typedefs().code in AGGREGATES,
+         'leaves': typedesc.leaves(d), 'leaves_chararr1': typedesc.leaves(d, True), 'nonzero': None, 'nonzero_chararr1': None,
+         'unsupported': typedesc.unsupported(d), 'pointers': typedesc.has_pointer(d), 'strings': typedesc.has_pointer(d, ('str',)), 'units': unit_files(sym), 'digest': 'stack'}
+    if storage != 'stack':
+        r['addr'] = addr
         r['addrs'] = [r['addr']]
         r['section'] = section_of(r['addr'])
         r['writable'] = ELF['sections'].get(r['section'], NO_SECTION)['writable']
@@ -324,7 +317,7 @@ def record(sym, func, storage):
         try:
             buf = read_bytes(r)
             r['digest'] = hashlib.sha1(buf).hexdigest()[:12]
-            r['nonzero'], r['nonzero_chararr1'] = nonzero(d, buf, 0), nonzero(d, buf, 0, True)
+            r['nonzero'], r['nonzero_chararr1'] = typedesc.nonzero(d, buf, 0), typedesc.nonzero(d, buf, 0, True)
         except gdb.error:
             r['digest'] = 'unread%x' % r['addr']
     r['id'] = '%s:%d:%s:%s#%s' % (real, r['line'], func or '', r['name'], r['digest'])
@@ -346,16 +339,16 @@ def source_files():
 def inventory():
     """(records, live lines): all variables with static storage (file scope, and every block of
     every function), and the aggregates on the stack. live: {file: set of lines} with code or variables."""
-    recs, seen, live = [], {}, {}
+    recs, live = [], {}
     real = functools.lru_cache(maxsize=None)(os.path.realpath)  # one call per line-table entry: cache it
 
     def mark(path, line):
         live.setdefault(real(path), set()).add(line)
 
     def add(sym, func, storage):
-        """One record for each variable. The copies of a header table in several units are one
-        record with several units, if their bytes are the same. The compiler's own variables
-        (DW_AT_artificial, for example __PRETTY_FUNCTION__) are not records."""
+        """One record for each variable of each unit (copies.merge joins the equal copies of a header
+        table). The compiler's own variables (DW_AT_artificial, for example __PRETTY_FUNCTION__) are
+        not records."""
         if sym.is_artificial:
             return
         try:
@@ -365,12 +358,6 @@ def inventory():
         if not r:
             return
         mark(r['file'], r['line'])
-        old = seen.get(r['id'])
-        if old:
-            old['units'] = sorted(set(old['units'] + r['units']))
-            old['addrs'] = sorted(set(old.get('addrs', []) + r.get('addrs', [])))
-            return
-        seen[r['id']] = r
         recs.append(r)
 
     # The compilation units: gdb has no list of them, but each defined symbol gives its unit. The
@@ -409,7 +396,34 @@ def inventory():
                 add(s, func, 'function')
             elif is_stack_aggregate(s):
                 add(s, func, 'stack')
-    return recs, live
+    spans = by_address(recs)
+    return copies.merge(recs, lambda r: pointer_targets(r, spans, True)), live
+
+
+def by_address(recs):
+    """(spans, starts) of the records by address, for elfinfo.containing."""
+    spans = sorted(((a, a + max(r['size'], 1), r) for r in recs for a in r.get('addrs', [])), key=lambda s: s[:2])
+    return spans, starts(spans)
+
+
+def pointer_targets(r, spans, other):
+    """(offset in r, target record, text) for each pointer of record r (a word that the loader fills).
+    The text is the offset in the target record. With other, a pointer that is not into a record has
+    the target None and a text: the symbol and the offset, or the bytes of the string literal."""
+    out = []
+    for a in loader_words(r):
+        sym, t = ELF['loader'][a]
+        hit = None if sym else elfinfo.containing(spans[1], spans[0], t)
+        if hit:
+            out.append((a - r['addr'], hit[0], str(hit[1])))
+        elif other:
+            hit = (sym, t) if sym else elfinfo.containing(SYMBOL_STARTS, SYMBOLS, t)
+            try:
+                text = '%s+%d' % hit if hit else read_string(t, None)['s']
+            except gdb.error:
+                text = 'unread'
+            out.append((a - r['addr'], None, text))
+    return out
 
 
 def dump(recs, targets):
@@ -442,14 +456,15 @@ def dump(recs, targets):
 def main():
     global REC_STARTS, REC_SPANS
     recs, live = inventory()
+    REC_SPANS, REC_STARTS = by_address(recs)
     if ARGS['mode'] == 'inventory':
         for r in recs:
             del r['desc']
+            if r['aggregate'] and r['pointers']:
+                r['points_to'] = sorted({t['id'] for _, t, _ in pointer_targets(r, (REC_SPANS, REC_STARTS), False)}
+                                        - {r['id']})
         result = {'records': recs, 'live': {f: sorted(ls) for f, ls in live.items()}, 'sources': source_files()}
     else:
-        REC_SPANS = sorted(((a, a + max(r['size'], 1), r) for r in recs for a in r.get('addrs', [])),
-                           key=lambda s: s[:2])
-        REC_STARTS = starts(REC_SPANS)
         REC_ENDS.update((a + r['size'], r) for r in recs for a in r.get('addrs', []) if r['size'])
         result = dump(recs, ARGS['targets'])
     with open(os.environ['T2R_OUT'], 'w') as f:

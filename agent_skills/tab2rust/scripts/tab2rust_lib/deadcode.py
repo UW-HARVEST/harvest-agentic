@@ -54,19 +54,21 @@ class DeadCode:
         self._files = {}  # rel -> (live lines, branches)
 
     def live_lines(self, sf):
-        """Sorted live lines of a file. With #line, the binary has the presumed lines (lexer.SrcFile.presumed)
-        under the name of the #line directive."""
+        """Sorted live lines of a file. With #line, the binary has the presumed lines under the name of
+        the #line directive. A line is live if one of its presumed lines is live
+        (lexer.SrcFile.presumed_choices)."""
         lines = self.live.get(os.path.realpath(sf.path), [])
         if not sf.line_dirs:
             return lines
         own = set(lines)
         out = []
         for k in range(1, len(sf.lines) + 1):
-            name, p = sf.presumed(k)
-            if name is not None and name not in self._line_files:
-                self._line_files[name] = {x for f, ls in self.live.items() if lexer.is_line_file(f, name) for x in ls}
-            if p in (own if name is None else self._line_files[name]):
-                out.append(k)
+            for name, p in sf.presumed_choices(k):
+                if name is not None and name not in self._line_files:
+                    self._line_files[name] = {x for f, ls in self.live.items() if lexer.is_line_file(f, name) for x in ls}
+                if p in (own if name is None else self._line_files[name]):
+                    out.append(k)
+                    break
         return out
 
     def reason(self, sf, c):

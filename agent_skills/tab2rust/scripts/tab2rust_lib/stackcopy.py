@@ -1,5 +1,5 @@
-"""Static copies of the arrays (and other aggregates) on the stack. build calls make(). records.py
-reads the result.
+"""Static copies of the arrays (and other aggregates) on the stack. build and stack call make().
+records.py reads the result.
 
 An array inside a function without 'static' has no values in the binary. make() takes these
 arrays from the debug information of the binaries, and finds their declarations with the same

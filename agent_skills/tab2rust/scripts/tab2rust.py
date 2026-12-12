@@ -3,6 +3,7 @@
 
 Subcommands:
   build      Debug build (-g -O0) of a CMake project. Prints the binaries.
+  stack      Static copies of the stack arrays for a debug build that "build" did not make.
   detect     Report of large arrays (strict) and repetitive regions (loose). Changes nothing.
   translate  Write Rust for named arrays. The values come from the debug binary.
   dump       Print the compiled values of arrays.
@@ -28,7 +29,8 @@ def parser():
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest='cmd', required=True)
     binary = dict(action='append', required=True,
-                  help='debug binary from "build" (repeat for each library and program of the build)')
+                  help='debug binary (-g -O0) from "build" or from your own build (repeat for each library and'
+                       ' program of the build)')
 
     p = sub.add_parser('build', help='debug build of a CMake project (-g -O0)')
     p.add_argument('src', help='directory with CMakeLists.txt')
@@ -37,6 +39,14 @@ def parser():
     p.add_argument('-D', dest='define', action='append', metavar='NAME=VALUE',
                    help='CMake option, for example -DFOO=OFF (repeat for more)')
     p.set_defaults(run=build.run)
+
+    p = sub.add_parser('stack', help='static copies of the stack arrays for a debug build that "build" did not make')
+    p.add_argument('src', help='C source directory of that build')
+    p.add_argument('--build', required=True,
+                   help='directory with the compile_commands.json of that build. The binaries must be in it or below')
+    p.add_argument('--binary', **binary)
+    p.add_argument('--jobs', type=int, default=8)
+    p.set_defaults(run=build.run_stack)
 
     p = sub.add_parser('detect', help='report of large arrays and repetitive regions')
     p.add_argument('src', help='C source directory')
@@ -74,12 +84,17 @@ def parser():
     p.set_defaults(run=dump.run)
 
     p = sub.add_parser('probe', help='print compiled values of macros and enum constants')
-    p.add_argument('--build', required=True, help='build directory from "build" (has compile_commands.json)')
+    p.add_argument('--build', required=True,
+                   help='compile database: the build directory from "build", or another directory with'
+                        ' compile_commands.json, or that file')
     p.add_argument('--tu', required=True, help='a .c file of the project that can see the names')
     p.add_argument('--span', action='append',
                    help='FILE:FIRST-LAST: take the #define and enum names in these lines. FILE alone: the whole file'
                         ' (then --match is required)')
     p.add_argument('--match', metavar='REGEX', help='use only the names that match this regular expression')
+    p.add_argument('--used-outside', action='store_true',
+                   help='use only the --span names that a file of the spans uses outside the spans of this command,'
+                        ' or that the --tu file uses')
     p.add_argument('--out', help='write the JSON values to this file')
     p.add_argument('--rust', help='write one Rust "pub const" for each value to this .rs file')
     p.add_argument('--int-type', default='c', choices=consts.INT_CHOICES, metavar='TYPE',

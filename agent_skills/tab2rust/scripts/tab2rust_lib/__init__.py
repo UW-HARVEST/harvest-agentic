@@ -1,7 +1,7 @@
 """Library for tab2rust.py. See ../tab2rust.py for the command line."""
 import sys
 
-VERSION = '0.4'
+VERSION = '0.5'
 
 
 def die(msg, code=2):

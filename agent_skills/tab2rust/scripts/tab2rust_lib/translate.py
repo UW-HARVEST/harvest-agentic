@@ -49,11 +49,14 @@ def classified(a, src):
 
 def unique_names(recs):
     """Variables of one command with the same default Rust name get the name of their C file in front,
-    or their line at the end, or both, or a number at the end: the first form that makes all names of
-    the command different. A name from the spec or --name stays. Returns the changed names."""
-    stem = lambda r: upper_snake(os.path.splitext(os.path.basename(r['file'] or ''))[0])  # noqa: E731
-    forms = (lambda r: f'{stem(r)}_{r["rust_name"]}', lambda r: f'{r["rust_name"]}_L{r["line"]}',
-             lambda r: f'{stem(r)}_{r["rust_name"]}_L{r["line"]}')
+    or the name of their compilation unit in front (the first .c file that compiles them: for the
+    copies of a header table with other values in each unit), or their line at the end, or the file
+    name and the line, or a number at the end: the first form that makes all names of the command
+    different. A name from the spec or --name stays. Returns the changed names."""
+    stem = lambda path: upper_snake(os.path.splitext(os.path.basename(path or ''))[0])  # noqa: E731
+    forms = (lambda r: f'{stem(r["file"])}_{r["rust_name"]}',
+             lambda r: f'{stem(r["units"][0])}_{r["rust_name"]}' if r['units'] else '',
+             lambda r: f'{r["rust_name"]}_L{r["line"]}', lambda r: f'{stem(r["file"])}_{r["rust_name"]}_L{r["line"]}')
     groups = {}
     for r in recs:
         groups.setdefault(r['rust_name'], []).append(r)
@@ -63,7 +66,7 @@ def unique_names(recs):
         movable = [r for r in group if not r['opts']['name']]
         if len(group) < 2 or not movable:
             continue
-        free = lambda ns: len(set(ns)) == len(ns) and not set(ns) & taken  # noqa: E731
+        free = lambda ns: all(ns) and len(set(ns)) == len(ns) and not set(ns) & taken  # noqa: E731
         names = next((ns for f in forms for ns in [[f(r) for r in movable]] if free(ns)), None)
         if names is None:  # a number at the end
             names, n = [], 1
@@ -127,7 +130,8 @@ def run(a):
         r['opts'] = opts
     prefixed = unique_names(ok)
     if prefixed:
-        notes.append('equal default Rust names: the file name (and the line) is added: ' + ', '.join(prefixed[:10])
+        notes.append('equal default Rust names: the file name, the unit name or the line is added: '
+                     + ', '.join(prefixed[:10])
                      + (f' ... ({len(prefixed)} names)' if len(prefixed) > 10 else ''))
     for r in ok:
         em.batch[r['id']] = (r['rust_name'], r['desc'])
@@ -161,7 +165,9 @@ def run(a):
                      f' The file uses the default Rust name{"s" if n > 1 else ""} ({first}{" ..." if n > 5 else ""}).'
                      ' Make sure that they exist: add --with-targets, or give them with --symbol, or map them in'
                      ' spec "pointers".')
-    groups = {'OK': [], 'STRUCT': [f'  STRUCT  {n} (defined in the output file)' for n, d in em.defs.items() if d],
+    opaque = [f'  STRUCT  {n} (opaque in the output file: the tables only have pointers to it. To use your struct,'
+              f' give spec "structs": {{"{n}": {{"rust": PATH}}}})' for n in em.opaque_structs()]
+    groups = {'OK': [], 'STRUCT': [f'  STRUCT  {n} (defined in the output file)' for n, d in em.defs.items() if d] + opaque,
               'REFUSED': [f'  REFUSED {k}: {msg}' for k, msg in refused],
               'NOTE': [f'  NOTE    {n}' for n in dict.fromkeys(notes)]}
     missing = [f'  MISSING {k} -> {p}' for k, p in em.missing.items()] if len(em.missing) > 5 else []

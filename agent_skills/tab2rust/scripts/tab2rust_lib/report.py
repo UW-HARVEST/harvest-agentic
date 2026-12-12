@@ -2,10 +2,12 @@
 import os
 
 CLASSES = ('PURE', 'TAINTED', 'DEAD')
+DEAD_GROUP = 10  # more DEAD arrays than this in one file with one reason print as one row
 LEGEND = '''classes: PURE = translate with the tool. TAINTED = in the build, but the tool cannot give the values.
   Translate it by hand. Your translation must have it. DEAD = no binary has it, do not translate.
 notes (they do not change the class):
   #if          preprocessor lines inside the initializer. The values are for this build only.
+  defines      #define lines inside the initializer. The Rust table does not have these macros.
   body in F    the initializer body is in the included file F.
   macro items  macros expand to several items (the text has fewer items than the binary).
   zero fill    the text has fewer items than the binary. The other values are 0.
@@ -14,7 +16,8 @@ notes (they do not change the class):
   string length  each string ends at its first NUL: without initializer text, a NUL inside is not found.
   writable     the array is in a writable section. The C program can change it at run time.
                "pointers can change": the elements or their fields have pointers.
-  stack copy   the array is on the stack in C. The values come from a static copy that "build" made.
+  stack copy   the array is on the stack in C. The values come from a static copy that "build" or "stack" made.
+  targets      the array has pointers to variables that are not in this report.
 TAINTED reasons: stack (no static copy, and why), type (unsupported C type),
   count (text and binary counts differ, and no note explains it), key (no key selects only this array).
 DEAD reasons: whole file under #if (no unit has the file, and these #if branches have all its code),
@@ -62,6 +65,23 @@ def dead_row(f):
     return line + (' | notes: ' + texts(f['notes']) if f['notes'] else '')
 
 
+def dead_rows(found):
+    """The DEAD rows. The arrays of one file with one reason print as one row if they are more than
+    DEAD_GROUP: count (first names) | file:first line-last line | largest text items | reason."""
+    groups = {}
+    for f in found:
+        groups.setdefault((f['file'], texts(f['reasons'])), []).append(f)
+    rows = []
+    for (file, reason), fs in groups.items():
+        if len(fs) <= DEAD_GROUP:
+            rows += [dead_row(f) for f in fs]
+        else:
+            rows.append(f'{len(fs)} arrays ({", ".join(f["name"] for f in fs[:3])}, ...) | {file}:'
+                        f'{min(f["lines"][0] for f in fs)}-{max(f["lines"][1] for f in fs)}'
+                        f' | largest {max(f["text_items"] for f in fs)} | {reason}')
+    return rows
+
+
 def print_rows(rows, show, cls):
     for line in rows[:show]:
         print(line)
@@ -85,8 +105,9 @@ def print_report(rep, show, rep_show):
           ' [| notes]')
     print_rows([row(f, bins) for f in by['TAINTED']], show, 'TAINTED')
     print('\n== DEAD ==  (not in any binary. Do not translate)')
-    print('name | file:lines | text items | reason [| notes]')
-    print_rows([dead_row(f) for f in by['DEAD']], show, 'DEAD')
+    print(f'name | file:lines | text items | reason [| notes]  (more than {DEAD_GROUP} arrays of one file with one'
+          ' reason: one row. --json has each array)')
+    print_rows(dead_rows(by['DEAD']), show, 'DEAD')
     print(f'\n== REPETITIVE ==  (loose. redundancy = share of repeated 8-token patterns.'
           f' >= {rep["rep_threshold"]} reported, >= 0.85 strong)')
     print('redundancy  file:lines (n lines) | most common first token of a line: lines that start with it (share)'

@@ -3,9 +3,9 @@ on the stack from their static copies (stackcopy.py). detect, translate, dump an
 use it. A record that is in several binaries with the same bytes is one record (the same id)."""
 import os
 
-from . import gdbrun, stackcopy
+from . import gdbrun, ptrends, stackcopy
 
-NO_BUILD = 'binary not from "tab2rust.py build"'
+NO_BUILD = 'no static copies for this binary: make them with "tab2rust.py build" or "tab2rust.py stack"'
 
 
 def inventory(binaries):
@@ -50,7 +50,7 @@ def prepare(src, binaries, dumped):
     """({id: record}, {id(record): candidate}) of the dumped records, one record for each variable (two
     keys can select one). A table whose initializer has a string literal with a NUL inside is read
     again with its literals: they give the length of its strings. Pointers at the end of one variable
-    and the start of another are resolved (findings.Source.resolve_ends)."""
+    and the start of another are resolved (ptrends.resolve)."""
     first = {}
     for r in dumped:
         if 'error' not in r:
@@ -65,7 +65,7 @@ def prepare(src, binaries, dumped):
     if lits:
         reread(binaries, [r for r in recs if r['id'] in lits], lits)
     for r in recs:
-        src.resolve_ends(cand.get(id(r)), r)
+        ptrends.resolve(src, cand.get(id(r)), r)
     return first, cand
 
 
