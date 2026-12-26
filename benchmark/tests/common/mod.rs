@@ -2,6 +2,7 @@
 
 #![allow(dead_code)] // each test binary uses a different subset
 
+use harvest_benchmark::quality::QualityReport;
 use std::path::{Path, PathBuf};
 
 /// Root of the code-quality fixture crates.
@@ -46,4 +47,18 @@ pub fn write_crate(dir: &Path, name: &str, lib_rs: &str) -> PathBuf {
     .unwrap();
     std::fs::write(root.join("src/lib.rs"), lib_rs).unwrap();
     root
+}
+
+/// Asserts the Rust code lines of `report`. Does nothing on a machine
+/// without cloc, which counts them.
+pub fn assert_rust_code_lines(report: &QualityReport, expected: usize) {
+    if std::process::Command::new("cloc")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("skipped the code lines: no cloc on the PATH");
+        return;
+    }
+    assert_eq!(report.rust_code_lines.result(), Some(&expected));
 }

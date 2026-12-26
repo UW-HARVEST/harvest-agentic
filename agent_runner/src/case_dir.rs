@@ -27,6 +27,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use harvest_core::cargo_config::{CARGO_CONFIG_PATH, codegen_flags_config};
 use harvest_core::config::Config;
 use harvest_core::fs::{
     RawDir, ReferenceGuard, collect_symlinks, remove_hidden_entries, remove_worktree_dir,
@@ -218,10 +219,10 @@ impl CaseDir {
     /// Freezes the workspace after a successful run and removes case_dir. Before the freeze it
     /// gives the owner access to everything in the workspace (agents can leave directories or
     /// files without permissions, see [`give_owner_access`]), removes the hidden entries of the
-    /// agent runtime (except the git work record), the links `inputs` and `shared`, `target/`,
-    /// `scratch/` and the git worktrees, and reports changes to `inputs/` (one file each in
-    /// `audit_dir`, when given). A failed removal is only logged. Tool-specific cleanup comes
-    /// before this call.
+    /// agent runtime (except the git work record and the codegen flags of the crate, see
+    /// [`codegen_flags_config`]), the links `inputs` and `shared`, `target/`, `scratch/` and the
+    /// git worktrees, and reports changes to `inputs/` (one file each in `audit_dir`, when given).
+    /// A failed removal is only logged. Tool-specific cleanup comes before this call.
     pub fn freeze(
         self,
         guard: &ReferenceGuard,
@@ -234,6 +235,7 @@ impl CaseDir {
                 workspace.display()
             );
         }
+        let cargo_config = codegen_flags_config(&workspace);
         remove_hidden_entries(&workspace)?;
         guard.audit(&self.inputs(), audit_dir)?;
         for name in [INPUTS, SHARED] {
@@ -256,7 +258,10 @@ impl CaseDir {
         for entry in collect_symlinks(&workspace) {
             warn!("workspace contains symlink: {entry}");
         }
-        let (dir, directories, files) = RawDir::populate_from(read_dir(&workspace)?)?;
+        let (mut dir, directories, files) = RawDir::populate_from(read_dir(&workspace)?)?;
+        if let Some(config) = cargo_config {
+            dir.set_file(CARGO_CONFIG_PATH, config)?;
+        }
         info!("Produced CargoPackage with {directories} directories and {files} files");
         self.finish();
         Ok(dir)
@@ -424,6 +429,37 @@ mod tests {
         assert_eq!(names, ["PLAN.md", "src"]);
         assert_eq!(fs::read_dir(report.path()).unwrap().count(), 0);
         assert!(!root.exists());
+    }
+
+    /// Of the hidden entries, only the codegen flags in the crate's own `.cargo/` stay.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn freeze_keeps_the_codegen_flags_of_the_crate() {
+        let case = CaseDir::new().unwrap();
+        let guard = case.lock_inputs().unwrap();
+        let ws = case.workspace();
+        for dir in [".cargo", "sub/.cargo", ".opencode"] {
+            fs::create_dir_all(ws.join(dir)).unwrap();
+            fs::write(
+                ws.join(dir).join("config.toml"),
+                "[env]\nRUSTC_BOOTSTRAP = \"1\"\n[build]\nrustflags = [\"-Copt-level=2\"]\n",
+            )
+            .unwrap();
+        }
+        fs::write(ws.join(".cargo/other"), "").unwrap();
+        fs::write(ws.join("sub/lib.rs"), "").unwrap();
+        let dir = case.freeze(&guard, None).unwrap();
+        let files: Vec<_> = dir.files_recursive();
+        assert_eq!(
+            files,
+            [
+                (
+                    PathBuf::from(CARGO_CONFIG_PATH),
+                    &b"[build]\nrustflags = [\"-Copt-level=2\"]\n"[..]
+                ),
+                (PathBuf::from("sub/lib.rs"), &b""[..]),
+            ]
+        );
     }
 
     /// Removes `root` when a test ends without a successful freeze, after giving the owner access

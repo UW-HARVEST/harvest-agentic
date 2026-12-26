@@ -43,11 +43,11 @@ fn edition_2024_crates_are_counted() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn library_and_binary_are_both_counted_once() {
-    // Macro-repeated fragments, asm!, a const, deprecated-safe calls,
-    // statics, a union, a range bound, and one operation in the binary.
+    // Macro-repeated fragments, asm!, a const, statics, a union, a range
+    // bound, and one operation in the binary.
     let (_dir, m) = measure_fixture("lib_and_bin");
     let s = m.safety.as_result().unwrap();
-    assert_eq!(s.unsafe_ops, 25);
+    assert_eq!(s.unsafe_ops, 23);
     let in_bin = s
         .ops
         .iter()
@@ -78,7 +78,7 @@ fn every_target_counts_the_files_it_compiles() {
     assert_eq!(at("build_helper.rs", build), 1);
     assert_eq!(at("build.rs", build), 1);
     // Each file once, the build script's included.
-    assert_eq!(m.rust_code_lines, 25);
+    common::assert_rust_code_lines(&m, 25);
 }
 
 #[test]
@@ -153,6 +153,22 @@ pub fn branchy(a: u32) -> u32 { if a > 1 { if a > 2 { 3 } else { 4 } } else { 5 
 
 #[test]
 #[cfg_attr(miri, ignore)]
+fn calls_that_only_edition_2024_makes_unsafe_are_not_counted_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = common::write_crate(
+        dir.path(),
+        "edition2021_set_var",
+        "pub fn d() { unsafe { std::env::set_var(\"A\", \"B\") } }\n\
+         pub fn d2() { std::env::remove_var(\"A\") }\n",
+    );
+    let m = measure(&root);
+    let s = m.safety.as_result().unwrap();
+    assert_eq!(s.unsafe_ops, 0);
+    assert_eq!(s.unsafe_blocks, 1);
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
 fn a_crate_that_does_not_compile_is_reported_not_counted() {
     let dir = tempfile::tempdir().unwrap();
     let root = common::write_crate(
@@ -209,7 +225,7 @@ fn only_files_the_crate_compiles_are_measured() {
     assert_eq!(s.unsafe_blocks, 1);
     assert_eq!(s.compiler_generated.total(), 0);
     // `mod inner;` + `pub fn f…` in lib.rs, three lines in inner.rs.
-    assert_eq!(m.rust_code_lines, 5);
+    common::assert_rust_code_lines(&m, 5);
 }
 
 #[test]
@@ -230,7 +246,8 @@ fn a_relative_program_path_measures_like_an_absolute_one() {
     std::fs::create_dir_all(root.join("tools")).unwrap();
     std::fs::write(root.join("tools/script.rs"), "fn a() {}\nfn b() {}\n").unwrap();
     let m = measure(&root);
-    assert_eq!(m.rust_code_lines, 3, "only the compiled lib.rs");
+    // Only the compiled lib.rs.
+    common::assert_rust_code_lines(&m, 3);
     assert_eq!(
         m.clippy.as_result().unwrap().cognitive_complexity.functions,
         1

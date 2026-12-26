@@ -13,9 +13,6 @@ pub unsafe fn b_ufn() { core::arch::asm!("nop") }
 pub const unsafe fn three() -> usize { 3 }
 pub const N: usize = unsafe { three() };
 pub fn c(p: *const u8) -> u8 { let a = [0u8; N]; let v = unsafe { *p }; v + a[0] }
-// D: deprecated-safe fn in edition 2021, inside and outside an unsafe block
-pub fn d() { unsafe { std::env::set_var("A", "B") } }
-pub fn d2() { std::env::remove_var("A") }
 // E: baseline, statics, union
 pub static mut COUNTER: u32 = 0;
 pub union U { a: u32, b: f32 }

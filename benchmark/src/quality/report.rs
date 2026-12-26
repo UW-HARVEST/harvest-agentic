@@ -1,9 +1,12 @@
-//! The measurement's outputs: each snapshot's `.harvest/quality.json` and
-//! `.harvest/unsafe_ops.tsv`, the run's `quality.csv` with one headline row
+//! The measurement's outputs: each snapshot's `.harvest/quality.json`,
+//! `.harvest/unsafe_ops.tsv` and `.harvest/source_files.tsv`, the run's `quality.csv` with one headline row
 //! per program, the two summary lines logged per program, and the run's
 //! pooled summary.
 
-use super::{per_1000_lines, ratio, Outcome, QualityReport, REPORT_FILE, UNSAFE_OPS_FILE};
+use super::source_files::Layer;
+use super::{
+    per_1000_lines, ratio, Outcome, QualityReport, REPORT_FILE, SOURCE_FILES_FILE, UNSAFE_OPS_FILE,
+};
 use harvest_core::stage_manifest::meta_dir;
 use serde::Serialize;
 use std::path::Path;
@@ -29,7 +32,8 @@ impl<T> Outcome<T> {
     }
 }
 
-/// Writes the report and the operation list into the snapshot's `.harvest/`.
+/// Writes the report, the operation list and the file list into the
+/// snapshot's `.harvest/`.
 pub(super) fn write(program_dir: &Path, report: &QualityReport) -> std::io::Result<()> {
     let dir = meta_dir(program_dir);
     std::fs::create_dir_all(&dir)?;
@@ -40,7 +44,12 @@ pub(super) fn write(program_dir: &Path, report: &QualityReport) -> std::io::Resu
             .from_path(dir.join(name))
     };
     let ops = report.safety.result().map_or(&[][..], |s| &s.ops);
-    write_table(tsv(UNSAFE_OPS_FILE)?, ops, &UNSAFE_OPS_COLUMNS)
+    write_table(tsv(UNSAFE_OPS_FILE)?, ops, &UNSAFE_OPS_COLUMNS)?;
+    write_table(
+        tsv(SOURCE_FILES_FILE)?,
+        &report.source_files,
+        &SOURCE_FILES_COLUMNS,
+    )
 }
 
 /// Writes `rows` with a header of `columns`, the field names of `T`.
@@ -78,26 +87,62 @@ const UNSAFE_OPS_COLUMNS: [&str; 11] = [
     "target",
 ];
 
+/// Columns of [`SOURCE_FILES_FILE`]: the fields of
+/// [`super::source_files::SourceFile`], in order.
+const SOURCE_FILES_COLUMNS: [&str; 5] = ["file", "layer", "rule", "code_lines", "unsafe_ops"];
+
 pub(super) fn log_report(r: &QualityReport) {
+    let counted_by = |what: &str, counter: &Option<String>| {
+        counter.as_ref().map_or(String::new(), |counter| {
+            format!("; {what} counted by {counter}")
+        })
+    };
     log::info!(
-        "  {}{}",
-        code_lines(r.c_code_lines, r.rust_code_lines, r.rust_lines_per_c_line()),
-        r.c_code_lines_counter
-            .as_ref()
-            .map_or(String::new(), |counter| format!("; C counted by {counter}"))
+        "  {}{}{}",
+        code_lines(
+            r.c_code_lines,
+            r.rust_code_lines.result().copied(),
+            r.rust_lines_per_c_line()
+        ),
+        counted_by("C", &r.c_code_lines_counter),
+        counted_by("Rust", &r.rust_code_lines_counter),
     );
+    if let Err(why) = r.rust_code_lines.as_result() {
+        log::info!("  Rust code lines: {why}");
+    }
     match r.safety.as_result() {
         Ok(s) => log::info!(
             "  Safety: {} unsafe operations ({}; {} in exported functions, {} internal, {} \
-             outside functions), {} more in compiler-generated code",
+             outside functions; {} raw-pointer dereferences, {}), {} more in \
+             compiler-generated code",
             s.unsafe_ops,
             rate(r.per_1000_c_lines(s.unsafe_ops)),
             s.in_exported_functions,
             s.in_internal_functions,
             s.outside_functions,
+            s.raw_pointer_derefs(),
+            rate(r.per_1000_c_lines(s.raw_pointer_derefs())),
             s.compiler_generated.total(),
         ),
         Err(why) => log::info!("  Safety: {why}"),
+    }
+    if let Some(layers) = &r.layers {
+        let or_none = |v: Option<usize>| v.map_or("-".to_owned(), |v| v.to_string());
+        let sums: Vec<String> = layers
+            .iter()
+            .map(|(layer, sums)| {
+                format!(
+                    "{} {} / {}",
+                    layer_name(*layer),
+                    or_none(sums.code_lines),
+                    or_none(sums.unsafe_ops)
+                )
+            })
+            .collect();
+        log::info!(
+            "  Safe-wrapper layers (code lines / unsafe operations): {}",
+            sums.join(", ")
+        );
     }
     match r.clippy.as_result() {
         Ok(i) => log::info!(
@@ -119,9 +164,21 @@ fn rate(per_1000_c_lines: Option<f64>) -> String {
     })
 }
 
+/// The name of a layer in the log.
+fn layer_name(layer: Layer) -> &'static str {
+    match layer {
+        Layer::Api => "API wrapper",
+        Layer::Cli => "CLI wrapper",
+        Layer::Wrap => "type wrapper",
+        Layer::Internal => "internal",
+        Layer::Other => "other",
+    }
+}
+
 /// The two sizes and their quotient, for a log line.
-fn code_lines(c: Option<usize>, rust: usize, rust_lines_per_c_line: Option<f64>) -> String {
-    let c = c.map_or("not counted".to_owned(), |c| c.to_string());
+fn code_lines(c: Option<usize>, rust: Option<usize>, rust_lines_per_c_line: Option<f64>) -> String {
+    let counted = |n: Option<usize>| n.map_or("not counted".to_owned(), |n| n.to_string());
+    let (c, rust) = (counted(c), counted(rust));
     let quotient = rust_lines_per_c_line.map_or(String::new(), |q| {
         format!(" (Rust lines / C lines = {q:.2})")
     });
@@ -135,11 +192,13 @@ struct SummaryRow<'a> {
     program_name: &'a str,
     rustc: Option<&'a str>,
     c_code_lines: Option<usize>,
-    rust_code_lines: usize,
+    rust_code_lines: Option<usize>,
     rust_lines_per_c_line: Option<String>,
     safety_status: Status,
     unsafe_ops: Option<usize>,
     unsafe_ops_per_1000_c_lines: Option<String>,
+    raw_pointer_derefs: Option<usize>,
+    raw_pointer_derefs_per_1000_c_lines: Option<String>,
     unsafe_ops_in_exported_functions: Option<usize>,
     unsafe_ops_in_internal_functions: Option<usize>,
     unsafe_ops_outside_functions: Option<usize>,
@@ -152,6 +211,16 @@ struct SummaryRow<'a> {
     rustc_warnings: Option<usize>,
     cognitive_complexity_mean: Option<String>,
     cognitive_complexity_max: Option<usize>,
+    api_code_lines: Option<usize>,
+    api_unsafe_ops: Option<usize>,
+    cli_code_lines: Option<usize>,
+    cli_unsafe_ops: Option<usize>,
+    wrap_code_lines: Option<usize>,
+    wrap_unsafe_ops: Option<usize>,
+    internal_code_lines: Option<usize>,
+    internal_unsafe_ops: Option<usize>,
+    other_code_lines: Option<usize>,
+    other_unsafe_ops: Option<usize>,
 }
 
 impl<'a> SummaryRow<'a> {
@@ -159,16 +228,23 @@ impl<'a> SummaryRow<'a> {
         let two_places = |v: f64| format!("{v:.2}");
         let s = r.safety.result();
         let i = r.clippy.result();
+        let layer = |layer| r.layers.as_ref().map(|layers| layers[&layer]);
+        let lines = |l| layer(l).and_then(|sums| sums.code_lines);
+        let ops = |l| layer(l).and_then(|sums| sums.unsafe_ops);
         Self {
             program_name: name,
             rustc: r.rustc.as_deref(),
             c_code_lines: r.c_code_lines,
-            rust_code_lines: r.rust_code_lines,
+            rust_code_lines: r.rust_code_lines.result().copied(),
             rust_lines_per_c_line: r.rust_lines_per_c_line().map(two_places),
             safety_status: r.safety.status(),
             unsafe_ops: s.map(|s| s.unsafe_ops),
             unsafe_ops_per_1000_c_lines: s
                 .and_then(|s| r.per_1000_c_lines(s.unsafe_ops))
+                .map(two_places),
+            raw_pointer_derefs: s.map(|s| s.raw_pointer_derefs()),
+            raw_pointer_derefs_per_1000_c_lines: s
+                .and_then(|s| r.per_1000_c_lines(s.raw_pointer_derefs()))
                 .map(two_places),
             unsafe_ops_in_exported_functions: s.map(|s| s.in_exported_functions),
             unsafe_ops_in_internal_functions: s.map(|s| s.in_internal_functions),
@@ -184,12 +260,22 @@ impl<'a> SummaryRow<'a> {
             rustc_warnings: i.map(|i| i.lints.rustc_warnings),
             cognitive_complexity_mean: i.map(|i| two_places(i.cognitive_complexity.mean)),
             cognitive_complexity_max: i.map(|i| i.cognitive_complexity.max),
+            api_code_lines: lines(Layer::Api),
+            api_unsafe_ops: ops(Layer::Api),
+            cli_code_lines: lines(Layer::Cli),
+            cli_unsafe_ops: ops(Layer::Cli),
+            wrap_code_lines: lines(Layer::Wrap),
+            wrap_unsafe_ops: ops(Layer::Wrap),
+            internal_code_lines: lines(Layer::Internal),
+            internal_unsafe_ops: ops(Layer::Internal),
+            other_code_lines: lines(Layer::Other),
+            other_unsafe_ops: ops(Layer::Other),
         }
     }
 }
 
 /// Columns of [`super::SUMMARY_CSV`]: the fields of [`SummaryRow`], in order.
-const SUMMARY_COLUMNS: [&str; 20] = [
+const SUMMARY_COLUMNS: [&str; 32] = [
     "program_name",
     "rustc",
     "c_code_lines",
@@ -198,6 +284,8 @@ const SUMMARY_COLUMNS: [&str; 20] = [
     "safety_status",
     "unsafe_ops",
     "unsafe_ops_per_1000_c_lines",
+    "raw_pointer_derefs",
+    "raw_pointer_derefs_per_1000_c_lines",
     "unsafe_ops_in_exported_functions",
     "unsafe_ops_in_internal_functions",
     "unsafe_ops_outside_functions",
@@ -210,6 +298,16 @@ const SUMMARY_COLUMNS: [&str; 20] = [
     "rustc_warnings",
     "cognitive_complexity_mean",
     "cognitive_complexity_max",
+    "api_code_lines",
+    "api_unsafe_ops",
+    "cli_code_lines",
+    "cli_unsafe_ops",
+    "wrap_code_lines",
+    "wrap_unsafe_ops",
+    "internal_code_lines",
+    "internal_unsafe_ops",
+    "other_code_lines",
+    "other_unsafe_ops",
 ];
 
 /// One headline row per program.
@@ -230,6 +328,7 @@ pub struct QualitySummary {
     programs: usize,
     rust_code_lines: Pooled,
     safety: Pooled,
+    raw_pointer_derefs: Pooled,
     clippy_lints: Pooled,
     rustc_warnings: usize,
 }
@@ -269,9 +368,14 @@ impl QualitySummary {
         };
         for (_, r) in reports {
             let c_lines = r.c_code_lines;
-            summary.rust_code_lines.add(r.rust_code_lines, c_lines);
+            if let Some(lines) = r.rust_code_lines.result() {
+                summary.rust_code_lines.add(*lines, c_lines);
+            }
             if let Some(s) = r.safety.result() {
                 summary.safety.add(s.unsafe_ops, c_lines);
+                summary
+                    .raw_pointer_derefs
+                    .add(s.raw_pointer_derefs(), c_lines);
             }
             if let Some(c) = r.clippy.result() {
                 summary.clippy_lints.add(c.lints.clippy_lints, c_lines);
@@ -297,17 +401,25 @@ pub fn log_summary(summary: &QualitySummary) {
     };
     let sizes = &summary.rust_code_lines;
     log::info!("\nCode Quality (pooled over the programs measured):");
-    log::info!("  Rust code lines: {}", sizes.count);
+    log::info!(
+        "  Rust code lines: {} (counted in {}/{n} programs)",
+        sizes.count,
+        sizes.programs
+    );
     log::info!(
         "  With a C count ({}/{n} programs): {}",
         sizes.rate_programs,
         code_lines(
             Some(sizes.c_code_lines),
-            sizes.rate_count,
+            Some(sizes.rate_count),
             ratio(sizes.rate_count, sizes.c_code_lines)
         )
     );
     log::info!("{}", line("Unsafe operations", &summary.safety));
+    log::info!(
+        "{}",
+        line("Raw-pointer dereferences", &summary.raw_pointer_derefs)
+    );
     log::info!(
         "{}, {} rustc warnings",
         line("Clippy lints", &summary.clippy_lints),
@@ -374,22 +486,54 @@ mod tests {
         write_summary_csv(&path, &[]).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), header + "\n");
         let report = QualityReport {
-            schema_version: 4,
+            schema_version: 5,
             rustc: None,
             c_code_lines: Some(400),
             c_code_lines_counter: None,
-            rust_code_lines: 500,
+            rust_code_lines: Outcome::Measured { result: 500 },
+            rust_code_lines_counter: None,
+            layers: None,
             safety: Outcome::NotRun { reason: "x".into() },
             clippy: Outcome::NotRun { reason: "x".into() },
+            source_files: Vec::new(),
         };
-        write_summary_csv(&path, &[("p".into(), report)]).unwrap();
+        write_summary_csv(&path, &[("p".into(), report.clone())]).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let mut lines = text.lines();
         assert_eq!(lines.next(), Some(SUMMARY_COLUMNS.join(",").as_str()));
         assert_eq!(
             lines.next(),
-            Some("p,,400,500,1.25,not_run,,,,,,,,,not_run,,,,,")
+            Some("p,,400,500,1.25,not_run,,,,,,,,,,,not_run,,,,,,,,,,,,,,,")
         );
+
+        let mut by_kind = std::collections::BTreeMap::new();
+        by_kind.insert(safety::OpKind::DerefOfRawPointer, 3);
+        by_kind.insert(safety::OpKind::CallToUnsafeFunction, 2);
+        let measured = QualityReport {
+            safety: Outcome::Measured {
+                result: safety::SafetyReport {
+                    unsafe_ops: 5,
+                    by_kind,
+                    in_exported_functions: 0,
+                    in_internal_functions: 5,
+                    outside_functions: 0,
+                    in_unsafe_fn_bodies: 0,
+                    in_safe_code: 5,
+                    top_callees: Vec::new(),
+                    compiler_generated: Default::default(),
+                    unsafe_blocks: 1,
+                    ops: Vec::new(),
+                },
+            },
+            ..report
+        };
+        write_summary_csv(&path, &[("p".into(), measured)]).unwrap();
+        let mut csv = csv::Reader::from_path(&path).unwrap();
+        let row: std::collections::HashMap<String, String> =
+            csv.deserialize().next().unwrap().unwrap();
+        assert_eq!(row["unsafe_ops"], "5");
+        assert_eq!(row["raw_pointer_derefs"], "3");
+        assert_eq!(row["raw_pointer_derefs_per_1000_c_lines"], "7.50");
     }
 
     #[test]

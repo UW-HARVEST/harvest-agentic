@@ -1,6 +1,5 @@
-//! Static reading of a crate's Rust source: how many code lines each file
-//! holds, the rewrite that exposes their unsafe operations, where
-//! each function body lies, and the unsafe operations the compiler generates
+//! Static reading of a crate's Rust source: the rewrite that exposes its
+//! unsafe operations, where each function body lies, and the unsafe operations the compiler generates
 //! that no source rewrite can expose.
 //!
 //! Everything here is lexical or syntactic (`proc-macro2` tokens, `syn`
@@ -12,16 +11,12 @@
 use super::strip::{strip_unsafe_blocks, Stripped};
 use proc_macro2::{TokenStream, TokenTree};
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 use syn::visit::Visit;
 
 /// What one source file contributes to the measurement.
 pub struct AnalyzedFile {
     /// Path relative to the package root, `/`-separated, as rustc reports it.
     pub rel_path: String,
-    /// Lines that carry at least one token: comments and blank lines are
-    /// excluded by construction. 0 when the file does not lex.
-    pub code_lines: usize,
     /// The file with its `unsafe` blocks blanked, or the lexer error.
     pub stripped: Result<Stripped, String>,
     /// Function bodies; empty when the file does not parse (its positions
@@ -39,15 +34,12 @@ pub fn analyze(rel_path: String, text: &str) -> AnalyzedFile {
         Err(e) => {
             return AnalyzedFile {
                 rel_path,
-                code_lines: 0,
                 stripped: Err(e.to_string()),
                 fn_index: FnIndex::default(),
                 compiler_generated: CompilerGenerated::default(),
             }
         }
     };
-    let mut lines = BTreeSet::new();
-    token_lines(tokens.clone(), &without_shebang, &mut lines);
     let mut compiler_generated = CompilerGenerated::default();
     scan_tokens(tokens.clone(), &mut compiler_generated);
     // The rewrite edits the original text: blanking keeps every offset.
@@ -62,7 +54,6 @@ pub fn analyze(rel_path: String, text: &str) -> AnalyzedFile {
     }
     AnalyzedFile {
         rel_path,
-        code_lines: lines.len(),
         stripped: Ok(stripped),
         fn_index,
         compiler_generated,
@@ -87,29 +78,6 @@ fn blank_shebang(text: &str) -> Cow<'_, str> {
     }
 }
 
-/// Collects the lines that hold code tokens. Doc comments reach the token
-/// stream as `#[doc = "…"]` attributes whose tokens all point into the
-/// comment; they are comments, so they are skipped.
-fn token_lines(stream: TokenStream, text: &str, lines: &mut BTreeSet<usize>) {
-    for tt in stream {
-        let start = text.get(tt.span().byte_range().start..).unwrap_or("");
-        if start.starts_with("//") || start.starts_with("/*") {
-            continue;
-        }
-        match tt {
-            TokenTree::Group(g) => {
-                lines.insert(g.span_open().start().line);
-                lines.insert(g.span_close().start().line);
-                token_lines(g.stream(), text, lines);
-            }
-            other => {
-                let span = other.span();
-                lines.extend(span.start().line..=span.end().line);
-            }
-        }
-    }
-}
-
 /// A function body, located by its braces.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FnBody {
@@ -117,8 +85,6 @@ pub struct FnBody {
     /// Exported to C: `#[no_mangle]` or `#[export_name]`, in either the plain
     /// or the `#[unsafe(...)]` spelling.
     pub exported: bool,
-    /// Declared `unsafe fn`: its body is an unsafe context.
-    pub unsafe_sig: bool,
     /// 1-based line and character column of the opening and closing brace.
     pub open: (usize, usize),
     pub close: (usize, usize),
@@ -157,7 +123,6 @@ impl ItemScan<'_> {
         self.fn_index.bodies.push(FnBody {
             name: sig.ident.to_string(),
             exported: attrs.iter().any(is_export_attr),
-            unsafe_sig: sig.unsafety.is_some(),
             open: (open.line, open.column + 1),
             close: (close.line, close.column + 1),
         });
@@ -311,25 +276,9 @@ mod tests {
     }
 
     #[test]
-    fn code_lines_skip_comments_and_blank_lines() {
-        let text =
-            "// header\n\nfn f() {\n    /* block\n       comment */\n    let s = \"a\nb\";\n}\n";
-        // `fn f() {`, `let s = "a`, `b";`, `}`
-        assert_eq!(analyze_text(text).code_lines, 4);
-    }
-
-    #[test]
-    fn doc_comments_are_not_code_lines() {
-        let text = "//! crate doc\n/// item doc\n/** block\n    doc */\nfn f() {}\n#[doc = \"written\"]\nfn g() {}\n";
-        // `fn f() {}`, the hand-written attribute, `fn g() {}`
-        assert_eq!(analyze_text(text).code_lines, 3);
-    }
-
-    #[test]
     fn a_shebang_is_skipped_but_kept_in_the_rewrite() {
         let text = "#!/usr/bin/env run-cargo-script\nfn main() { unsafe { g() } }\n";
         let a = analyze_text(text);
-        assert_eq!(a.code_lines, 1);
         assert_eq!(a.fn_index.innermost(2, 22).unwrap().name, "main");
         let stripped = a.stripped.unwrap();
         assert!(stripped
@@ -338,7 +287,6 @@ mod tests {
         assert_eq!(stripped.blocks, 1);
         // An inner attribute on the first line is code, not a shebang.
         let attr = analyze_text("#![allow(dead_code)]\nfn f() {}\n");
-        assert_eq!(attr.code_lines, 2);
         assert!(attr.fn_index.innermost(2, 9).is_some());
     }
 
@@ -354,7 +302,6 @@ mod tests {
     fn a_file_that_does_not_lex_is_reported_not_guessed() {
         let a = analyze_text("fn f() { \"unterminated }");
         assert!(a.stripped.is_err());
-        assert_eq!(a.code_lines, 0);
         assert!(a.fn_index.innermost(1, 10).is_none());
     }
 
@@ -362,7 +309,6 @@ mod tests {
     fn a_file_that_lexes_but_does_not_parse_keeps_its_token_counts() {
         let a = analyze_text("fn fn format_args!(\"{}\", 1)");
         assert!(a.stripped.is_ok());
-        assert_eq!(a.code_lines, 1);
         assert!(a.fn_index.innermost(1, 1).is_none());
         assert_eq!(a.compiler_generated.format_args, 1);
     }

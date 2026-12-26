@@ -16,7 +16,9 @@
 //!
 //! Every operation is matched by file, start and end position, and kind. The
 //! method must report nothing the patched rustc does not, and may miss only
-//! operations in compiler-generated unsafe blocks.
+//! operations in compiler-generated unsafe blocks and calls that are unsafe
+//! only from edition 2024 on, which the patched rustc reports in every
+//! edition.
 
 mod common;
 
@@ -33,6 +35,15 @@ const COMPILER_GENERATED_CALLEES: &[&str] = &[
     "core::intrinsics::unreachable",
     "core::pin::",
     "core::future::get_context",
+];
+
+/// Functions that edition 2024 made unsafe (`#[rustc_deprecated_safe_2024]`
+/// in the standard library): safe in a crate of an older edition, so not
+/// counted there.
+const DEPRECATED_SAFE_CALLEES: &[&str] = &[
+    "std::env::set_var",
+    "std::env::remove_var",
+    "std::os::unix::process::CommandExt::before_exec",
 ];
 
 type Key = (String, usize, usize, usize, usize, OpKind);
@@ -140,6 +151,7 @@ struct Comparison {
     compiler_generated_estimate: usize,
     matched: usize,
     only_oracle_compiler_generated: usize,
+    only_oracle_deprecated_safe: usize,
     only_oracle_unexplained: Vec<Key>,
     only_measured: Vec<Key>,
 }
@@ -163,6 +175,7 @@ fn compare(name: &str, crate_dir: &Path, rustc: &Path) -> Option<Comparison> {
     }
     let mut matched = 0;
     let mut only_oracle_compiler_generated = 0;
+    let mut only_oracle_deprecated_safe = 0;
     let mut only_oracle_unexplained = Vec::new();
     for op in &oracle.own {
         match measured.get_mut(&op.key) {
@@ -175,6 +188,12 @@ fn compare(name: &str, crate_dir: &Path, rustc: &Path) -> Option<Comparison> {
                 .any(|c| op.callee.starts_with(c)) =>
             {
                 only_oracle_compiler_generated += 1
+            }
+            _ if DEPRECATED_SAFE_CALLEES
+                .iter()
+                .any(|c| op.callee.starts_with(c)) =>
+            {
+                only_oracle_deprecated_safe += 1
             }
             _ => only_oracle_unexplained.push(op.key.clone()),
         }
@@ -191,6 +210,7 @@ fn compare(name: &str, crate_dir: &Path, rustc: &Path) -> Option<Comparison> {
         compiler_generated_estimate: result.compiler_generated.total(),
         matched,
         only_oracle_compiler_generated,
+        only_oracle_deprecated_safe,
         only_oracle_unexplained,
         only_measured,
     })
@@ -199,12 +219,13 @@ fn compare(name: &str, crate_dir: &Path, rustc: &Path) -> Option<Comparison> {
 fn print_table(rows: &[Comparison]) {
     eprintln!(
         "| crate | patched rustc (DARPA filter) | patched rustc (own files) | measured | matched \
-         | only patched: compiler-generated | compiler-generated estimate | only patched: other | only measured |"
+         | only patched: compiler-generated | compiler-generated estimate \
+         | only patched: unsafe from edition 2024 | only patched: other | only measured |"
     );
-    eprintln!("|---|---|---|---|---|---|---|---|---|");
+    eprintln!("|---|---|---|---|---|---|---|---|---|---|");
     for r in rows {
         eprintln!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             r.name,
             r.oracle_darpa,
             r.oracle_own,
@@ -212,6 +233,7 @@ fn print_table(rows: &[Comparison]) {
             r.matched,
             r.only_oracle_compiler_generated,
             r.compiler_generated_estimate,
+            r.only_oracle_deprecated_safe,
             r.only_oracle_unexplained.len(),
             r.only_measured.len(),
         );

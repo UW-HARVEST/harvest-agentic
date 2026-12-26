@@ -16,7 +16,7 @@ use cargo_metadata::{CompilerMessage, Message, PackageId, Target, TargetKind};
 use harvest_core::cargo_utils::{copy_directory_recursive, CargoToml};
 use harvest_core::stage_manifest::{is_reserved_toplevel, BUILD_DIR};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 /// Subdirectory of the snapshot's `target/` that holds the scratch area.
@@ -283,17 +283,13 @@ impl Package {
             let Ok(text) = std::fs::read_to_string(&dep_info) else {
                 continue;
             };
-            for source in dep_info_sources(&text) {
-                let path = Path::new(&source);
-                let rel = path.strip_prefix(&self.root).unwrap_or(path);
-                // Only files inside the package: they are rewritten in place.
-                let inside = rel
-                    .components()
-                    .all(|c| matches!(c, std::path::Component::Normal(_)));
-                if inside && rel.extension().is_some_and(|e| e == "rs") {
-                    files.insert(rel.to_string_lossy().replace('\\', "/"));
-                }
-            }
+            // Only files inside the package: they are rewritten in place.
+            files.extend(
+                dep_info_sources(&text)
+                    .iter()
+                    .filter(|source| source.ends_with(".rs"))
+                    .filter_map(|source| self.package_path(source)),
+            );
         }
         if files.is_empty() {
             return Err(MeasureError::NotRun(format!(
@@ -302,6 +298,13 @@ impl Package {
             )));
         }
         Ok(files)
+    }
+
+    /// A path that rustc reports (in dep-info or a diagnostic) relative to
+    /// the package root, `/`-separated, with `.` and `..` resolved; None
+    /// when it lies outside the package. See [`package_relative`].
+    pub fn package_path(&self, file_name: &str) -> Option<String> {
+        package_relative(&self.root, file_name)
     }
 
     /// Whether a diagnostic's file is one of this package's own files.
@@ -347,6 +350,26 @@ fn file_name(path: &Path) -> String {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned()
+}
+
+/// `file_name` relative to `root`, `/`-separated, with `.` and `..`
+/// resolved lexically (the file system is not read); None when it lies
+/// outside `root`. rustc keeps a path as written: a module declared with
+/// `#[path = "../x.rs"]` in `src/a/` is `src/a/../x.rs`.
+fn package_relative(root: &Path, file_name: &str) -> Option<String> {
+    let path = Path::new(file_name);
+    let mut parts = Vec::new();
+    for c in path.strip_prefix(root).unwrap_or(path).components() {
+        match c {
+            Component::Normal(part) => parts.push(part.to_string_lossy()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(parts.join("/"))
 }
 
 /// The source files of a Makefile-style dep-info file: rustc ends it with
@@ -397,6 +420,17 @@ mod tests {
                     /t/deps/libx-1.rmeta: src/lib.rs src/a\\ b.rs\n\n\
                     src/lib.rs:\nsrc/a\\ b.rs:\n";
         assert_eq!(dep_info_sources(text), ["src/lib.rs", "src/a b.rs"]);
+    }
+
+    #[test]
+    fn package_paths_resolve_dot_components_lexically() {
+        let root = Path::new("/w/pkg");
+        let rel = |name| package_relative(root, name);
+        assert_eq!(rel("src/internal/../x.rs").as_deref(), Some("src/x.rs"));
+        assert_eq!(rel("/w/pkg/src/./a/../b.rs").as_deref(), Some("src/b.rs"));
+        assert_eq!(rel("src/lib.rs").as_deref(), Some("src/lib.rs"));
+        assert_eq!(rel("../shared.rs"), None);
+        assert_eq!(rel("/w/other/src/lib.rs"), None);
     }
 
     #[test]

@@ -27,6 +27,7 @@
 //!     results.err
 //!     exports.json                            exported symbols against the C build (benchmark)
 //!     quality.json  unsafe_ops.tsv            code-quality report (benchmark)
+//!     source_files.tsv                        per-file code lines and layers (benchmark)
 //! ```
 //!
 //! The layout *is* the protocol: the package is everything at the top level
@@ -241,11 +242,24 @@ impl StageManifest {
     /// The profile of the last run that had the translate stage: what made the crate of the
     /// snapshot. `None` when a non-agentic translator made it.
     pub fn translated_by(&self) -> Option<Profile> {
+        self.translate_run().map(|run| run.profile)
+    }
+
+    /// Whether the translate stage that made the crate ran with `--safe-wrapper`: the crate is
+    /// then laid out in wrapper and internal modules.
+    pub fn translated_with_safe_wrapper(&self) -> bool {
+        self.translate_run().is_some_and(|run| {
+            run.config["tools"]["translate_agentic"]["safe_wrapper"]
+                == serde_json::Value::Bool(true)
+        })
+    }
+
+    /// The last run that had the translate stage.
+    fn translate_run(&self) -> Option<&RunRecord> {
         self.runs
             .iter()
             .rev()
             .find(|run| run.stages.contains(&Stage::Translate))
-            .map(|run| run.profile)
     }
 
     /// Refuses a stage of a baseline that would resume from this snapshot, unless the same

@@ -3,24 +3,33 @@
 //! clippy lints, cognitive complexity). Both follow DARPA TRACTOR's
 //! automated metrics; see [`safety`] and [`clippy`] for the methods.
 //!
+//! Sizes are code lines counted by cloc: the C source's, and the Rust
+//! files the crate compiles ([`code_lines`]).
+//!
 //! Measurements run on scratch copies of the snapshot's package and never
-//! modify it. Each program gets `.harvest/quality.json` (the full report)
-//! and `.harvest/unsafe_ops.tsv` (one row per unsafe operation, for audit);
-//! the run root gets `quality.csv` with one headline row per program. A
+//! modify it. Each program gets `.harvest/quality.json` (the full report),
+//! `.harvest/unsafe_ops.tsv` (one row per unsafe operation, for audit) and
+//! `.harvest/source_files.tsv` (one row per compiled file, with its layer
+//! for a safe-wrapper crate; see [`source_files`]); the run root gets
+//! `quality.csv` with one headline row per program. A
 //! measurement that cannot be made is recorded as such and never affects the
 //! test grade.
 
 pub mod clippy;
+pub mod code_lines;
 mod report;
 pub mod safety;
 mod scratch;
 pub mod source;
+pub mod source_files;
 mod strip;
 
 use clippy::ClippyReport;
-use harvest_core::stage_manifest::c_source_dir;
+use harvest_core::stage_manifest::{c_source_dir, StageManifest};
 use safety::SafetyReport;
 use serde::Serialize;
+use source_files::{Layer, LayerSums, Rule, SourceFile};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 pub use report::{log_summary, write_summary_csv, QualitySummary};
@@ -29,6 +38,8 @@ pub use report::{log_summary, write_summary_csv, QualitySummary};
 pub const REPORT_FILE: &str = "quality.json";
 /// Unsafe operations one per row, in the snapshot's `.harvest/`.
 pub const UNSAFE_OPS_FILE: &str = "unsafe_ops.tsv";
+/// Compiled files one per row, in the snapshot's `.harvest/`.
+pub const SOURCE_FILES_FILE: &str = "source_files.tsv";
 /// Headline row per program, at the run's output root.
 pub const SUMMARY_CSV: &str = "quality.csv";
 
@@ -111,11 +122,20 @@ pub struct QualityReport {
     /// The program that counted `c_code_lines` and its version, for example
     /// `cloc 2.06`.
     pub c_code_lines_counter: Option<String>,
-    /// Lines carrying code in the files the library, binaries and build
-    /// script compile, each file once (comments and blank lines excluded).
-    pub rust_code_lines: usize,
+    /// Code lines of the files the library, binaries and build script
+    /// compile, as cloc counts them (see [`code_lines`]).
+    pub rust_code_lines: Outcome<usize>,
+    /// The program that counted `rust_code_lines` and its version.
+    pub rust_code_lines_counter: Option<String>,
+    /// Code lines and unsafe operations of each layer, for a crate
+    /// translated with `--safe-wrapper`; they sum to the totals.
+    pub layers: Option<BTreeMap<Layer, LayerSums>>,
     pub safety: Outcome<SafetyReport>,
     pub clippy: Outcome<ClippyReport>,
+    /// The compiled files, written to their own file rather than the
+    /// report.
+    #[serde(skip)]
+    pub source_files: Vec<SourceFile>,
 }
 
 impl QualityReport {
@@ -124,9 +144,9 @@ impl QualityReport {
         per_1000_lines(count, self.c_code_lines?)
     }
 
-    /// Rust code lines divided by C code lines; None without a C count.
+    /// Rust code lines divided by C code lines; None without both counts.
     pub fn rust_lines_per_c_line(&self) -> Option<f64> {
-        ratio(self.rust_code_lines, self.c_code_lines?)
+        ratio(*self.rust_code_lines.result()?, self.c_code_lines?)
     }
 }
 
@@ -142,41 +162,112 @@ fn ratio(count: usize, lines: usize) -> Option<f64> {
 
 /// Measures the package of the snapshot program directory `program_dir`.
 pub fn measure(program_dir: &Path) -> QualityReport {
-    let (rust_code_lines, safety, clippy) = match prepare(program_dir) {
-        Err(e) => (0, Err(e.clone()), Err(e)),
+    let safe_wrapper =
+        StageManifest::read_from_dir(program_dir).is_ok_and(|m| m.translated_with_safe_wrapper());
+    let (sources, clippy) = match prepare(program_dir) {
+        Err(e) => (Sources::not_run(e.clone()), Err(e)),
         Ok((scratch, pkg)) => {
             let clippy = clippy::measure(&scratch, &pkg);
-            // Only the files the crate compiles count: the package directory
-            // also holds files it does not, such as agent tooling.
-            let files = pkg.compiled_sources().and_then(|paths| {
-                paths
-                    .into_iter()
-                    .map(|rel_path| {
-                        let text = std::fs::read_to_string(pkg.root.join(&rel_path))
-                            .map_err(MeasureError::not_run("read source"))?;
-                        Ok(source::analyze(rel_path, &text))
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-            });
-            match files {
-                Ok(files) => (
-                    files.iter().map(|f| f.code_lines).sum(),
-                    safety::measure(&scratch, &pkg, &files),
-                    clippy,
-                ),
-                Err(e) => (0, Err(e), clippy),
-            }
+            (measure_sources(&scratch, &pkg), clippy)
         }
     };
+    let Sources {
+        files,
+        lines,
+        safety,
+    } = sources;
     let c_code_lines = count_c_code_lines(program_dir);
+    let rust_code_lines_counter = lines.as_ref().ok().map(|l| l.counter.clone());
+    if let (Some(c), Some(rust)) = (&c_code_lines, &rust_code_lines_counter) {
+        if c.counter != *rust {
+            log::warn!(
+                "  C code lines counted by {}, Rust code lines by {rust}: the sizes may not compare",
+                c.counter
+            );
+        }
+    }
+    let source_files = source_files::table(
+        &files,
+        safe_wrapper,
+        lines.as_ref().ok().map(|l| &l.by_file),
+        safety.as_ref().ok().map(|s| s.ops.as_slice()),
+    );
+    let layers = safe_wrapper
+        .then(|| source_files::layer_sums(&source_files, lines.is_ok(), safety.is_ok()));
     QualityReport {
-        schema_version: 4,
+        schema_version: 5,
         rustc: scratch::rustc_version(program_dir),
         c_code_lines: c_code_lines.as_ref().map(|c| c.count),
         c_code_lines_counter: c_code_lines.map(|c| c.counter),
-        rust_code_lines,
+        rust_code_lines: lines.map(|l| l.count).into(),
+        rust_code_lines_counter,
+        layers,
         safety: safety.into(),
         clippy: clippy.into(),
+        source_files,
+    }
+}
+
+/// What [`measure_sources`] finds.
+struct Sources {
+    /// Each compiled file and its layer.
+    files: Vec<(String, (Layer, Rule))>,
+    lines: Result<code_lines::RustCodeLines, MeasureError>,
+    safety: Result<SafetyReport, MeasureError>,
+}
+
+impl Sources {
+    fn not_run(e: MeasureError) -> Self {
+        Self {
+            files: Vec::new(),
+            lines: Err(e.clone()),
+            safety: Err(e),
+        }
+    }
+}
+
+/// The code lines and the safety of the files the crate compiles, and the
+/// layer of each file. Only those files count: the package directory also
+/// holds files the crate does not compile, such as agent tooling.
+fn measure_sources(scratch: &scratch::ScratchArea, pkg: &scratch::Package) -> Sources {
+    let paths = match pkg.compiled_sources() {
+        Ok(paths) => paths,
+        Err(e) => return Sources::not_run(e),
+    };
+    let lines = code_lines::count(&pkg.root, &scratch.path().join("cloc_files.txt"), &paths);
+    let texts = paths
+        .into_iter()
+        .map(|rel_path| {
+            std::fs::read_to_string(pkg.root.join(&rel_path))
+                .map(|text| (rel_path, text))
+                .map_err(MeasureError::not_run("read source"))
+        })
+        .collect::<Result<Vec<_>, _>>();
+    let texts = match texts {
+        Ok(texts) => texts,
+        Err(e) => {
+            return Sources {
+                files: Vec::new(),
+                lines,
+                safety: Err(e),
+            }
+        }
+    };
+    let analyzed: Vec<_> = texts
+        .iter()
+        .map(|(rel_path, text)| source::analyze(rel_path.clone(), text))
+        .collect();
+    let files = texts
+        .into_iter()
+        .map(|(rel_path, text)| {
+            let layer = source_files::classify(&rel_path, &text);
+            (rel_path, layer)
+        })
+        .collect();
+    Sources {
+        files,
+        lines,
+        safety: safety::measure(scratch, pkg, &analyzed),
     }
 }
 
@@ -244,13 +335,16 @@ mod tests {
     #[test]
     fn rates_are_per_thousand_c_code_lines() {
         let r = QualityReport {
-            schema_version: 4,
+            schema_version: 5,
             rustc: None,
             c_code_lines: Some(2000),
             c_code_lines_counter: None,
-            rust_code_lines: 3000,
+            rust_code_lines: Outcome::Measured { result: 3000 },
+            rust_code_lines_counter: None,
+            layers: None,
             safety: Outcome::NotRun { reason: "x".into() },
             clippy: Outcome::NotRun { reason: "x".into() },
+            source_files: Vec::new(),
         };
         assert_eq!(r.per_1000_c_lines(500), Some(250.0));
         assert_eq!(r.rust_lines_per_c_line(), Some(1.5));
@@ -269,6 +363,7 @@ mod tests {
     fn a_directory_without_a_manifest_is_not_run() {
         let dir = tempfile::tempdir().unwrap();
         let report = measure(dir.path());
+        assert!(matches!(report.rust_code_lines, Outcome::NotRun { .. }));
         assert!(matches!(report.safety, Outcome::NotRun { .. }));
         assert!(matches!(report.clippy, Outcome::NotRun { .. }));
     }

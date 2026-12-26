@@ -4,12 +4,14 @@
 //! This is the re-entry half of the pipeline's cross-process contract, and it
 //! is driven entirely by the snapshot layout (see
 //! [`harvest_core::stage_manifest`]): the package is every top-level entry
-//! except the framework's own `.harvest/` directory and cargo's `target/`.
+//! except the framework's own `.harvest/` directory, cargo's `target/` and hidden directories
+//! (of `.cargo/`, the codegen flags stay, see [`codegen_flags_config`]).
 //! Nothing has to be listed anywhere, so a file added to the crate directory —
 //! by a later stage, by hand, or by a tool nobody thought about — is part of
 //! the crate.
 
 use full_source::CargoPackage;
+use harvest_core::cargo_config::{CARGO_CONFIG_PATH, codegen_flags_config};
 use harvest_core::fs::RawDir;
 use harvest_core::stage_manifest::{self, StageManifest};
 use harvest_core::tools::{RunContext, Tool};
@@ -38,7 +40,7 @@ pub fn load_snapshot(directory: &Path) -> Result<CargoPackage, Box<dyn std::erro
         .into());
     }
 
-    let (dir, directories, files) = RawDir::populate_from_toplevel_selected(
+    let (mut dir, directories, files) = RawDir::populate_from_toplevel_selected(
         read_dir(directory)?,
         &|name| !stage_manifest::is_reserved_toplevel(name),
         &is_hidden_dir,
@@ -50,6 +52,10 @@ pub fn load_snapshot(directory: &Path) -> Result<CargoPackage, Box<dyn std::erro
             stage_manifest::HARVEST_META_DIR
         )
         .into());
+    }
+
+    if let Some(config) = codegen_flags_config(directory) {
+        dir.set_file(CARGO_CONFIG_PATH, config)?;
     }
 
     let stages = StageManifest::read_from_dir(directory)
@@ -153,6 +159,26 @@ mod tests {
         assert_eq!(
             toplevel(&package),
             ["Cargo.lock", "Cargo.toml", "benches", "build.rs", "src"]
+        );
+    }
+
+    #[test]
+    fn codegen_flags_survive_a_round_trip() {
+        let dir = snapshot();
+        let config = "[build]\nrustflags = [\"-C\", \"force-frame-pointers=yes\"]\n";
+        fs::create_dir(dir.path().join(".cargo")).unwrap();
+        fs::write(dir.path().join(CARGO_CONFIG_PATH), config).unwrap();
+        fs::write(dir.path().join(".cargo/other"), "").unwrap();
+        let package = load_snapshot(dir.path()).unwrap();
+        assert!(package.dir.get_file(".cargo/other").is_err());
+
+        let next = tempfile::tempdir().unwrap();
+        package.dir.materialize(next.path()).unwrap();
+        write_manifest(next.path());
+        let package = load_snapshot(next.path()).unwrap();
+        assert_eq!(
+            package.dir.get_file(CARGO_CONFIG_PATH).unwrap(),
+            config.as_bytes()
         );
     }
 

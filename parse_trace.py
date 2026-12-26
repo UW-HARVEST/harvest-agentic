@@ -14,7 +14,8 @@ and auto-detected (`--format auto|claude|opencode`):
     export` blocks that agent_runner appends after each run. Per session the
     most complete source wins: in-file export > live `opencode export` >
     JSONL. Child sessions (sub-agents) are attached under their parent's
-    `task` call.
+    `task` call. Live exports are cached in /var/tmp (or $TMPDIR) and
+    reused while the session is unchanged in OpenCode's database.
 
 Pipeline:
   1. Parse into one agent-agnostic IR: Session → Turn → ContentBlock /
@@ -34,17 +35,21 @@ Usage:
 from __future__ import annotations
 
 import bisect
+import glob
 import html
 import json
 import os
 import re
 import shlex
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Iterator, Literal, Optional
 
 
@@ -2010,48 +2015,184 @@ def _read_mixed_trace(
     return exports, jsonl_events
 
 
-def _export_opencode_session_live(session_id: str, timeout_s: int = 30) -> Optional[dict]:
-    """Try to export an OpenCode session directly from the local session store.
-
-    This is used while a trace is still being written. The trace file may only
-    contain live JSONL events because `agent_runner` appends `opencode export`
-    blocks after `opencode run` exits. For visualization during an active run,
-    pull the export by sessionID here and mark it as data_source="live-export".
-
-    Important: OpenCode 1.16.x can truncate `opencode export` output when stdout
-    is captured through a pipe. Mirror the Rust-side workaround: redirect stdout
-    to a temporary file, then read that file.
-    """
-    # Large temporary file: $TMPDIR when it names a directory, else /var/tmp (on disk), as in
-    # the framework. /tmp is often a small tmpfs with a per-user quota.
+def _large_temp_dir() -> str:
+    """$TMPDIR when it names a directory, else /var/tmp (on disk), as in the
+    framework. /tmp is often a small tmpfs with a per-user quota."""
     tmpdir = os.environ.get("TMPDIR", "")
-    if not (os.path.isabs(tmpdir) and os.path.isdir(tmpdir)):
-        tmpdir = "/var/tmp"
-    try:
-        with tempfile.NamedTemporaryFile(prefix="opencode-export-", suffix=".json", dir=tmpdir) as tmp:
-            result = subprocess.run(
-                ["opencode", "export", session_id],
-                stdout=tmp,
-                stderr=subprocess.DEVNULL,
-                timeout=timeout_s,
-                check=False,
-            )
-            if result.returncode != 0:
-                return None
-            tmp.seek(0)
-            data = tmp.read().decode("utf-8", errors="replace")
-    except (subprocess.TimeoutExpired, OSError):
-        return None
+    return tmpdir if os.path.isabs(tmpdir) and os.path.isdir(tmpdir) else "/var/tmp"
 
+
+def _read_export_file(path: str) -> Optional[dict]:
+    """The OpenCode export in `path`, or None when the file is empty, broken
+    or not an export."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
     if not data.strip():
         return None
     try:
         obj = json.loads(data, strict=False)
     except json.JSONDecodeError:
         return None
-    if "info" not in obj or "messages" not in obj:
+    if not isinstance(obj, dict) or "info" not in obj or "messages" not in obj:
         return None
     return obj
+
+
+# One row per session: the session row's update time, the session's event
+# sequence number, and the number of its messages and of its parts. All are
+# index lookups (the latest update time of the parts is not: it reads every
+# part row and takes tens of seconds on a large database).
+_OPENCODE_FINGERPRINT_SQL = """
+SELECT s.time_updated, e.seq,
+       (SELECT count(*) FROM message WHERE session_id = s.id),
+       (SELECT count(*) FROM part WHERE session_id = s.id)
+FROM session AS s JOIN event_sequence AS e ON e.aggregate_id = s.id
+WHERE s.id = ?
+"""
+
+
+class _OpenCodeExportCache:
+    """Disk cache of live `opencode export` results, shared by all traces.
+
+    Each export costs about a second (a new process that opens OpenCode's
+    session database), and a large run has hundreds of sub-agent sessions,
+    most of them finished long ago. A cached export is used again while the
+    session is unchanged in that database. OpenCode records each change of a
+    session, its messages or its parts as an event and increments the
+    session's sequence number in `event_sequence`; the fingerprint holds that
+    number, the session row's update time, and the message and part counts.
+
+    The fingerprint is read before the export runs. A write during the export
+    therefore changes the next fingerprint and causes a new export, never a
+    stale hit. A session without a fingerprint (not in the database, or no
+    event sequence) is exported each time, as without the cache.
+    """
+
+    DIR_NAME = "harvest-opencode-export-cache"
+    MAX_AGE_S = 2 * 24 * 3600  # entries not used for this long are deleted
+
+    def __init__(self, db: sqlite3.Connection, cache_dir: str):
+        self.db = db
+        self.dir = cache_dir
+
+    @classmethod
+    def open(cls) -> Optional["_OpenCodeExportCache"]:
+        """The cache, or None (each session is exported again) when OpenCode's
+        database cannot be read."""
+        data_home = os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share")
+        db_path = Path(data_home, "opencode", "opencode.db")
+        if not db_path.is_file():
+            return None
+        try:
+            db = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True, timeout=10)
+            db.execute(_OPENCODE_FINGERPRINT_SQL, ("",)).fetchall()  # the schema is as expected
+            cache_dir = os.path.join(_large_temp_dir(), cls.DIR_NAME)
+            os.makedirs(cache_dir, exist_ok=True)
+        except (sqlite3.Error, OSError):
+            return None
+        cache = cls(db, cache_dir)
+        cache._prune()
+        return cache
+
+    def close(self) -> None:
+        self.db.close()
+
+    def fingerprint(self, session_id: str) -> Optional[str]:
+        try:
+            row = self.db.execute(_OPENCODE_FINGERPRINT_SQL, (session_id,)).fetchone()
+        except sqlite3.Error:
+            return None
+        return "-".join(str(v) for v in row) if row else None
+
+    def _path(self, session_id: str, fingerprint: str) -> str:
+        return os.path.join(self.dir, f"{session_id}.{fingerprint}.json")
+
+    def load(self, session_id: str, fingerprint: str) -> Optional[dict]:
+        path = self._path(session_id, fingerprint)
+        obj = _read_export_file(path)
+        if obj is not None:
+            try:
+                os.utime(path)  # keeps an entry in use from being pruned
+            except OSError:
+                pass
+        return obj
+
+    def store(self, session_id: str, fingerprint: str, export_path: str) -> None:
+        """Move the export file at `export_path` into the cache, in place of
+        the session's older entries."""
+        for old in glob.glob(os.path.join(self.dir, f"{session_id}.*.json")):
+            try:
+                os.unlink(old)
+            except OSError:
+                pass
+        os.replace(export_path, self._path(session_id, fingerprint))
+
+    def _prune(self) -> None:
+        """Delete entries (and temporary files of killed exports) not used for MAX_AGE_S."""
+        cutoff = time.time() - self.MAX_AGE_S
+        try:
+            entries = list(os.scandir(self.dir))
+        except OSError:
+            return
+        for entry in entries:
+            try:
+                if entry.stat().st_mtime < cutoff:
+                    os.unlink(entry.path)
+            except OSError:
+                pass
+
+
+def _export_opencode_session_live(
+    session_id: str, cache: Optional[_OpenCodeExportCache], timeout_s: int = 30,
+) -> Optional[dict]:
+    """Try to export an OpenCode session directly from the local session store.
+
+    This is used while a trace is still being written. The trace file may only
+    contain live JSONL events because `agent_runner` appends `opencode export`
+    blocks after `opencode run` exits. For visualization during an active run,
+    pull the export by sessionID here and mark it as data_source="live-export".
+    With a cache, an unchanged session is read from the cache instead.
+
+    Important: OpenCode 1.16.x can truncate `opencode export` output when stdout
+    is captured through a pipe. Mirror the Rust-side workaround: redirect stdout
+    to a temporary file, then read that file.
+    """
+    fingerprint = cache.fingerprint(session_id) if cache else None
+    if fingerprint:
+        cached = cache.load(session_id, fingerprint)
+        if cached is not None:
+            return cached
+    try:
+        fd, export_path = tempfile.mkstemp(
+            prefix=".opencode-export-", suffix=".json",
+            dir=cache.dir if fingerprint else _large_temp_dir())
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "wb") as out:
+            result = subprocess.run(
+                ["opencode", "export", session_id],
+                stdout=out,
+                stderr=subprocess.DEVNULL,
+                timeout=timeout_s,
+                check=False,
+            )
+        if result.returncode != 0:
+            return None
+        obj = _read_export_file(export_path)
+        if obj is not None and fingerprint:
+            cache.store(session_id, fingerprint, export_path)
+        return obj
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    finally:
+        try:
+            os.unlink(export_path)  # gone already when stored in the cache
+        except FileNotFoundError:
+            pass
 
 
 def _opencode_session_parent_id(export_json: dict) -> str:
@@ -2186,13 +2327,14 @@ def _fetch_live_opencode_exports(
     live_exports: dict[str, dict] = {}
     queue = [sid for sid in jsonl_events if sid not in existing_exports]
     queued: set[str] = set(queue)
+    cache = _OpenCodeExportCache.open() if queue else None
 
     while queue:
         sid = queue.pop(0)
         if sid in existing_exports or sid in live_exports:
             continue
 
-        exported = _export_opencode_session_live(sid)
+        exported = _export_opencode_session_live(sid, cache)
         if exported is None:
             continue
 
@@ -2207,6 +2349,8 @@ def _fetch_live_opencode_exports(
                 queue.append(child_sid)
                 queued.add(child_sid)
 
+    if cache:
+        cache.close()
     return live_exports
 
 
@@ -3141,9 +3285,9 @@ def print_session_stats(sessions: list[Session]) -> None:
 # the account or plan that served a run. Claude Sonnet 5.5: the Claude API
 # list prices, the table that Claude Code itself uses for its cost (its
 # reported cost equals these prices times the tokens). DeepSeek V4.1 Flash
-# (model DeepSeek-V4.1-Flash-1017): the DeepSeek API off-peak prices, half of
-# the peak ones; DeepSeek has no cache-write price (input that is not a
-# cache hit is a cache miss), so a cache write is priced as input.
+# (models DeepSeek-V4.1-Flash-1017 and -1214): the DeepSeek API off-peak
+# prices, half of the peak ones; DeepSeek has no cache-write price (input that
+# is not a cache hit is a cache miss), so a cache write is priced as input.
 _LIST_PRICES: dict[str, dict[str, float]] = {
     "claude-sonnet-5-5": {"input": 2.0, "output": 10.0, "cache_read": 0.1,
                           "cache_write_5m": 2.5, "cache_write_1h": 4.0},
@@ -3152,7 +3296,8 @@ _LIST_PRICES: dict[str, dict[str, float]] = {
 }
 _TOKEN_KEYS = ("input", "output", "cache_read", "cache_write_5m", "cache_write_1h")
 # Other ids of the same snapshots.
-_PRICE_ALIASES = {"deepseek-v4.1-flash-1017": "deepseek-v4.1-flash"}
+_PRICE_ALIASES = {"deepseek-v4.1-flash-1017": "deepseek-v4.1-flash",
+                  "deepseek-v4.1-flash-1214": "deepseek-v4.1-flash"}
 
 
 def _price_key(model: str) -> Optional[str]:
@@ -3340,7 +3485,7 @@ def build_summary(path: str, sessions: list[Session]) -> dict:
     total["output_exact"] = all(it["tokens"]["output_exact"] for it in items)
     total["reported_usd"] = round(sum(it["cost"]["reported_usd"] for it in items), 4)
     listed = [it["cost"]["list_usd"] for it in items]
-    total["list_usd"] = (None if any(v is None for v in listed) or not listed
+    total["list_usd"] = (None if any(v is None for v in listed)
                          else round(sum(listed), 4))
     total["unpriced_usd"] = round(sum(it["cost"]["unpriced_usd"] for it in items), 4)
     return {

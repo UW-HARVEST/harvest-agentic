@@ -535,7 +535,7 @@ mod tests {
         assert_eq!(stall_timeout_ms(1), 1000);
         assert_eq!(
             stall_timeout_ms(crate::DEFAULT_AGENT_TIMEOUT_SECS),
-            172_800_000
+            604_800_000
         );
         assert_eq!(stall_timeout_ms(3_000_000), MAX_STALL_TIMEOUT_MS);
         assert_eq!(stall_timeout_ms(u64::MAX), MAX_STALL_TIMEOUT_MS);

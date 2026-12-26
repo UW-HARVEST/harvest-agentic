@@ -91,7 +91,7 @@ impl AgentPhase {
     }
 }
 
-pub const DEFAULT_AGENT_TIMEOUT_SECS: u64 = 48 * 60 * 60;
+pub const DEFAULT_AGENT_TIMEOUT_SECS: u64 = 7 * 24 * 60 * 60;
 
 pub struct AgentInvocation<'a> {
     pub phase: AgentPhase,

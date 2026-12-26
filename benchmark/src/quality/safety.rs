@@ -1,6 +1,11 @@
 //! Safety: the number of operations that require an `unsafe` context —
 //! DARPA TRACTOR's safety metric — measured with the stock compiler.
 //!
+//! An operation counts when the crate's own edition requires `unsafe` for
+//! it, the rule that `#![forbid(unsafe_code)]` enforces. Calls that edition
+//! 2024 made unsafe, such as `std::env::set_var`, are not counted in a crate
+//! of an older edition, where they are safe.
+//!
 //! DARPA patches rustc to print every call of its unsafety checker's
 //! `requires_unsafe`. Stock rustc reaches the same function and stays silent
 //! only for operations inside an `unsafe { … }` block. So the package is
@@ -24,8 +29,6 @@
 //!   `RUSTFLAGS`, whose diagnostics in dependencies are filtered out;
 //! * `-Zdeduplicate-diagnostics=no`: a macro that repeats a fragment produces
 //!   identical diagnostics, which rustc would otherwise merge;
-//! * `deprecated_safe_2024` is forced and counted: before edition 2024,
-//!   calls such as `std::env::set_var` report that lint instead of E0133;
 //! * only operations whose span lies in the package are counted, matching
 //!   DARPA's filter on standard-library and registry spans;
 //! * any error other than E0133 invalidates the run: a type error makes
@@ -49,7 +52,7 @@ use std::process::Command;
 const TOP_CALLEES: usize = 15;
 
 /// Diagnostic codes that each mark one unsafe operation.
-const OP_CODES: &[&str] = &["E0133", "unsafe_op_in_unsafe_fn", "deprecated_safe_2024"];
+const OP_CODES: &[&str] = &["E0133", "unsafe_op_in_unsafe_fn"];
 
 /// Flags passed to the measured crate only.
 const STRIP_RUSTC_FLAGS: &[&str] = &[
@@ -57,8 +60,6 @@ const STRIP_RUSTC_FLAGS: &[&str] = &[
     "warnings",
     "--force-warn",
     "unsafe_op_in_unsafe_fn",
-    "--force-warn",
-    "deprecated_safe_2024",
     "-Zdeduplicate-diagnostics=no",
 ];
 
@@ -80,10 +81,6 @@ impl OpKind {
     /// From rustc's message text, which has been stable for years.
     fn from_message(message: &str) -> Self {
         const TABLE: &[(&str, OpKind)] = &[
-            (
-                "call to deprecated safe function",
-                OpKind::CallToUnsafeFunction,
-            ),
             ("call to unsafe function", OpKind::CallToUnsafeFunction),
             ("dereference of raw pointer", OpKind::DerefOfRawPointer),
             ("use of mutable static", OpKind::UseOfMutableStatic),
@@ -157,6 +154,16 @@ pub struct SafetyReport {
     /// the report.
     #[serde(skip)]
     pub ops: Vec<UnsafeOp>,
+}
+
+impl SafetyReport {
+    /// Dereferences of raw pointers, one kind of operation.
+    pub fn raw_pointer_derefs(&self) -> usize {
+        self.by_kind
+            .get(&OpKind::DerefOfRawPointer)
+            .copied()
+            .unwrap_or(0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -316,30 +323,23 @@ fn to_op(
         .filter(|s| pkg.owns_file(&s.file_name))
         .last()
         .unwrap_or(primary);
-    let body = indexes
-        .get(site.file_name.as_str())
+    let body = pkg
+        .package_path(&site.file_name)
+        .and_then(|file| indexes.get(file.as_str()))
         .and_then(|idx| idx.innermost(site.line_start, site.column_start));
     let scope = match body {
         Some(b) if b.exported => OpScope::Exported,
         Some(_) => OpScope::Internal,
         None => OpScope::OutsideFunction,
     };
-    let in_unsafe_fn = match d.level {
-        DiagnosticLevel::Error => false,
-        // The forced lints are warnings in both contexts for
-        // `deprecated_safe_2024`; the signature decides.
-        _ if d
-            .code
-            .as_ref()
-            .is_some_and(|c| c.code == "deprecated_safe_2024") =>
-        {
-            body.is_some_and(|b| b.unsafe_sig)
-        }
-        _ => true,
-    };
+    // E0133 in safe code, the forced lint in an `unsafe fn` body.
+    let in_unsafe_fn = d.level != DiagnosticLevel::Error;
     let kind = OpKind::from_message(&d.message);
     Some(UnsafeOp {
-        file: primary.file_name.clone(),
+        // The file as the compiled-file list names it.
+        file: pkg
+            .package_path(&primary.file_name)
+            .unwrap_or_else(|| primary.file_name.clone()),
         line: primary.line_start,
         column: primary.column_start,
         end_line: primary.line_end,
@@ -427,10 +427,10 @@ mod tests {
 
     #[test]
     fn kinds_come_from_rustc_messages() {
+        #[rustfmt::skip]
         let cases = [
             ("call to unsafe function `std::ptr::read` is unsafe and requires unsafe block", OpKind::CallToUnsafeFunction),
             ("call to unsafe function is unsafe and requires unsafe block", OpKind::CallToUnsafeFunction),
-            ("call to deprecated safe function `std::env::set_var` is unsafe and requires unsafe block", OpKind::CallToUnsafeFunction),
             ("dereference of raw pointer is unsafe and requires unsafe block", OpKind::DerefOfRawPointer),
             ("use of mutable static is unsafe and requires unsafe block", OpKind::UseOfMutableStatic),
             ("use of extern static is unsafe and requires unsafe block", OpKind::UseOfExternStatic),
