@@ -7,13 +7,16 @@ from pathlib import Path
 
 PROFDATA = "llvm-profdata-21"
 COV = "llvm-cov-21"
+READELF = "llvm-readelf-21"
 
 
 def clear_pools(pools: list, log) -> None:
     """Remove profiles that an earlier step left in the pool directories."""
     for pool in pools:
-        for f in sorted(Path(pool).glob("*.profraw")):
-            log("removing a leftover profile %s" % f)
+        left = sorted(Path(pool).glob("*.profraw"))
+        if left:
+            log("removing %d leftover profiles in %s" % (len(left), pool))
+        for f in left:
             f.unlink()
 
 
@@ -27,6 +30,16 @@ def collect(pools: list, dest: Path) -> list:
             shutil.move(str(f), str(target))
             moved.append(target)
     return moved
+
+
+def has_coverage(obj: Path) -> bool:
+    """Whether an object contains instrumented code. A test binary has none when the C build
+    makes no library that could be compiled into it."""
+    run = subprocess.run([READELF, "-S", "-W", str(obj)], stdout=subprocess.PIPE,
+                         stderr=subprocess.PIPE, text=True)
+    if run.returncode != 0:
+        raise RuntimeError("llvm-readelf of %s failed:\n%s" % (obj, run.stderr[-4000:]))
+    return "__llvm_covmap" in run.stdout
 
 
 def merge(raw_files: list, out: Path) -> None:

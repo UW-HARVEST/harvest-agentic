@@ -4,9 +4,10 @@ from __future__ import annotations
 import json
 import shutil
 from pathlib import Path
+from typing import Optional
 
-from cbuild import BUILD_JOBS, build_env, run_logged
-from common import Artifacts, TestResult
+from cbuild import CBuild, build_env, run_logged
+from common import TestResult
 
 # Instrumented C is slower than the C that the time budgets were measured on.
 BUDGET_FACTOR = 1000.0
@@ -40,7 +41,8 @@ def _status(verdict: dict) -> tuple:
     return kind, (text + " " + verdict.get("failure", ""))[:300]
 
 
-def run(harvest_bench: Path, gtest_suite: Path, artifacts: Artifacts, work: Path) -> list:
+def run(harvest_bench: Path, gtest_suite: Path, c: CBuild, work: Path,
+        test_filter: Optional[str]) -> list:
     work.mkdir(parents=True, exist_ok=True)
     suite = suite_copy(gtest_suite, work)
     report = work / "report.json"
@@ -48,12 +50,15 @@ def run(harvest_bench: Path, gtest_suite: Path, artifacts: Artifacts, work: Path
         report.unlink()
     cmd = [harvest_bench, "run", "--suite", suite, "--build-dir", work / "build",
            "--json", report]
-    if artifacts.c_lib is not None:
-        cmd += ["--lib", artifacts.c_lib]
-    if artifacts.c_bin is not None:
-        cmd += ["--bin", artifacts.c_bin]
+    if c.lib is not None:
+        cmd += ["--lib", c.lib]
+    if c.bin is not None:
+        cmd += ["--bin", c.bin]
     env = build_env()
-    env["CMAKE_BUILD_PARALLEL_LEVEL"] = BUILD_JOBS
+    if test_filter:
+        # The runner plans the tests that the suite binary lists, and GoogleTest applies
+        # this variable to the list.
+        env["GTEST_FILTER"] = test_filter
     try:
         run_logged(cmd, work / "harvest-bench.log", env=env)
     except RuntimeError as e:

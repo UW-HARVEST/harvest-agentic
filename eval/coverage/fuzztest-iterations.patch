@@ -1,0 +1,17 @@
+--- a/fuzztest/internal/runtime.cc
++++ b/fuzztest/internal/runtime.cc
+@@ -1095,7 +1095,13 @@
+     }
+     const auto time_limit = stats_.start_time + duration;
+     Input mutation{params_domain_.Init(prng)};
+-    const size_t max_iterations = duration == absl::ZeroDuration() ? 0 : 10000;
++    const char* const iterations = getenv("COVERAGE_FUZZ_ITERATIONS");
++    FUZZTEST_CHECK(iterations != nullptr)
++        << "COVERAGE_FUZZ_ITERATIONS is not set";
++    const size_t max_iterations = std::strtoul(iterations, nullptr, 10);
++    FUZZTEST_CHECK(max_iterations > 0)
++        << "COVERAGE_FUZZ_ITERATIONS=" << iterations
++        << " is not a positive number";
+     for (int i = 0; i < max_iterations; ++i) {
+       runtime_.SetExternalFailureDetected(false);
+       RunOneInput(mutation);

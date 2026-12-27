@@ -21,13 +21,13 @@ import json
 import os
 import re
 import shutil
-import signal
 import subprocess
 import time
 from pathlib import Path
 from typing import Optional
 
-from common import Artifacts, TestResult
+import procs
+from common import Artifacts, Options, TestResult, matches
 
 DEFAULT_TOOLCHAIN = "1.99.0"
 MAX_BUILD_JOBS = 4
@@ -36,6 +36,11 @@ BUILD_TIMEOUT_S = 3600
 _SYSTEM_DIRS = ("/usr/", "/lib/", "/lib64/", "/etc/", "/nix/store/")
 _SHARED_LIB = re.compile(r"\.so(\.[0-9.]+)?$")
 _SYSCALL = re.compile(r'^(openat|open|execve)\((?:[^,]*, )?"((?:[^"\\]|\\.)*)".*\)\s+=\s+(-?\d+)')
+
+
+def test_files(run_copy: Path) -> list:
+    """The paths that make up the test set, for its hash."""
+    return [run_copy / "tests", run_copy / "Cargo.toml"]
 
 
 def _cargo_env(run_copy: Path, work: Path) -> dict:
@@ -64,18 +69,17 @@ def _build(run_copy: Path, work: Path) -> tuple[list[tuple[str, Path]], Optional
     log = work / "cargo_build.log"
     cmd = ["cargo", "test", "--release", "--no-run",
            "--message-format=json-render-diagnostics"]
-    with open(log, "wb") as err:
-        try:
-            proc = subprocess.run(cmd, cwd=run_copy, env=_cargo_env(run_copy, work),
-                                  stdout=subprocess.PIPE, stderr=err,
-                                  timeout=BUILD_TIMEOUT_S)
-        except subprocess.TimeoutExpired:
-            return [], f"cargo build timed out after {BUILD_TIMEOUT_S} s (see {log})"
-    if proc.returncode != 0:
+    messages = work / "cargo_messages.json"
+    with open(log, "wb") as err, open(messages, "wb") as out:
+        rc, timed_out = procs.run(cmd, cwd=run_copy, env=_cargo_env(run_copy, work),
+                                  stdout=out, stderr=err, timeout=BUILD_TIMEOUT_S)
+    if timed_out:
+        return [], f"cargo build timed out after {BUILD_TIMEOUT_S} s (see {log})"
+    if rc != 0:
         tail = log.read_text(errors="replace").strip().splitlines()[-5:]
-        return [], f"cargo exit {proc.returncode} (see {log}): " + " | ".join(tail)
+        return [], f"cargo exit {rc} (see {log}): " + " | ".join(tail)
     exes = []
-    for line in proc.stdout.decode(errors="replace").splitlines():
+    for line in messages.read_text(errors="replace").splitlines():
         try:
             msg = json.loads(line)
         except json.JSONDecodeError:
@@ -223,22 +227,14 @@ def _run_one(exe: Path, test: str, run_copy: Path, env: dict, work: Path, log: P
            str(exe), "--exact", test, "--test-threads=1"]
     start = time.monotonic()
     with open(log, "wb") as out:
-        proc = subprocess.Popen(cmd, cwd=run_copy, env=env, stdout=out,
-                                stderr=subprocess.STDOUT, start_new_session=True)
-        try:
-            proc.wait(timeout=timeout_s)
-            status = None
-        except subprocess.TimeoutExpired:
-            os.killpg(proc.pid, signal.SIGKILL)
-            proc.wait()
-            status = "timeout"
+        rc, timed_out = procs.run(cmd, timeout=timeout_s, cwd=run_copy, env=env, stdout=out,
+                                  stderr=subprocess.STDOUT)
     seconds = time.monotonic() - start
-    if status is None:
-        status = _status(proc.returncode, log.read_text(errors="replace"))
+    status = "timeout" if timed_out else _status(rc, log.read_text(errors="replace"))
     return status, seconds, _trace(prefix, exe)
 
 
-def run(run_copy: Path, artifacts: Artifacts, work: Path, timeout_s: int) -> list[TestResult]:
+def run(run_copy: Path, artifacts: Artifacts, work: Path, options: Options) -> list[TestResult]:
     """Builds and runs every test of `run_copy`, one process each. Returns one result per
     test, or a single "build-error" result."""
     run_copy, work = Path(run_copy).resolve(), Path(work).resolve()
@@ -255,11 +251,14 @@ def run(run_copy: Path, artifacts: Artifacts, work: Path, timeout_s: int) -> lis
         logs.mkdir(parents=True, exist_ok=True)
         for test in all_tests:
             name = f"{target}::{test}"
+            if not matches(name, options.filter):
+                continue
             if test in ignored:
                 results.append(TestResult(name, "skip", 0.0, "ignored"))
                 continue
             log = logs / (re.sub(r"[^\w.-]", "_", test) + ".log")
-            status, seconds, calls = _run_one(exe, test, run_copy, env, work, log, timeout_s)
+            status, seconds, calls = _run_one(exe, test, run_copy, env, work, log,
+                                             options.timeout)
             audit = _audit(calls, exe, run_copy, work, artifacts, given)
             audits[name] = dict(audit, status=status, seconds=round(seconds, 3))
             results.append(TestResult(name, status, seconds, _note(audit, given)))
