@@ -78,7 +78,7 @@ fn every_target_counts_the_files_it_compiles() {
     assert_eq!(at("build_helper.rs", build), 1);
     assert_eq!(at("build.rs", build), 1);
     // Each file once, the build script's included.
-    common::assert_rust_code_lines(&m, 25);
+    common::assert_rust_code_lines(&m, 25, 4);
 }
 
 #[test]
@@ -224,8 +224,9 @@ fn only_files_the_crate_compiles_are_measured() {
     assert_eq!(s.unsafe_ops, 1);
     assert_eq!(s.unsafe_blocks, 1);
     assert_eq!(s.compiler_generated.total(), 0);
-    // `mod inner;` + `pub fn f…` in lib.rs, three lines in inner.rs.
-    common::assert_rust_code_lines(&m, 5);
+    // `mod inner;` + `pub fn f…` in lib.rs, three lines in inner.rs;
+    // only `pub fn f…` holds an unsafe block.
+    common::assert_rust_code_lines(&m, 5, 1);
 }
 
 #[test]
@@ -247,7 +248,7 @@ fn a_relative_program_path_measures_like_an_absolute_one() {
     std::fs::write(root.join("tools/script.rs"), "fn a() {}\nfn b() {}\n").unwrap();
     let m = measure(&root);
     // Only the compiled lib.rs.
-    common::assert_rust_code_lines(&m, 3);
+    common::assert_rust_code_lines(&m, 3, 0);
     assert_eq!(
         m.clippy.as_result().unwrap().cognitive_complexity.functions,
         1

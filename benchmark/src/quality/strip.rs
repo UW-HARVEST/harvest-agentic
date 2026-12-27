@@ -71,7 +71,8 @@ fn collect(stream: TokenStream, edits: &mut Vec<Edit>) {
     }
 }
 
-fn opens_block(next: Option<&TokenTree>) -> bool {
+/// Whether `next` is a brace group: after the keyword `unsafe`, a block.
+pub(super) fn opens_block(next: Option<&TokenTree>) -> bool {
     matches!(next, Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Brace)
 }
 

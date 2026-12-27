@@ -1,6 +1,7 @@
 //! Static reading of a crate's Rust source: the rewrite that exposes its
-//! unsafe operations, where each function body lies, and the unsafe operations the compiler generates
-//! that no source rewrite can expose.
+//! unsafe operations, its unsafe code lines, where each function body lies,
+//! and the unsafe operations the compiler generates that no source rewrite
+//! can expose.
 //!
 //! Everything here is lexical or syntactic (`proc-macro2` tokens, `syn`
 //! items); nothing compiles. [`analyze`] lexes each file once and parses it
@@ -9,6 +10,7 @@
 //! can be matched against compiler messages directly.
 
 use super::strip::{strip_unsafe_blocks, Stripped};
+use super::unsafe_lines;
 use proc_macro2::{TokenStream, TokenTree};
 use std::borrow::Cow;
 use syn::visit::Visit;
@@ -19,6 +21,9 @@ pub struct AnalyzedFile {
     pub rel_path: String,
     /// The file with its `unsafe` blocks blanked, or the lexer error.
     pub stripped: Result<Stripped, String>,
+    /// Code lines in `unsafe` blocks and `unsafe fn` bodies (see
+    /// [`unsafe_lines`]), or the lexer error.
+    pub unsafe_lines: Result<usize, String>,
     /// Function bodies; empty when the file does not parse (its positions
     /// stay unattributed rather than being guessed).
     pub fn_index: FnIndex,
@@ -35,6 +40,7 @@ pub fn analyze(rel_path: String, text: &str) -> AnalyzedFile {
             return AnalyzedFile {
                 rel_path,
                 stripped: Err(e.to_string()),
+                unsafe_lines: Err(e.to_string()),
                 fn_index: FnIndex::default(),
                 compiler_generated: CompilerGenerated::default(),
             }
@@ -44,6 +50,7 @@ pub fn analyze(rel_path: String, text: &str) -> AnalyzedFile {
     scan_tokens(tokens.clone(), &mut compiler_generated);
     // The rewrite edits the original text: blanking keeps every offset.
     let stripped = strip_unsafe_blocks(text, tokens.clone());
+    let unsafe_lines = unsafe_lines::count(text, tokens.clone());
     let mut fn_index = FnIndex::default();
     if let Ok(ast) = syn::parse2::<syn::File>(tokens) {
         ItemScan {
@@ -55,6 +62,7 @@ pub fn analyze(rel_path: String, text: &str) -> AnalyzedFile {
     AnalyzedFile {
         rel_path,
         stripped: Ok(stripped),
+        unsafe_lines: Ok(unsafe_lines),
         fn_index,
         compiler_generated,
     }

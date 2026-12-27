@@ -49,9 +49,9 @@ pub fn write_crate(dir: &Path, name: &str, lib_rs: &str) -> PathBuf {
     root
 }
 
-/// Asserts the Rust code lines of `report`. Does nothing on a machine
-/// without cloc, which counts them.
-pub fn assert_rust_code_lines(report: &QualityReport, expected: usize) {
+/// Asserts the Rust code lines of `report` and the unsafe ones among them.
+/// Does nothing on a machine without cloc, which counts them.
+pub fn assert_rust_code_lines(report: &QualityReport, expected: usize, expected_unsafe: usize) {
     if std::process::Command::new("cloc")
         .arg("--version")
         .output()
@@ -61,4 +61,5 @@ pub fn assert_rust_code_lines(report: &QualityReport, expected: usize) {
         return;
     }
     assert_eq!(report.rust_code_lines.result(), Some(&expected));
+    assert_eq!(report.unsafe_code_lines.result(), Some(&expected_unsafe));
 }

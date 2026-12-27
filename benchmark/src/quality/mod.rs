@@ -4,7 +4,9 @@
 //! automated metrics; see [`safety`] and [`clippy`] for the methods.
 //!
 //! Sizes are code lines counted by cloc: the C source's, and the Rust
-//! files the crate compiles ([`code_lines`]).
+//! files the crate compiles ([`code_lines`]). The Rust code lines in unsafe
+//! blocks and functions are counted too ([`unsafe_lines`]), to compare with
+//! work that reports them.
 //!
 //! Measurements run on scratch copies of the snapshot's package and never
 //! modify it. Each program gets `.harvest/quality.json` (the full report),
@@ -23,6 +25,7 @@ mod scratch;
 pub mod source;
 pub mod source_files;
 mod strip;
+pub mod unsafe_lines;
 
 use clippy::ClippyReport;
 use harvest_core::stage_manifest::{c_source_dir, StageManifest};
@@ -127,6 +130,9 @@ pub struct QualityReport {
     pub rust_code_lines: Outcome<usize>,
     /// The program that counted `rust_code_lines` and its version.
     pub rust_code_lines_counter: Option<String>,
+    /// The part of `rust_code_lines` in `unsafe` blocks and `unsafe fn`
+    /// bodies (see [`unsafe_lines`]).
+    pub unsafe_code_lines: Outcome<usize>,
     /// Code lines and unsafe operations of each layer, for a crate
     /// translated with `--safe-wrapper`; they sum to the totals.
     pub layers: Option<BTreeMap<Layer, LayerSums>>,
@@ -147,6 +153,16 @@ impl QualityReport {
     /// Rust code lines divided by C code lines; None without both counts.
     pub fn rust_lines_per_c_line(&self) -> Option<f64> {
         ratio(*self.rust_code_lines.result()?, self.c_code_lines?)
+    }
+
+    /// Percent of the Rust code lines that are unsafe code lines; None
+    /// without both counts.
+    pub fn unsafe_code_lines_percent(&self) -> Option<f64> {
+        ratio(
+            *self.unsafe_code_lines.result()?,
+            *self.rust_code_lines.result()?,
+        )
+        .map(|share| share * 100.0)
     }
 }
 
@@ -174,6 +190,7 @@ pub fn measure(program_dir: &Path) -> QualityReport {
     let Sources {
         files,
         lines,
+        unsafe_lines,
         safety,
     } = sources;
     let c_code_lines = count_c_code_lines(program_dir);
@@ -195,12 +212,13 @@ pub fn measure(program_dir: &Path) -> QualityReport {
     let layers = safe_wrapper
         .then(|| source_files::layer_sums(&source_files, lines.is_ok(), safety.is_ok()));
     QualityReport {
-        schema_version: 5,
+        schema_version: 6,
         rustc: scratch::rustc_version(program_dir),
         c_code_lines: c_code_lines.as_ref().map(|c| c.count),
         c_code_lines_counter: c_code_lines.map(|c| c.counter),
         rust_code_lines: lines.map(|l| l.count).into(),
         rust_code_lines_counter,
+        unsafe_code_lines: unsafe_lines.into(),
         layers,
         safety: safety.into(),
         clippy: clippy.into(),
@@ -213,6 +231,7 @@ struct Sources {
     /// Each compiled file and its layer.
     files: Vec<(String, (Layer, Rule))>,
     lines: Result<code_lines::RustCodeLines, MeasureError>,
+    unsafe_lines: Result<usize, MeasureError>,
     safety: Result<SafetyReport, MeasureError>,
 }
 
@@ -221,14 +240,16 @@ impl Sources {
         Self {
             files: Vec::new(),
             lines: Err(e.clone()),
+            unsafe_lines: Err(e.clone()),
             safety: Err(e),
         }
     }
 }
 
-/// The code lines and the safety of the files the crate compiles, and the
-/// layer of each file. Only those files count: the package directory also
-/// holds files the crate does not compile, such as agent tooling.
+/// The code lines, the unsafe ones among them and the safety of the files the
+/// crate compiles, and the layer of each file. Only those files count: the
+/// package directory also holds files the crate does not compile, such as
+/// agent tooling.
 fn measure_sources(scratch: &scratch::ScratchArea, pkg: &scratch::Package) -> Sources {
     let paths = match pkg.compiled_sources() {
         Ok(paths) => paths,
@@ -249,6 +270,7 @@ fn measure_sources(scratch: &scratch::ScratchArea, pkg: &scratch::Package) -> So
             return Sources {
                 files: Vec::new(),
                 lines,
+                unsafe_lines: Err(e.clone()),
                 safety: Err(e),
             }
         }
@@ -264,9 +286,14 @@ fn measure_sources(scratch: &scratch::ScratchArea, pkg: &scratch::Package) -> So
             (rel_path, layer)
         })
         .collect();
+    let unsafe_lines = lines
+        .as_ref()
+        .map_err(MeasureError::clone)
+        .and_then(|lines| unsafe_lines::total(&analyzed, lines));
     Sources {
         files,
         lines,
+        unsafe_lines,
         safety: safety::measure(scratch, pkg, &analyzed),
     }
 }
@@ -335,12 +362,13 @@ mod tests {
     #[test]
     fn rates_are_per_thousand_c_code_lines() {
         let r = QualityReport {
-            schema_version: 5,
+            schema_version: 6,
             rustc: None,
             c_code_lines: Some(2000),
             c_code_lines_counter: None,
             rust_code_lines: Outcome::Measured { result: 3000 },
             rust_code_lines_counter: None,
+            unsafe_code_lines: Outcome::Measured { result: 150 },
             layers: None,
             safety: Outcome::NotRun { reason: "x".into() },
             clippy: Outcome::NotRun { reason: "x".into() },
@@ -348,6 +376,7 @@ mod tests {
         };
         assert_eq!(r.per_1000_c_lines(500), Some(250.0));
         assert_eq!(r.rust_lines_per_c_line(), Some(1.5));
+        assert_eq!(r.unsafe_code_lines_percent(), Some(5.0));
         for c_code_lines in [None, Some(0)] {
             let no_c = QualityReport {
                 c_code_lines,

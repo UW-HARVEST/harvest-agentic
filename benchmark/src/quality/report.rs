@@ -126,6 +126,13 @@ pub(super) fn log_report(r: &QualityReport) {
         ),
         Err(why) => log::info!("  Safety: {why}"),
     }
+    match r.unsafe_code_lines.as_result() {
+        Ok(lines) => {
+            let percent = r.unsafe_code_lines_percent().unwrap_or(0.0);
+            log::info!("  Unsafe code lines: {lines} ({percent:.1}% of the Rust code lines)");
+        }
+        Err(why) => log::info!("  Unsafe code lines: {why}"),
+    }
     if let Some(layers) = &r.layers {
         let or_none = |v: Option<usize>| v.map_or("-".to_owned(), |v| v.to_string());
         let sums: Vec<String> = layers
@@ -221,6 +228,8 @@ struct SummaryRow<'a> {
     internal_unsafe_ops: Option<usize>,
     other_code_lines: Option<usize>,
     other_unsafe_ops: Option<usize>,
+    unsafe_code_lines: Option<usize>,
+    unsafe_code_lines_percent: Option<String>,
 }
 
 impl<'a> SummaryRow<'a> {
@@ -270,12 +279,14 @@ impl<'a> SummaryRow<'a> {
             internal_unsafe_ops: ops(Layer::Internal),
             other_code_lines: lines(Layer::Other),
             other_unsafe_ops: ops(Layer::Other),
+            unsafe_code_lines: r.unsafe_code_lines.result().copied(),
+            unsafe_code_lines_percent: r.unsafe_code_lines_percent().map(two_places),
         }
     }
 }
 
 /// Columns of [`super::SUMMARY_CSV`]: the fields of [`SummaryRow`], in order.
-const SUMMARY_COLUMNS: [&str; 32] = [
+const SUMMARY_COLUMNS: [&str; 34] = [
     "program_name",
     "rustc",
     "c_code_lines",
@@ -308,6 +319,8 @@ const SUMMARY_COLUMNS: [&str; 32] = [
     "internal_unsafe_ops",
     "other_code_lines",
     "other_unsafe_ops",
+    "unsafe_code_lines",
+    "unsafe_code_lines_percent",
 ];
 
 /// One headline row per program.
@@ -486,12 +499,13 @@ mod tests {
         write_summary_csv(&path, &[]).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), header + "\n");
         let report = QualityReport {
-            schema_version: 5,
+            schema_version: 6,
             rustc: None,
             c_code_lines: Some(400),
             c_code_lines_counter: None,
             rust_code_lines: Outcome::Measured { result: 500 },
             rust_code_lines_counter: None,
+            unsafe_code_lines: Outcome::Measured { result: 40 },
             layers: None,
             safety: Outcome::NotRun { reason: "x".into() },
             clippy: Outcome::NotRun { reason: "x".into() },
@@ -503,7 +517,7 @@ mod tests {
         assert_eq!(lines.next(), Some(SUMMARY_COLUMNS.join(",").as_str()));
         assert_eq!(
             lines.next(),
-            Some("p,,400,500,1.25,not_run,,,,,,,,,,,not_run,,,,,,,,,,,,,,,")
+            Some("p,,400,500,1.25,not_run,,,,,,,,,,,not_run,,,,,,,,,,,,,,,,40,8.00")
         );
 
         let mut by_kind = std::collections::BTreeMap::new();
